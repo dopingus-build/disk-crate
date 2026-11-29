@@ -8,6 +8,7 @@
   const SYNC_TOKEN_KEY = 'cd_hunt_sync_token_v1';
   const SYNC_API_OVERRIDE_KEY = 'cd_hunt_sync_api_url_v1';
   const SYNC_META_KEY = 'cd_hunt_sync_meta_v1';
+  const OWNED_SHEET_PREFS_KEY = 'cd_hunt_owned_sheet_prefs_v1';
   const STORAGE_PREFIX_REGEX = /^cd_hunt_[a-z0-9_]+_[0-9a-f]{8}$/;
 
   const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -469,6 +470,44 @@
     return Array.from(set);
   }
 
+  function readOwnedSheetPrefs(storageApi) {
+    const fallback = { hasSaved: false, ownedSheetUrl: null, autoSyncOwnedSheet: true };
+    if (!storageApi || typeof storageApi.safeGetItem !== 'function') return fallback;
+    const raw = storageApi.safeGetItem(OWNED_SHEET_PREFS_KEY);
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return fallback;
+      const cleanUrl =
+        typeof parsed.ownedSheetUrl === 'string' && parsed.ownedSheetUrl.trim()
+          ? parsed.ownedSheetUrl.trim()
+          : null;
+      return {
+        hasSaved: true,
+        ownedSheetUrl: cleanUrl,
+        autoSyncOwnedSheet: parsed.autoSyncOwnedSheet !== false
+      };
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function writeOwnedSheetPrefs(storageApi, prefs) {
+    if (!storageApi || typeof storageApi.safeSetItem !== 'function') return;
+    const src = prefs && typeof prefs === 'object' ? prefs : {};
+    const cleanUrl =
+      typeof src.ownedSheetUrl === 'string' && src.ownedSheetUrl.trim()
+        ? src.ownedSheetUrl.trim()
+        : null;
+    storageApi.safeSetItem(
+      OWNED_SHEET_PREFS_KEY,
+      JSON.stringify({
+        ownedSheetUrl: cleanUrl,
+        autoSyncOwnedSheet: src.autoSyncOwnedSheet !== false
+      })
+    );
+  }
+
   function readCatalogEntryFromStorage(storageApi, prefix, updatedAt) {
     if (!storageApi || !STORAGE_PREFIX_REGEX.test(prefix)) return null;
     let checklist = {};
@@ -530,12 +569,18 @@
       }
     });
 
-    return {
+    const payload = {
       schemaVersion: 1,
       updatedAt: Number(meta.updatedAt) || (activePrefix && activeState ? ts : 0),
       activeCatalogUrl: activeCatalogUrl || (storageApi && typeof storageApi.getActiveCatalogUrl === 'function' ? storageApi.getActiveCatalogUrl() : null) || null,
       catalogs: catalogs
     };
+    const ownedPrefs = readOwnedSheetPrefs(storageApi);
+    if (ownedPrefs.hasSaved) {
+      payload.ownedSheetUrl = ownedPrefs.ownedSheetUrl;
+      payload.autoSyncOwnedSheet = ownedPrefs.autoSyncOwnedSheet;
+    }
+    return payload;
   }
 
   function applySyncedStateToStorage(storageApi, mergedState) {
@@ -586,6 +631,16 @@
     });
 
     if (
+      Object.prototype.hasOwnProperty.call(mergedState, 'ownedSheetUrl') ||
+      typeof mergedState.autoSyncOwnedSheet === 'boolean'
+    ) {
+      writeOwnedSheetPrefs(storageApi, {
+        ownedSheetUrl: mergedState.ownedSheetUrl || null,
+        autoSyncOwnedSheet: mergedState.autoSyncOwnedSheet !== false
+      });
+    }
+
+    if (
       storageApi &&
       typeof storageApi.getActiveCatalogUrl === 'function' &&
       !storageApi.getActiveCatalogUrl() &&
@@ -628,6 +683,28 @@
       activeCatalogUrl: mergedActiveUrl,
       catalogs: mergedCatalogs
     };
+
+    const hasOwnedPrefs =
+      (localPayload && (Object.prototype.hasOwnProperty.call(localPayload, 'ownedSheetUrl') || typeof localPayload.autoSyncOwnedSheet === 'boolean')) ||
+      Object.prototype.hasOwnProperty.call(cloud, 'ownedSheetUrl') ||
+      typeof cloud.autoSyncOwnedSheet === 'boolean';
+    if (hasOwnedPrefs) {
+      const mergedOwnedUrl =
+        (cloudTs >= localTs ? cloud.ownedSheetUrl : (localPayload && localPayload.ownedSheetUrl)) ||
+        (localPayload && localPayload.ownedSheetUrl) ||
+        cloud.ownedSheetUrl ||
+        null;
+      let mergedAutoSync = true;
+      if (cloudTs >= localTs && typeof cloud.autoSyncOwnedSheet === 'boolean') {
+        mergedAutoSync = cloud.autoSyncOwnedSheet;
+      } else if (localPayload && typeof localPayload.autoSyncOwnedSheet === 'boolean') {
+        mergedAutoSync = localPayload.autoSyncOwnedSheet;
+      } else if (typeof cloud.autoSyncOwnedSheet === 'boolean') {
+        mergedAutoSync = cloud.autoSyncOwnedSheet;
+      }
+      merged.ownedSheetUrl = mergedOwnedUrl ? String(mergedOwnedUrl) : null;
+      merged.autoSyncOwnedSheet = mergedAutoSync;
+    }
 
     applySyncedStateToStorage(storageApi, merged);
 
@@ -1054,20 +1131,24 @@
     };
   }
 
-  async function postAuthedSheetRequest(syncApiUrl, token, endpointPath, payload, fetchFn) {
+  async function postAuthedSheetRequest(syncApiUrl, token, endpointPath, payload, fetchFn, options) {
     const fn = fetchFn || (root && root.fetch) || (typeof fetch === 'function' ? fetch : null);
     const base = cleanConfigSyncUrl(syncApiUrl);
     if (!fn || !base || !token) return { ok: false, offline: true };
 
     try {
-      const res = await fn(base + endpointPath, {
+      const fetchInit = {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + token,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify(payload || {})
-      });
+      };
+      if (options && options.keepalive) {
+        fetchInit.keepalive = true;
+      }
+      const res = await fn(base + endpointPath, fetchInit);
       if (res.status === 401) return { ok: false, unauthorized: true };
       const body = await res.json().catch(function () { return {}; });
       if (res.status === 429) {
@@ -1097,13 +1178,24 @@
     }
   }
 
-  async function pushOwnedSheetSync(syncApiUrl, token, googleSheetUrl, fetchFn) {
-    const res = await postAuthedSheetRequest(syncApiUrl, token, '/api/collection/sheet-sync', { googleSheetUrl: googleSheetUrl }, fetchFn);
+  async function pushOwnedSheetSync(syncApiUrl, token, googleSheetUrl, fetchFn, options) {
+    const payload = { googleSheetUrl: googleSheetUrl };
+    if (options && options.autoCreateTab) payload.autoCreateTab = true;
+    if (options && typeof options.tabTitle === 'string' && options.tabTitle.trim()) {
+      payload.tabTitle = options.tabTitle.trim();
+    }
+    if (options && typeof options.huntSheetUrl === 'string' && options.huntSheetUrl.trim()) {
+      payload.huntSheetUrl = options.huntSheetUrl.trim();
+    }
+    const res = await postAuthedSheetRequest(syncApiUrl, token, '/api/collection/sheet-sync', payload, fetchFn, options);
     if (!res.ok) return res;
     return {
       ok: true,
       writtenRows: Number(res.writtenRows) || 0,
       tabTitle: res.tabTitle || null,
+      tabGid: res.tabGid || null,
+      createdTab: Boolean(res.createdTab),
+      resolvedSheetUrl: res.resolvedSheetUrl || null,
       resetsAt: res.resetsAt || null
     };
   }
@@ -1130,6 +1222,7 @@
     SYNC_TOKEN_KEY: SYNC_TOKEN_KEY,
     SYNC_API_OVERRIDE_KEY: SYNC_API_OVERRIDE_KEY,
     SYNC_META_KEY: SYNC_META_KEY,
+    OWNED_SHEET_PREFS_KEY: OWNED_SHEET_PREFS_KEY,
     resolveSyncApiUrl: resolveSyncApiUrl,
     parseJwtPayload: parseJwtPayload,
     captureAuthTokenFromHash: captureAuthTokenFromHash,
@@ -1139,6 +1232,8 @@
     extractCustomCovers: extractCustomCovers,
     mergeCustomCovers: mergeCustomCovers,
     normalizeHuntAdditions: normalizeHuntAdditions,
+    readOwnedSheetPrefs: readOwnedSheetPrefs,
+    writeOwnedSheetPrefs: writeOwnedSheetPrefs,
     mergeCatalogState: mergeCatalogState,
     markPrefixUpdated: markPrefixUpdated,
     buildLocalSyncPayload: buildLocalSyncPayload,

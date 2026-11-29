@@ -654,7 +654,9 @@ async function main() {
   const saBotEmail = 'cd-hunt-e2e@e2e-project.iam.gserviceaccount.com';
   const sheetBatchUpdates = [];
   const e2eOwnedSheetWrites = [];
+  const e2eDupOwnedSheetWrites = [];
   const e2eHuntSheetAppends = [];
+  const dupSheetTabs = [{ properties: { sheetId: 0, title: 'Sheet1' } }];
   const dupSheetRows = [
     ['Got it?', 'Aisle / Category', 'Artist / Franchise', 'Title / Release Details', 'Catalog Number'],
     ['FALSE', 'Video Game Soundtracks', 'Capcom (カプコン)', 'Breath of Fire III OST', 'CPCA-1004'],
@@ -739,7 +741,27 @@ async function main() {
     }
     if (req.method === 'GET' && reqUrl.pathname === '/v4/spreadsheets/e2eDupSheet') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }));
+      res.end(JSON.stringify({ sheets: dupSheetTabs }));
+      return;
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/v4/spreadsheets/e2eDupSheet:batchUpdate') {
+      const body = JSON.parse(bodyText);
+      const reqTitle = body?.requests?.[0]?.addSheet?.properties?.title || 'Owned Collection';
+      const created = { properties: { sheetId: 88, title: reqTitle } };
+      dupSheetTabs.push(created);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ replies: [{ addSheet: created }] }));
+      return;
+    }
+    if (req.method === 'POST' && reqUrl.pathname.startsWith('/v4/spreadsheets/e2eDupSheet/values/') && reqUrl.pathname.endsWith(':clear')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+      return;
+    }
+    if (req.method === 'PUT' && reqUrl.pathname.startsWith('/v4/spreadsheets/e2eDupSheet/values/')) {
+      e2eDupOwnedSheetWrites.push({ path: decodeURIComponent(reqUrl.pathname), body: JSON.parse(bodyText) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ updatedRows: 1 }));
       return;
     }
     if (req.method === 'POST' && reqUrl.pathname.startsWith('/v4/spreadsheets/') && reqUrl.pathname.endsWith(':append')) {
@@ -1268,6 +1290,17 @@ async function main() {
       }
       assert.equal(syncedOwnedAdd, true, 'Expected Collection release E2E-1001 to sync to SQLite owned_releases');
 
+      // Verify auto-sync created 'Owned Collection' (#gid=88) 2nd tab on active Hunt Sheet e2eDupSheet without overwriting Sheet1
+      const dupAutoSheetDeadline = Date.now() + 4500;
+      while (Date.now() < dupAutoSheetDeadline && e2eDupOwnedSheetWrites.length === 0) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(e2eDupOwnedSheetWrites.length >= 1, 'Expected Collection add to auto-sync to 2nd tab of Hunt Sheet');
+      assert.ok(e2eDupOwnedSheetWrites[0].path.includes('Owned Collection'));
+      assert.equal(e2eDupOwnedSheetWrites[0].body.values.length, 2);
+      assert.equal(e2eDupOwnedSheetWrites[0].body.values[0].length, 11);
+      assert.equal(dupSheetTabs.length, 2);
+
       // Switch to Hunt mode -> verify Tracks Owned overlap badge renders from shared manual tracklist + graduate CPCA-1004
       await pageC.click('#modeHuntBtn');
       await pageC.waitForFunction(() => (document.getElementById('albumGrid')?.innerHTML || '').includes('Tracks Owned: 2/2'));
@@ -1469,7 +1502,18 @@ async function main() {
       await pageC.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Synced 2 owned row(s) to Google Sheet'));
       assert.ok(e2eOwnedSheetWrites.length >= 1, 'Expected Owned Google Sheet write');
       assert.equal(e2eOwnedSheetWrites[e2eOwnedSheetWrites.length - 1].body.values.length, 3);
-      assert.equal(e2eOwnedSheetWrites[e2eOwnedSheetWrites.length - 1].body.values[0].length, 11);
+      assert.equal(e2eOwnedSheetWrites.length > 0 && e2eOwnedSheetWrites[e2eOwnedSheetWrites.length - 1].body.values[0].length, 11);
+      const userStateDeadline = Date.now() + 3000;
+      let syncedOwnedUrlToD1 = false;
+      while (Date.now() < userStateDeadline) {
+        const rows = db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '2002'");
+        if (rows[0] && (rows[0].state_json || '').includes('e2eOwnedSheet/edit#gid=77')) {
+          syncedOwnedUrlToD1 = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(syncedOwnedUrlToD1, true, 'Expected ownedSheetUrl preference to sync to Cloudflare D1 user_state');
       await pageC.click('#closeCollectionBackupBtn');
       await pageC.waitForSelector('#collectionBackupModal', { state: 'hidden' });
 
@@ -1522,6 +1566,12 @@ async function main() {
         return html.includes('E2E-1001') && html.includes('E2E-REPL-2') && !html.includes('E2E-MRG-1');
       });
       await pageC2.waitForSelector('img[src="https://custom.e2e.example/owned-cover.svg"]');
+      await pageC2.click('#collectionBackupBtn');
+      await pageC2.waitForSelector('#collectionBackupModal.open');
+      assert.equal(await pageC2.inputValue('#ownedSheetUrlInput'), 'https://docs.google.com/spreadsheets/d/e2eOwnedSheet/edit#gid=77');
+      assert.equal(await pageC2.isChecked('#ownedSheetAutoSyncCheckbox'), true);
+      await pageC2.click('#closeCollectionBackupBtn');
+      await pageC2.waitForSelector('#collectionBackupModal', { state: 'hidden' });
       await assertNoHorizontalOverflow(pageC2, 'Device C2 multi-device Collection mobile 375px');
 
       // Block Worker network requests & reload -> restores converged Collection cleanly from Chromium IndexedDB offline

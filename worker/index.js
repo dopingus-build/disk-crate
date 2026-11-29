@@ -25,6 +25,7 @@ const VALID_MEDIA_TYPES = new Set(['CD', 'BD', 'DVD', 'Digital']);
 const PROHIBITED_DOMAINS = ['vgmdb.net', 'wikia.nocookie.net', 'fandom.com', 'cdjapan.co.jp'];
 const MAX_COLLECTION_BATCH_ITEMS = 100;
 const MAX_HUNT_ADDITIONS = 200;
+const DEFAULT_OWNED_SHEET_TAB_TITLE = 'Owned Collection';
 const OWNED_SHEET_HEADERS = [
   'Catalog Number',
   'Edition',
@@ -356,6 +357,16 @@ function validateSyncPayload(payload) {
       return { valid: false, error: 'activeCatalogUrl must be a string <= 2048 characters or null' };
     }
   }
+  if (payload.ownedSheetUrl !== undefined && payload.ownedSheetUrl !== null) {
+    if (typeof payload.ownedSheetUrl !== 'string' || payload.ownedSheetUrl.length > 2048) {
+      return { valid: false, error: 'ownedSheetUrl must be a string <= 2048 characters or null' };
+    }
+  }
+  if (payload.autoSyncOwnedSheet !== undefined && payload.autoSyncOwnedSheet !== null) {
+    if (typeof payload.autoSyncOwnedSheet !== 'boolean') {
+      return { valid: false, error: 'autoSyncOwnedSheet must be a boolean' };
+    }
+  }
   if (!isPlainObject(payload.catalogs)) {
     return { valid: false, error: 'catalogs must be a plain object keyed by storage prefix' };
   }
@@ -672,9 +683,14 @@ function extractSheetIdFromUrl(sheetUrl) {
   return match ? match[1] : null;
 }
 
-function extractSheetGidFromUrl(sheetUrl) {
+function extractRawSheetGid(sheetUrl) {
   const match = String(sheetUrl || '').trim().match(/(?:[?&#])gid=(\d+)/i);
-  return match && match[1] !== '0' ? match[1] : null;
+  return match ? match[1] : null;
+}
+
+function extractSheetGidFromUrl(sheetUrl) {
+  const gid = extractRawSheetGid(sheetUrl);
+  return gid !== null && gid !== '0' ? gid : null;
 }
 
 function base64ToArrayBuffer(b64) {
@@ -1664,10 +1680,119 @@ async function recordSheetSyncWrite(db, claimsSub, currentSeq, hourWindow, utcDa
   await incrementDailyUsage(db, utcDate, 1);
 }
 
+async function resolveOrCreateOwnedTabInfo(sheetsBase, sheetId, sheetUrl, accessToken, fetchFn, options) {
+  const opts = options || {};
+  const autoCreateTab = Boolean(opts.autoCreateTab);
+  const huntSheetUrl = typeof opts.huntSheetUrl === 'string' ? opts.huntSheetUrl.trim() : '';
+  const huntSameSheet = Boolean(huntSheetUrl && extractSheetIdFromUrl(huntSheetUrl) === sheetId);
+
+  if (!autoCreateTab) {
+    if (huntSameSheet && (extractRawSheetGid(sheetUrl) || '0') === (extractRawSheetGid(huntSheetUrl) || '0')) {
+      const conflictErr = new Error('Target tab matches your Hunt list tab; choose a separate #gid= tab or enable 2nd-tab auto-create');
+      conflictErr.status = 400;
+      throw conflictErr;
+    }
+    return resolveSheetTabInfo(sheetsBase, sheetId, sheetUrl, accessToken, fetchFn);
+  }
+
+  const metaUrl =
+    sheetsBase +
+    '/v4/spreadsheets/' +
+    encodeURIComponent(sheetId) +
+    '?fields=sheets.properties(sheetId,title)';
+  const metaRes = await fetchFn(metaUrl, {
+    method: 'GET',
+    headers: { Authorization: 'Bearer ' + accessToken }
+  });
+  if (!metaRes.ok) {
+    throw new Error('Google Sheets metadata read failed (HTTP ' + metaRes.status + ')');
+  }
+  const metaData = await metaRes.json();
+  const sheets = Array.isArray(metaData && metaData.sheets) ? metaData.sheets : [];
+  const firstProps = sheets[0] && sheets[0].properties ? sheets[0].properties : {};
+  const firstSheetId = firstProps.sheetId !== undefined ? Number(firstProps.sheetId) : 0;
+  const huntRawGid = huntSameSheet ? extractRawSheetGid(huntSheetUrl) : null;
+  const huntNumericId = huntSameSheet ? (huntRawGid !== null ? Number(huntRawGid) : firstSheetId) : null;
+  const reqRawGid = extractRawSheetGid(sheetUrl);
+  const reqNumericId = reqRawGid !== null ? Number(reqRawGid) : firstSheetId;
+  const collidesWithHunt = huntSameSheet && reqNumericId === huntNumericId;
+
+  function formatTabResult(title, gidNum, created) {
+    const cleanTitle = title ? String(title) : null;
+    const cleanGid = gidNum !== undefined && gidNum !== null ? String(gidNum) : '0';
+    return {
+      rangePrefix: cleanTitle ? "'" + cleanTitle.replace(/'/g, "''") + "'!" : '',
+      tabTitle: cleanTitle,
+      tabGid: cleanGid,
+      createdTab: Boolean(created),
+      resolvedSheetUrl: 'https://docs.google.com/spreadsheets/d/' + sheetId + '/edit#gid=' + cleanGid
+    };
+  }
+
+  if (!collidesWithHunt && reqRawGid !== null) {
+    const matchedSheet = sheets.find(function (s) {
+      return s && s.properties && Number(s.properties.sheetId) === reqNumericId;
+    });
+    if (matchedSheet && matchedSheet.properties) {
+      return formatTabResult(matchedSheet.properties.title, matchedSheet.properties.sheetId, false);
+    }
+  }
+
+  if (!collidesWithHunt && reqRawGid === null && !huntSameSheet) {
+    return formatTabResult(firstProps.title || null, firstSheetId, false);
+  }
+
+  const desiredTitle =
+    typeof opts.tabTitle === 'string' && opts.tabTitle.trim()
+      ? opts.tabTitle.trim().slice(0, 100)
+      : DEFAULT_OWNED_SHEET_TAB_TITLE;
+  const existingOwned = sheets.find(function (s) {
+    return (
+      s &&
+      s.properties &&
+      Number(s.properties.sheetId) !== huntNumericId &&
+      String(s.properties.title || '').trim().toLowerCase() === desiredTitle.toLowerCase()
+    );
+  });
+  if (existingOwned && existingOwned.properties) {
+    return formatTabResult(existingOwned.properties.title, existingOwned.properties.sheetId, false);
+  }
+
+  const nameInUse = sheets.some(function (s) {
+    return s && s.properties && String(s.properties.title || '').trim().toLowerCase() === desiredTitle.toLowerCase();
+  });
+  const createTitle = nameInUse ? desiredTitle + ' (2)' : desiredTitle;
+
+  const addRes = await fetchFn(sheetsBase + '/v4/spreadsheets/' + encodeURIComponent(sheetId) + ':batchUpdate', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + accessToken,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      requests: [{ addSheet: { properties: { title: createTitle } } }]
+    })
+  });
+  if (!addRes.ok) {
+    throw new Error('Google Sheets addSheet failed (HTTP ' + addRes.status + ')');
+  }
+  const addData = await addRes.json();
+  const addedProps =
+    addData &&
+    Array.isArray(addData.replies) &&
+    addData.replies[0] &&
+    addData.replies[0].addSheet &&
+    addData.replies[0].addSheet.properties;
+  if (!addedProps || !addedProps.title) {
+    throw new Error('Google Sheets addSheet response missing tab properties');
+  }
+  return formatTabResult(addedProps.title, addedProps.sheetId, true);
+}
+
 async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
   const ctx = await checkSheetWriteAuthAndQuota(request, env, corsHeaders, nowMs);
   if (ctx.errorResponse) return ctx.errorResponse;
-  const { claims, utcDate, resetsAt, hourWindow, existingSync, sheetUrl, sheetId } = ctx;
+  const { claims, utcDate, resetsAt, hourWindow, existingSync, body, sheetUrl, sheetId } = ctx;
 
   const sa = parseGoogleServiceAccount(env);
   if (!sa) {
@@ -1690,7 +1815,11 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
     const fetchFn = getFetch();
     const accessToken = await getGoogleServiceAccountToken(sa, env, nowMs);
     const sheetsBase = ((env && env.GOOGLE_SHEETS_API_BASE_URL) || 'https://sheets.googleapis.com').replace(/\/+$/, '');
-    const tabInfo = await resolveSheetTabInfo(sheetsBase, sheetId, sheetUrl, accessToken, fetchFn);
+    const tabInfo = await resolveOrCreateOwnedTabInfo(sheetsBase, sheetId, sheetUrl, accessToken, fetchFn, {
+      autoCreateTab: Boolean(body && body.autoCreateTab),
+      tabTitle: body && typeof body.tabTitle === 'string' ? body.tabTitle : '',
+      huntSheetUrl: body && typeof body.huntSheetUrl === 'string' ? body.huntSheetUrl : ''
+    });
     const rangePrefix = tabInfo.rangePrefix;
 
     const clearA1 = rangePrefix + 'A1:K5000';
@@ -1736,24 +1865,27 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
     const currentSeq = existingSync ? Number(existingSync.next_seq) || 0 : 0;
     await recordSheetSyncWrite(env.DB, claims.sub, currentSeq, hourWindow, utcDate);
 
-    return jsonResponse(
-      {
-        ok: true,
-        writtenRows: activeItems.length,
-        tabTitle: tabInfo.tabTitle,
-        resetsAt: resetsAt
-      },
-      200,
-      corsHeaders
-    );
+    const payload = {
+      ok: true,
+      writtenRows: activeItems.length,
+      tabTitle: tabInfo.tabTitle,
+      tabGid: tabInfo.tabGid || null,
+      resolvedSheetUrl: tabInfo.resolvedSheetUrl || null,
+      resetsAt: resetsAt
+    };
+    if (tabInfo.createdTab) {
+      payload.createdTab = true;
+    }
+    return jsonResponse(payload, 200, corsHeaders);
   } catch (err) {
+    const statusCode = err && err.status === 400 ? 400 : 502;
     return jsonResponse(
       {
         ok: false,
         error: err && err.message ? err.message : String(err),
         resetsAt: resetsAt
       },
-      502,
+      statusCode,
       corsHeaders
     );
   }
@@ -2088,6 +2220,7 @@ module.exports = {
   getNextUtcMidnightIso: getNextUtcMidnightIso,
   getHourWindow: getHourWindow,
   extractSheetIdFromUrl: extractSheetIdFromUrl,
+  extractRawSheetGid: extractRawSheetGid,
   extractSheetGidFromUrl: extractSheetGidFromUrl,
   parseGoogleServiceAccount: parseGoogleServiceAccount
 };

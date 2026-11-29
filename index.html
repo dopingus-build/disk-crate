@@ -449,13 +449,18 @@
       </div>
 
       <div class="owned-sheet-sync-box">
-        <label for="ownedSheetUrlInput" style="font-size:11px; font-weight:700; color:var(--text-muted);">Owned Collection Google Sheet URL (optional <code>#gid=</code> tab supported)</label>
+        <label for="ownedSheetUrlInput" style="font-size:11px; font-weight:700; color:var(--text-muted);">Owned Collection Google Sheet URL (auto-creates 2nd tab &ldquo;Owned Collection&rdquo; or specify <code>#gid=</code>)</label>
         <div id="ownedSheetBotBanner" class="catalog-url-pill hidden"></div>
         <div class="release-lookup-row">
-          <input id="ownedSheetUrlInput" class="drawer-input" type="url" placeholder="https://docs.google.com/spreadsheets/d/.../edit#gid=..." />
+          <input id="ownedSheetUrlInput" class="drawer-input" type="url" placeholder="Uses Hunt Sheet 2nd tab automatically, or paste Sheet #gid= URL" />
           <button id="importOwnedSheetBtn" type="button" class="btn">Import Sheet</button>
           <button id="pushOwnedSheetBtn" type="button" class="btn btn-primary">Sync to Sheet</button>
         </div>
+        <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+          <input id="ownedSheetAutoSyncCheckbox" type="checkbox" checked />
+          <span>Auto-sync Collection edits to Google Sheet 2nd tab</span>
+        </label>
+        <div id="ownedSheetAutoSyncHint" class="preset-sub" style="margin-top:4px;"></div>
       </div>
     </div>
   </div>

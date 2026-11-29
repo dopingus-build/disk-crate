@@ -7129,4 +7129,205 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     await corruptApp.flush();
     assert.equal(corruptApp.elements.get('albumGrid').innerHTML.includes('Hunt Append Album'), false);
   });
+
+  it('auto-syncs Owned Collection to Google Sheet 2nd tab, persists resolvedSheetUrl, and syncs prefs across devices', async () => {
+    const crypto = require('node:crypto');
+    const syncMod = require('../js/sync.js');
+    function makeJwt(sub, login) {
+      const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify({ purpose: 'session', sub: String(sub), login: String(login), exp: Math.floor(Date.now() / 1000) + 7200 })).toString('base64url');
+      const sig = crypto.createHmac('sha256', 'secret').update(h + '.' + p).digest('base64url');
+      return `${h}.${p}.${sig}`;
+    }
+
+    const huntSheetUrl = 'https://docs.google.com/spreadsheets/d/autoSheet1/edit';
+    const sheetCsv = 'Got it?,Category,Artist,Title,Catalog Number\nFALSE,Rock,Art1,Title1,CAT-1';
+    const sharedBacking = { stores: new Map() };
+    const idb = makeLocalIdb(sharedBacking);
+    const sheetSyncCalls = [];
+    const cloudPushes = [];
+    let sheetResponseMode = 'created';
+
+    const opts = {
+      syncApiUrl: 'https://sync.example',
+      savedCatalogUrl: huntSheetUrl,
+      initialStorage: {
+        [syncMod.SYNC_TOKEN_KEY]: makeJwt('501', 'alice')
+      },
+      indexedDBImpl: idb,
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://docs.google.com/spreadsheets/d/autoSheet1/')) {
+          return new Response(sheetCsv, { status: 200 });
+        }
+        if (u === 'https://sync.example/api/state' && (!init.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ ok: true, state: null, shareUrl: 'https://sync.example/api/share/tok' }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/state' && init.method === 'PUT') {
+          cloudPushes.push(JSON.parse(init.body || '{}'));
+          return new Response(JSON.stringify({ ok: true, updatedAt: Date.now() }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/collection') {
+          return new Response(JSON.stringify({ ok: true, items: [], hasMore: false, latestSeq: 0 }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/collection/batch') {
+          const b = JSON.parse(init.body || '{}');
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              accepted: b.items.map((x, idx) => ({ id: x.id, syncSeq: idx + 1, clientUpdatedAt: x.clientUpdatedAt })),
+              conflicts: [],
+              latestSeq: b.items.length
+            }),
+            { status: 200 }
+          );
+        }
+        if (u === 'https://sync.example/api/collection/sheet-sync') {
+          const payload = JSON.parse(init.body || '{}');
+          sheetSyncCalls.push(payload);
+          if (sheetResponseMode === 'created') {
+            sheetResponseMode = 'update';
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                writtenRows: 1,
+                tabTitle: 'Owned Collection',
+                tabGid: '88',
+                createdTab: true,
+                resolvedSheetUrl: 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88'
+              }),
+              { status: 200 }
+            );
+          }
+          if (sheetResponseMode === 'update') {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                writtenRows: 1,
+                tabTitle: 'Owned Collection',
+                tabGid: '88',
+                resolvedSheetUrl: 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88'
+              }),
+              { status: 200 }
+            );
+          }
+          if (sheetResponseMode === 'skipped') {
+            return new Response(JSON.stringify({ ok: false, skipped: true, reason: 'service_account_not_configured' }), { status: 200 });
+          }
+          if (sheetResponseMode === 'error') {
+            return new Response(JSON.stringify({ ok: false, error: 'temporary sheet error' }), { status: 502 });
+          }
+          if (sheetResponseMode === 'paused') {
+            return new Response(JSON.stringify({ ok: false, paused: true, resetsAt: '00:00 UTC' }), { status: 503 });
+          }
+        }
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    };
+
+    const app = await bootApp(opts);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Switch to Collection & add a release -> automatically syncs 2nd tab and persists #gid=88
+    await app.clickElement('modeCollectionBtn');
+    await app.clickElement('addReleaseBtn');
+    await app.inputText('rfArtist', 'Auto Sheet Artist');
+    await app.inputText('rfTitle', 'Auto Sheet Album');
+    await app.inputText('rfCatNo', 'AUTO-01');
+    await app.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(sheetSyncCalls.length, 1);
+    assert.equal(sheetSyncCalls[0].autoCreateTab, true);
+    assert.equal(sheetSyncCalls[0].tabTitle, 'Owned Collection');
+    assert.equal(sheetSyncCalls[0].huntSheetUrl, 'https://docs.google.com/spreadsheets/d/autoSheet1/export?format=csv');
+    assert.equal(app.elements.get('ownedSheetUrlInput').value, 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88');
+    assert.ok(app.elements.get('ownedSheetAutoSyncHint').textContent.includes('Owned Collection'));
+
+    // Second edit hits update branch (resolvedSheetUrl === ownedSheetUrl) + cloud push carries ownedSheetUrl & autoSyncOwnedSheet
+    app.triggerDocumentClick('edit-owned', { 'data-id': 'own-auto-01' });
+    await app.inputText('rfNotes', 'Second sync');
+    await app.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sheetSyncCalls.length, 2);
+    assert.equal(sheetSyncCalls[1].googleSheetUrl, 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88');
+    assert.ok(cloudPushes.some((p) => p.ownedSheetUrl === 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88' && p.autoSyncOwnedSheet === true));
+
+    // Skipped, error, and paused responses in autoSyncOwnedSheetNow remain non-blocking
+    sheetResponseMode = 'skipped';
+    app.triggerDocumentClick('edit-owned', { 'data-id': 'own-auto-01' });
+    await app.inputText('rfNotes', 'Skipped check');
+    await app.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(app.elements.get('ownedSheetAutoSyncHint').textContent.includes('service account not configured'));
+
+    sheetResponseMode = 'error';
+    app.triggerDocumentClick('edit-owned', { 'data-id': 'own-auto-01' });
+    await app.inputText('rfNotes', 'Err check');
+    await app.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(app.elements.get('ownedSheetAutoSyncHint').textContent.includes('temporary sheet error'));
+
+    // Open Backup modal & toggle Auto-sync off -> stops further automatic sheet-sync calls; manual Sync to Sheet w/ empty input creates/uses Hunt Sheet 2nd tab
+    await app.clickElement('collectionBackupBtn');
+    const chk = app.elements.get('ownedSheetAutoSyncCheckbox');
+    chk.checked = false;
+    chk.dispatchEvent({ type: 'change', target: chk, preventDefault() {}, stopPropagation() {} });
+    await app.flush();
+    assert.ok(app.elements.get('toast').textContent.includes('paused'));
+    assert.ok(app.elements.get('ownedSheetAutoSyncHint').textContent.includes('Auto-sync off'));
+
+    const callsBeforeDisabled = sheetSyncCalls.length;
+    app.triggerDocumentClick('edit-owned', { 'data-id': 'own-auto-01' });
+    await app.inputText('rfNotes', 'No auto sheet');
+    await app.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sheetSyncCalls.length, callsBeforeDisabled);
+
+    // Re-enable auto-sync -> paused (503) response branch + manual Sync to Sheet w/ blank input
+    chk.checked = true;
+    chk.dispatchEvent({ type: 'change', target: chk, preventDefault() {}, stopPropagation() {} });
+    await app.flush();
+    sheetResponseMode = 'created';
+    await app.inputText('ownedSheetUrlInput', '');
+    await app.clickElement('pushOwnedSheetBtn');
+    await app.flush();
+    assert.ok(app.elements.get('toast').textContent.includes('Created "Owned Collection" tab & synced'));
+
+    // Multi-device startup pulls ownedSheetUrl + autoSyncOwnedSheet from cloud user_state
+    const device2 = await bootApp({
+      search: '?mode=collection',
+      syncApiUrl: 'https://sync.example',
+      initialStorage: {
+        [syncMod.SYNC_TOKEN_KEY]: makeJwt('501', 'alice')
+      },
+      indexedDBImpl: makeLocalIdb({ stores: new Map() }),
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u === 'https://sync.example/api/state' && (!init.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              state: {
+                schemaVersion: 1,
+                updatedAt: 999999,
+                catalogs: {},
+                ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88',
+                autoSyncOwnedSheet: false
+              }
+            }),
+            { status: 200 }
+          );
+        }
+        if (u === 'https://sync.example/api/collection') {
+          return new Response(JSON.stringify({ ok: true, items: [], hasMore: false, latestSeq: 0 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    await device2.clickElement('collectionBackupBtn');
+    assert.equal(device2.elements.get('ownedSheetUrlInput').value, 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88');
+    assert.equal(device2.elements.get('ownedSheetAutoSyncCheckbox').checked, false);
+  });
 });

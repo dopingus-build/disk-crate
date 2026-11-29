@@ -79,6 +79,8 @@
   let collectionQuickFilter = 'all';
   let collectionCoverCache = {};
   let ownedSheetUrl = '';
+  let autoSyncOwnedSheet = true;
+  let ownedSheetLastStatus = '';
   let collectionSyncTimer = null;
   let collectionSyncInFlight = false;
   let collectionSyncPendingRerun = false;
@@ -983,6 +985,103 @@
     flushCloudPush(options);
   }
 
+  function syncOwnedSheetPrefsFromStorage() {
+    if (!sync || typeof sync.readOwnedSheetPrefs !== 'function') return;
+    const prefs = sync.readOwnedSheetPrefs(storage);
+    if (!prefs || !prefs.hasSaved) return;
+    if (prefs.ownedSheetUrl) ownedSheetUrl = prefs.ownedSheetUrl;
+    autoSyncOwnedSheet = prefs.autoSyncOwnedSheet !== false;
+  }
+
+  function renderOwnedSheetAutoSyncHint() {
+    const chk = document.getElementById('ownedSheetAutoSyncCheckbox');
+    if (chk) chk.checked = !!autoSyncOwnedSheet;
+    const hintEl = document.getElementById('ownedSheetAutoSyncHint');
+    if (!hintEl) return;
+    if (!autoSyncOwnedSheet) {
+      hintEl.textContent = 'Auto-sync off — use "Sync to Sheet" to update manually.';
+      return;
+    }
+    if (ownedSheetLastStatus) {
+      hintEl.textContent = ownedSheetLastStatus;
+      return;
+    }
+    const activeTarget = ownedSheetUrl || getActiveWritableGoogleSheetUrl();
+    hintEl.textContent = activeTarget
+      ? 'Enabled — Collection edits auto-sync to your Google Sheet 2nd tab.'
+      : 'Load a Hunt Google Sheet or paste a Sheet URL below to enable automatic 2nd-tab sync.';
+  }
+
+  async function persistOwnedSheetPrefs(url, autoSyncFlag, triggerCloudPush) {
+    const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    ownedSheetUrl = cleanUrl;
+    if (typeof autoSyncFlag === 'boolean') {
+      autoSyncOwnedSheet = autoSyncFlag;
+    }
+    if (db && typeof db.getSyncMeta === 'function' && typeof db.putSyncMeta === 'function') {
+      const meta = (await db.getSyncMeta('collectionSync')) || { lastSyncSeq: 0, lastPulledAt: 0, lastPushedAt: 0 };
+      meta.lastOwnedSheetUrl = cleanUrl;
+      await db.putSyncMeta('collectionSync', meta);
+    }
+    if (sync && typeof sync.writeOwnedSheetPrefs === 'function') {
+      sync.writeOwnedSheetPrefs(storage, {
+        ownedSheetUrl: cleanUrl || null,
+        autoSyncOwnedSheet: autoSyncOwnedSheet
+      });
+    }
+    const sheetInput = document.getElementById('ownedSheetUrlInput');
+    if (sheetInput && cleanUrl) {
+      sheetInput.value = cleanUrl;
+    }
+    renderOwnedSheetAutoSyncHint();
+    if (triggerCloudPush) {
+      scheduleCloudPush();
+    }
+  }
+
+  function getEffectiveOwnedSheetTarget() {
+    const huntUrl = getActiveWritableGoogleSheetUrl();
+    const targetUrl = ownedSheetUrl || huntUrl;
+    if (!targetUrl || (sheetAdapter && !sheetAdapter.isGoogleSheetCsvUrl(targetUrl))) {
+      return null;
+    }
+    return { targetUrl: targetUrl, huntSheetUrl: huntUrl };
+  }
+
+  async function autoSyncOwnedSheetNow(options) {
+    if (!autoSyncOwnedSheet || !sync || !syncApiUrl || !syncSession || typeof sync.pushOwnedSheetSync !== 'function' || syncPausedUntil) {
+      return null;
+    }
+    const target = getEffectiveOwnedSheetTarget();
+    if (!target) return null;
+    const res = await sync.pushOwnedSheetSync(syncApiUrl, syncSession.token, target.targetUrl, undefined, {
+      autoCreateTab: true,
+      tabTitle: 'Owned Collection',
+      huntSheetUrl: target.huntSheetUrl,
+      keepalive: Boolean(options && options.keepalive)
+    });
+    if (res && res.ok) {
+      const tabName = res.tabTitle || 'Owned Collection';
+      ownedSheetLastStatus = 'Auto-synced ' + res.writtenRows + ' row(s) to "' + tabName + '"';
+      if (res.resolvedSheetUrl && res.resolvedSheetUrl !== ownedSheetUrl) {
+        await persistOwnedSheetPrefs(res.resolvedSheetUrl, autoSyncOwnedSheet, true);
+      } else {
+        renderOwnedSheetAutoSyncHint();
+      }
+      return res;
+    }
+    if (res && res.paused) {
+      syncPausedUntil = res.resetsAt || '00:00 UTC';
+      ownedSheetLastStatus = 'Auto-sync paused until 00:00 UTC';
+    } else if (res && res.skipped) {
+      ownedSheetLastStatus = 'Google Sheet service account not configured on Worker';
+    } else if (res && res.error) {
+      ownedSheetLastStatus = 'Google Sheet auto-sync pending: ' + res.error;
+    }
+    renderOwnedSheetAutoSyncHint();
+    return res;
+  }
+
   async function hydrateOwnedFromDb() {
     if (!db || typeof db.getAllOwnedReleases !== 'function') return;
     try {
@@ -997,6 +1096,7 @@
       if (meta && meta.lastOwnedSheetUrl) {
         ownedSheetUrl = String(meta.lastOwnedSheetUrl);
       }
+      syncOwnedSheetPrefsFromStorage();
       rebuildOwnedStateAndCovers();
       updateBatchGraduateButton();
       if (hasLoadedCatalog || isCollectionMode()) {
@@ -1062,6 +1162,9 @@
 
       if (res.pulledCount > 0 || res.conflictCount > 0 || res.pushedCount > 0) {
         await hydrateOwnedFromDb();
+      }
+      if (res.pushedCount > 0 && !opts.skipSheetSync) {
+        await autoSyncOwnedSheetNow({ keepalive: Boolean(opts.keepalive) });
       }
       if (!opts.quietOnIdle || isCollectionMode() || res.pulledCount > 0 || res.pushedCount > 0) {
         updateSyncUI('Synced', 'ok');
@@ -3583,6 +3686,7 @@
       if (sheetInput && !sheetInput.value && ownedSheetUrl) {
         sheetInput.value = ownedSheetUrl;
       }
+      renderOwnedSheetAutoSyncHint();
       renderSheetSyncBotBanner();
       if (!sheetSyncBotEmail) {
         loadSheetSyncBotInfo();
@@ -3708,12 +3812,16 @@
     }
 
     async function persistLastOwnedSheetUrl(url) {
-      ownedSheetUrl = url;
-      if (db && typeof db.getSyncMeta === 'function' && typeof db.putSyncMeta === 'function') {
-        const meta = (await db.getSyncMeta('collectionSync')) || { lastSyncSeq: 0, lastPulledAt: 0, lastPushedAt: 0 };
-        meta.lastOwnedSheetUrl = url;
-        await db.putSyncMeta('collectionSync', meta);
-      }
+      await persistOwnedSheetPrefs(url, autoSyncOwnedSheet, true);
+    }
+
+    const ownedSheetAutoSyncCheckbox = document.getElementById('ownedSheetAutoSyncCheckbox');
+    if (ownedSheetAutoSyncCheckbox) {
+      ownedSheetAutoSyncCheckbox.addEventListener('change', async function () {
+        const enabled = Boolean(ownedSheetAutoSyncCheckbox.checked);
+        await persistOwnedSheetPrefs(ownedSheetUrl, enabled, true);
+        showToast(enabled ? 'Collection Google Sheet auto-sync enabled' : 'Collection Google Sheet auto-sync paused');
+      });
     }
 
     const importOwnedSheetBtn = document.getElementById('importOwnedSheetBtn');
@@ -3755,16 +3863,29 @@
           return;
         }
         const inputEl = document.getElementById('ownedSheetUrlInput');
-        const rawUrl = inputEl ? inputEl.value.trim() : '';
-        if (!rawUrl || (sheetAdapter && !sheetAdapter.isGoogleSheetCsvUrl(rawUrl))) {
+        const rawInputUrl = inputEl ? inputEl.value.trim() : '';
+        const fallbackUrl = rawInputUrl ? '' : getActiveWritableGoogleSheetUrl();
+        const targetUrl = rawInputUrl || fallbackUrl;
+        if (!targetUrl || (sheetAdapter && !sheetAdapter.isGoogleSheetCsvUrl(targetUrl))) {
           showToast('Enter a valid Google Sheet URL');
           return;
         }
-        await persistLastOwnedSheetUrl(rawUrl);
-        await syncCollectionNow();
-        const res = await sync.pushOwnedSheetSync(syncApiUrl, syncSession.token, rawUrl);
+        await persistLastOwnedSheetUrl(targetUrl);
+        await syncCollectionNow({ skipSheetSync: true });
+        const res = await sync.pushOwnedSheetSync(syncApiUrl, syncSession.token, targetUrl, undefined, {
+          autoCreateTab: true,
+          tabTitle: 'Owned Collection',
+          huntSheetUrl: getActiveWritableGoogleSheetUrl()
+        });
         if (res.ok) {
-          showToast('Synced ' + res.writtenRows + ' owned row(s) to Google Sheet');
+          const finalUrl = res.resolvedSheetUrl || targetUrl;
+          ownedSheetLastStatus = 'Synced ' + res.writtenRows + ' row(s) to "' + (res.tabTitle || 'Owned Collection') + '"';
+          await persistOwnedSheetPrefs(finalUrl, autoSyncOwnedSheet, true);
+          showToast(
+            res.createdTab
+              ? 'Created "' + (res.tabTitle || 'Owned Collection') + '" tab & synced ' + res.writtenRows + ' owned row(s) to Google Sheet'
+              : 'Synced ' + res.writtenRows + ' owned row(s) to Google Sheet'
+          );
         } else if (res.skipped) {
           showToast('Sheet sync unavailable: service account not configured');
         } else {
@@ -4324,6 +4445,7 @@
           if (pullRes.state) {
             const mergeRes = sync.mergeAndApplyCloudState(storage, localPayload, pullRes.state);
             needsCloudBackfill = mergeRes.changedRemote;
+            syncOwnedSheetPrefsFromStorage();
           } else if (Object.keys(localPayload.catalogs).length > 0 || localPayload.activeCatalogUrl) {
             needsCloudBackfill = true;
           }

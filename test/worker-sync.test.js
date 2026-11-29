@@ -13,7 +13,8 @@ const {
   getAllowedOrigins,
   getUtcDateString,
   getNextUtcMidnightIso,
-  getHourWindow
+  getHourWindow,
+  extractRawSheetGid
 } = require('../worker/index.js');
 
 const DEFAULT_ORIGIN = 'https://dopingus-build.github.io';
@@ -2460,6 +2461,358 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
         async () => { throw new Error('offline'); }
       );
       assert.equal(clientErr.offline, true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      sqlite.close();
+    }
+  });
+
+  it('auto-creates Owned Collection 2nd tab, prevents Hunt-tab overwrite, and syncs ownedSheetUrl + autoSyncOwnedSheet prefs', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const crypto = require('node:crypto');
+    const syncMod = require('../js/sync.js');
+    // 1) validateSyncPayload + /api/share sanitization for ownedSheetUrl & autoSyncOwnedSheet
+    assert.equal(validateSyncPayload({ schemaVersion: 1, catalogs: {}, ownedSheetUrl: 123 }).valid, false);
+    assert.equal(validateSyncPayload({ schemaVersion: 1, catalogs: {}, ownedSheetUrl: 'x'.repeat(2049) }).valid, false);
+    assert.equal(validateSyncPayload({ schemaVersion: 1, catalogs: {}, autoSyncOwnedSheet: 'yes' }).valid, false);
+    assert.equal(
+      validateSyncPayload({
+        schemaVersion: 1,
+        catalogs: {},
+        ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/abc/edit#gid=88',
+        autoSyncOwnedSheet: false
+      }).valid,
+      true
+    );
+    assert.equal(validateSyncPayload({ schemaVersion: 1, catalogs: {}, ownedSheetUrl: null, autoSyncOwnedSheet: null }).valid, true);
+
+    assert.equal(extractRawSheetGid('https://docs.google.com/spreadsheets/d/abc/edit#gid=0'), '0');
+    assert.equal(extractRawSheetGid('https://docs.google.com/spreadsheets/d/abc/edit'), null);
+
+    // 2) sync.js readOwnedSheetPrefs, writeOwnedSheetPrefs, buildLocalSyncPayload, mergeAndApplyCloudState, pushOwnedSheetSync
+    const mem = new Map();
+    const mockStorage = {
+      safeGetItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      safeSetItem: (k, v) => mem.set(k, String(v)),
+      safeRemoveItem: (k) => mem.delete(k)
+    };
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(null), { hasSaved: false, ownedSheetUrl: null, autoSyncOwnedSheet: true });
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(mockStorage), { hasSaved: false, ownedSheetUrl: null, autoSyncOwnedSheet: true });
+    mockStorage.safeSetItem(syncMod.OWNED_SHEET_PREFS_KEY, '{corrupt');
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(mockStorage), { hasSaved: false, ownedSheetUrl: null, autoSyncOwnedSheet: true });
+    mockStorage.safeSetItem(syncMod.OWNED_SHEET_PREFS_KEY, '"str"');
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(mockStorage), { hasSaved: false, ownedSheetUrl: null, autoSyncOwnedSheet: true });
+
+    syncMod.writeOwnedSheetPrefs(null, {});
+    syncMod.writeOwnedSheetPrefs(mockStorage, {
+      ownedSheetUrl: '  https://docs.google.com/spreadsheets/d/s1/edit#gid=88  ',
+      autoSyncOwnedSheet: false
+    });
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(mockStorage), {
+      hasSaved: true,
+      ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88',
+      autoSyncOwnedSheet: false
+    });
+    const localWithPrefs = syncMod.buildLocalSyncPayload(mockStorage, null, null, null, 100);
+    assert.equal(localWithPrefs.ownedSheetUrl, 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88');
+    assert.equal(localWithPrefs.autoSyncOwnedSheet, false);
+
+    // Local newer vs cloud newer merge paths for ownedSheetUrl & autoSyncOwnedSheet
+    const cloudOlderMerge = syncMod.mergeAndApplyCloudState(
+      mockStorage,
+      { schemaVersion: 1, updatedAt: 500, catalogs: {}, ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/localNew/edit#gid=2', autoSyncOwnedSheet: false },
+      { schemaVersion: 1, updatedAt: 100, catalogs: {}, ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/cloudOld/edit#gid=3', autoSyncOwnedSheet: true }
+    );
+    assert.equal(cloudOlderMerge.merged.ownedSheetUrl, 'https://docs.google.com/spreadsheets/d/localNew/edit#gid=2');
+    assert.equal(cloudOlderMerge.merged.autoSyncOwnedSheet, false);
+
+    const cloudNewerMerge = syncMod.mergeAndApplyCloudState(
+      mockStorage,
+      { schemaVersion: 1, updatedAt: 100, catalogs: {}, autoSyncOwnedSheet: false },
+      { schemaVersion: 1, updatedAt: 900, catalogs: {}, ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/cloudNew/edit#gid=99', autoSyncOwnedSheet: true }
+    );
+    assert.equal(cloudNewerMerge.merged.ownedSheetUrl, 'https://docs.google.com/spreadsheets/d/cloudNew/edit#gid=99');
+    assert.equal(cloudNewerMerge.merged.autoSyncOwnedSheet, true);
+    assert.equal(syncMod.readOwnedSheetPrefs(mockStorage).ownedSheetUrl, 'https://docs.google.com/spreadsheets/d/cloudNew/edit#gid=99');
+
+    // Cloud only has ownedSheetUrl while local has autoSyncOwnedSheet (and vice versa)
+    const fallbackAutoMerge = syncMod.mergeAndApplyCloudState(
+      mockStorage,
+      { schemaVersion: 1, updatedAt: 900, catalogs: {}, ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/l2/edit' },
+      { schemaVersion: 1, updatedAt: 100, catalogs: {}, autoSyncOwnedSheet: false }
+    );
+    assert.equal(fallbackAutoMerge.merged.autoSyncOwnedSheet, false);
+
+    const cloudOnlyBoolMerge = syncMod.mergeAndApplyCloudState(
+      mockStorage,
+      { schemaVersion: 1, updatedAt: 100, catalogs: {}, ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/l3/edit' },
+      { schemaVersion: 1, updatedAt: 900, catalogs: {}, ownedSheetUrl: null }
+    );
+    assert.equal(cloudOnlyBoolMerge.merged.ownedSheetUrl, 'https://docs.google.com/spreadsheets/d/l3/edit');
+    assert.equal(cloudOnlyBoolMerge.merged.autoSyncOwnedSheet, true);
+
+    syncMod.applySyncedStateToStorage(mockStorage, { schemaVersion: 1, updatedAt: 1000, catalogs: {}, ownedSheetUrl: null, autoSyncOwnedSheet: false });
+    assert.deepEqual(syncMod.readOwnedSheetPrefs(mockStorage), { hasSaved: true, ownedSheetUrl: null, autoSyncOwnedSheet: false });
+
+    // pushOwnedSheetSync forwards autoCreateTab, tabTitle, huntSheetUrl, and keepalive
+    let capturedPushInit = null;
+    const clientPushRes = await syncMod.pushOwnedSheetSync(
+      'https://sync.example',
+      'tok',
+      'https://docs.google.com/spreadsheets/d/s1/edit',
+      async (_url, init) => {
+        capturedPushInit = init;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            writtenRows: 2,
+            tabTitle: 'Owned Collection',
+            tabGid: '88',
+            createdTab: true,
+            resolvedSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88'
+          }),
+          { status: 200 }
+        );
+      },
+      { autoCreateTab: true, tabTitle: 'Owned Collection', huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit', keepalive: true }
+    );
+    assert.equal(capturedPushInit.keepalive, true);
+    const capturedBody = JSON.parse(capturedPushInit.body);
+    assert.equal(capturedBody.autoCreateTab, true);
+    assert.equal(capturedBody.tabTitle, 'Owned Collection');
+    assert.equal(capturedBody.huntSheetUrl, 'https://docs.google.com/spreadsheets/d/s1/edit');
+    assert.equal(clientPushRes.createdTab, true);
+    assert.equal(clientPushRes.tabGid, '88');
+    assert.equal(clientPushRes.resolvedSheetUrl, 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88');
+
+    // 3) Worker POST /api/collection/sheet-sync 2nd-tab resolution, auto-creation, collision protection & /api/share stripping
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(fs.readFileSync(path.join(__dirname, '..', 'worker', 'schema.sql'), 'utf8'));
+    const sqliteDb = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...params) {
+            return {
+              async first() {
+                const row = stmt.get(...params);
+                return row === undefined ? null : row;
+              },
+              async all() {
+                return { results: stmt.all(...params), success: true };
+              },
+              async run() {
+                const info = stmt.run(...params);
+                return { success: true, meta: { changes: Number(info.changes) || 0 } };
+              }
+            };
+          }
+        };
+      }
+    };
+
+    const keyPair = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const pkcs8B64 = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+    const realPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+    const jwt = await signToken({ purpose: 'session', sub: '12345', login: 'alice' }, TEST_JWT_SECRET, 3600);
+    const env = makeEnv({
+      DB: sqliteDb,
+      GOOGLE_OAUTH_TOKEN_URL: 'https://oauth.google.mock/token',
+      GOOGLE_SHEETS_API_BASE_URL: 'https://sheets.google.mock',
+      GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        client_email: 'bot@example.iam.gserviceaccount.com',
+        private_key: realPem,
+        token_uri: 'https://oauth.google.mock/token'
+      })
+    });
+    const prevFetch = globalThis.fetch;
+
+    try {
+      // Seed 1 owned release and user_state with ownedSheetUrl -> verify /api/share strips ownedSheetUrl
+      sqlite.prepare('INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('12345', 'own-1', JSON.stringify({ id: 'own-1', artist: 'Art', title: 'Tit', catNo: 'CAT-1', clientUpdatedAt: 100 }), 100, null, 1);
+
+      const putRes = await workerFetch(
+        new Request('https://sync.example/api/state', {
+          method: 'PUT',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: 100,
+            catalogs: {},
+            ownedSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88',
+            autoSyncOwnedSheet: false
+          })
+        }),
+        env
+      );
+      assert.equal(putRes.status, 200);
+      const putJson = await putRes.json();
+      const shareRes = await workerFetch(new Request('https://sync.example/api/share/' + putJson.shareToken, { method: 'GET' }), env);
+      const shareJson = await shareRes.json();
+      assert.equal(Object.prototype.hasOwnProperty.call(shareJson, 'ownedSheetUrl'), false);
+
+      let tabs = [{ properties: { sheetId: 0, title: 'Sheet1' } }];
+      let metaMode = 'ok';
+      let addSheetMode = 'ok';
+      const batchAdds = [];
+      const putRanges = [];
+
+      globalThis.fetch = async (u, init = {}) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') {
+          return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        }
+        if (s.includes('fields=sheets.properties')) {
+          if (metaMode === 'fail') return new Response('err', { status: 500 });
+          if (metaMode === 'empty') return new Response(JSON.stringify({}), { status: 200 });
+          return new Response(JSON.stringify({ sheets: tabs }), { status: 200 });
+        }
+        if (s.endsWith(':batchUpdate')) {
+          const parsed = JSON.parse(init.body || '{}');
+          batchAdds.push(parsed);
+          if (addSheetMode === 'fail') return new Response('err', { status: 500 });
+          if (addSheetMode === 'malformed') return new Response(JSON.stringify({ replies: [{}] }), { status: 200 });
+          const created = { properties: { sheetId: 88, title: parsed.requests[0].addSheet.properties.title } };
+          tabs.push(created);
+          return new Response(JSON.stringify({ replies: [ { addSheet: created } ] }), { status: 200 });
+        }
+        if (s.endsWith(':clear')) {
+          return new Response('{}', { status: 200 });
+        }
+        if (init.method === 'PUT' && s.includes('/values/')) {
+          putRanges.push(decodeURIComponent(s));
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      };
+
+      // A) autoCreateTab: false colliding with huntSheetUrl -> HTTP 400
+      const conflictRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=0',
+            autoCreateTab: false
+          })
+        }),
+        env
+      );
+      assert.equal(conflictRes.status, 400);
+
+      // B) autoCreateTab: true on Hunt Sheet (gid=0) -> creates 'Owned Collection' (#gid=88) and writes to it
+      const createRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit'
+          , autoCreateTab: true
+          })
+        }),
+        env
+      );
+      assert.equal(createRes.status, 200);
+      const createJson = await createRes.json();
+      assert.equal(createJson.createdTab, true);
+      assert.equal(createJson.tabTitle, 'Owned Collection');
+      assert.equal(createJson.tabGid, '88');
+      assert.equal(createJson.resolvedSheetUrl, 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88');
+      assert.equal(batchAdds.length, 1);
+
+      // C) Subsequent call colliding with Hunt tab reuses existing 'Owned Collection' without calling addSheet again
+      const reuseByNameRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=0',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            autoCreateTab: true
+          })
+        }),
+        env
+      );
+      const reuseByNameJson = await reuseByNameRes.json();
+      assert.equal(reuseByNameJson.ok, true);
+      assert.equal(reuseByNameJson.createdTab, undefined);
+      assert.equal(batchAdds.length, 1);
+
+      // D) Explicit #gid=88 matching non-Hunt tab hits direct match branch
+      const directGidRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=88',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            autoCreateTab: true
+          })
+        }),
+        env
+      );
+      assert.equal((await directGidRes.json()).tabGid, '88');
+
+      // E) Separate dedicated spreadsheet without #gid= uses first tab (no addSheet)
+      tabs = [{ properties: { sheetId: 0, title: 'MyOwned' } }];
+      const sepSheetRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sepOwned/edit',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            autoCreateTab: true,
+            tabTitle: 'Custom Title'
+          })
+        }),
+        env
+      );
+      assert.equal((await sepSheetRes.json()).tabTitle, 'MyOwned');
+      assert.equal(batchAdds.length, 1);
+
+      // F) When Hunt tab itself is titled 'Owned Collection', creates 'Owned Collection (2)' + handles missing/non-matching gid
+      tabs = [{ properties: { sheetId: 5, title: 'Owned Collection' } }];
+      const renameCollisionRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=999',
+            huntSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=5',
+            autoCreateTab: true
+          })
+        }),
+        env
+      );
+      const renameCollisionJson = await renameCollisionRes.json();
+      assert.equal(renameCollisionJson.createdTab, true);
+      assert.equal(renameCollisionJson.tabTitle, 'Owned Collection (2)');
+
+      // G) Metadata failure, empty metadata array, addSheet failure, and malformed addSheet response -> 502
+      metaMode = 'fail';
+      assert.equal(
+        (await workerFetch(new Request('https://sync.example/api/collection/sheet-sync', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit', autoCreateTab: true }) }), env)).status,
+        502
+      );
+      metaMode = 'empty';
+      addSheetMode = 'fail';
+      assert.equal(
+        (await workerFetch(new Request('https://sync.example/api/collection/sheet-sync', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=999', autoCreateTab: true }) }), env)).status,
+        502
+      );
+      addSheetMode = 'malformed';
+      assert.equal(
+        (await workerFetch(new Request('https://sync.example/api/collection/sheet-sync', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=999', autoCreateTab: true }) }), env)).status,
+        502
+      );
     } finally {
       globalThis.fetch = prevFetch;
       sqlite.close();
