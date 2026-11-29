@@ -201,7 +201,8 @@ async function bootApp({
   execCommandThrow = false,
   cachesImpl = null,
   workerCtor = null,
-  extraNavigator = null
+  extraNavigator = null,
+  barcodeDetectorCtor = null
 } = {}) {
   const html = readAppHtml();
   const validatorSource = readValidatorSource();
@@ -430,6 +431,7 @@ async function bootApp({
     TextEncoder,
     caches: cachesImpl || undefined,
     Worker: workerCtor || undefined,
+    BarcodeDetector: barcodeDetectorCtor || undefined,
     indexedDB: indexedDBImpl || undefined,
     Image: imageImpl || MockImage,
     FileReader: MockFileReader,
@@ -6173,5 +6175,345 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(huntOptsApp.elements.get('releaseFormModal').classList.contains('open'), true);
     capturedOpts.openAddReleaseWithCandidate({ artist: 'A', title: 'B' }, '4988002901234');
     assert.equal(huntOptsApp.elements.get('rfBarcode').value, '4988002901234');
+  });
+
+  it('covers Phase 3b online CatNo->Owned upgrade with duplicate override, iTunes JP HUD fallback, and non-native vs native Engine Manager flows', async () => {
+    const crypto = require('node:crypto');
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const shellWasm = buildEngineShellWasmBytes();
+    const fakeJs = Buffer.from('self.ZXingWASM={prepareZXingModule:async()=>{},readBarcodes:async()=>[],purgeZXingModule:()=>{}};', 'utf8');
+    const fakeWasm = Buffer.from(shellWasm);
+    const mf3b = buildScannerManifest(shellWasm, {
+      barcodePack: {
+        version: '3.1.8',
+        files: [
+          { path: 'barcode-wasm/zxing-reader.iife.js', bytes: fakeJs.length, contentType: 'application/javascript', sha256: crypto.createHash('sha256').update(fakeJs).digest('hex') },
+          { path: 'barcode-wasm/zxing_reader.wasm', bytes: fakeWasm.length, contentType: 'application/wasm', sha256: crypto.createHash('sha256').update(fakeWasm).digest('hex') }
+        ]
+      }
+    });
+
+    const scannerWorkerMod = require('../js/scanner-worker.js');
+    function makeMemIdb() {
+      const backing = { stores: new Map() };
+      return {
+        open() {
+          const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+          queueMicrotask(() => {
+            const dbObj = {
+              objectStoreNames: { contains: (s) => backing.stores.has(s) },
+              createObjectStore: (s, opts) => {
+                if (!backing.stores.has(s)) backing.stores.set(s, { keyPath: opts.keyPath, rows: new Map() });
+                return { indexNames: { contains: () => true }, createIndex: () => {} };
+              },
+              transaction: (storeName) => {
+                const storeMeta = backing.stores.get(storeName);
+                const tx = { error: null, oncomplete: null, onerror: null, onabort: null };
+                const makeReq = (exec) => {
+                  const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => { exec(r); });
+                  return r;
+                };
+                tx.objectStore = () => ({
+                  get: (k) => makeReq((r) => { r.result = storeMeta.rows.get(k); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                  put: (v) => makeReq((r) => { storeMeta.rows.set(v[storeMeta.keyPath], JSON.parse(JSON.stringify(v))); r.result = v[storeMeta.keyPath]; if (r.onsuccess) r.onsuccess({ target: r }); }),
+                  delete: (k) => makeReq((r) => { storeMeta.rows.delete(k); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                  getAll: () => makeReq((r) => { r.result = Array.from(storeMeta.rows.values()).map((v) => JSON.parse(JSON.stringify(v))); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                  clear: () => makeReq((r) => { storeMeta.rows.clear(); if (r.onsuccess) r.onsuccess({ target: r }); })
+                });
+                setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+                return tx;
+              }
+            };
+            req.result = dbObj;
+            req.transaction = { objectStore: () => ({ indexNames: { contains: () => true }, createIndex: () => {} }) };
+            if (req.onupgradeneeded) req.onupgradeneeded({ target: { result: dbObj } });
+            if (req.onsuccess) req.onsuccess({ target: req });
+          });
+          return req;
+        }
+      };
+    }
+
+    const frameQueue = ['4988004222221'];
+    class Test3bWorker {
+      constructor() {
+        this._core = scannerWorkerMod.createScannerWorkerCore({
+          loadZxingFromBytes: async () => ({
+            prepareZXingModule: async () => {},
+            readBarcodes: async () => {
+              const next = frameQueue.shift();
+              return next ? [{ text: next }] : [];
+            },
+            purgeZXingModule: () => {}
+          })
+        });
+        this.onmessage = null;
+      }
+      postMessage(msg) {
+        Promise.resolve(this._core.handleMessage(msg)).then((reply) => {
+          if (reply && typeof this.onmessage === 'function') this.onmessage({ data: reply });
+        });
+      }
+      terminate() {}
+    }
+
+    const jwt = makeFakeSyncJwt({ sub: '302', login: 'scanner3b2' });
+    const huntCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Phase 3b Extra CI' },
+      items: [
+        { id: 'h-extra-1', category: 'Rock', artist: 'A', title: 'B', regCatNo: 'EXT-100', catalog: 'EXT-100', kana: 'ア', filing: 'A1', price: '¥500' }
+      ]
+    };
+    const syncedBatches = [];
+    const nonNativeFetched = [];
+
+    const app = await bootApp({
+      catalogObject: huntCatalog,
+      indexedDBImpl: makeMemIdb(),
+      cachesImpl: makeCacheStorageMock(),
+      mbTrackMinIntervalMs: 0,
+      workerCtor: Test3bWorker,
+      syncApiUrl: 'https://cd-hunt-sync.tndo.workers.dev',
+      syncDebounceMs: 15,
+      initialStorage: { cd_hunt_sync_token_v1: jwt },
+      extraNavigator: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tr = { getCapabilities: () => ({}), stop() {} };
+            return { getTracks: () => [tr], getVideoTracks: () => [tr] };
+          }
+        }
+      },
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        nonNativeFetched.push(u);
+        if (u.endsWith('scanner-assets/v1/manifest.json')) return new Response(JSON.stringify(mf3b), { status: 200 });
+        if (u.endsWith('scanner-assets/v1/engine-shell.wasm')) return new Response(shellWasm, { status: 200 });
+        if (u.endsWith('zxing-reader.iife.js')) return new Response(fakeJs, { status: 200 });
+        if (u.endsWith('zxing_reader.wasm')) return new Response(fakeWasm, { status: 200 });
+        if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988004222221')) {
+          return new Response(JSON.stringify({
+            releases: [{ id: '42222222-4222-4222-8222-422222222222', title: 'Owned Upgrade Title', 'artist-credit': [{ name: 'Owned Upgrade Artist' }], 'label-info': [{ 'catalog-number': 'OWN-UPG-1' }] }]
+          }), { status: 200 });
+        }
+        if (u.includes('musicbrainz.org/ws/2/release/42222222-4222-4222-8222-422222222222')) {
+          return new Response(JSON.stringify({
+            id: '42222222-4222-4222-8222-422222222222',
+            title: 'Owned Upgrade Title',
+            barcode: '4988004222221',
+            'artist-credit': [{ name: 'Owned Upgrade Artist' }],
+            'label-info': [{ 'catalog-number': 'OWN-UPG-1' }],
+            media: []
+          }), { status: 200 });
+        }
+        if (u.includes('musicbrainz.org/ws/2/release/?query=catno%3AITUN-777')) {
+          return new Response(JSON.stringify({ releases: [] }), { status: 200 });
+        }
+        if (u.includes('itunes.apple.com/search') && u.includes('ITUN-777')) {
+          return new Response(JSON.stringify({
+            results: [{ collectionId: 998877, artistName: 'iTunes JP Artist', collectionName: 'iTunes JP Album', artworkUrl100: 'https://img.example/it/100x100bb.jpg' }]
+          }), { status: 200 });
+        }
+        if (u.includes('itunes.apple.com/lookup') && u.includes('998877')) {
+          return new Response(JSON.stringify({
+            results: [
+              { wrapperType: 'collection', collectionId: 998877, collectionName: 'iTunes JP Album' },
+              { wrapperType: 'track', kind: 'song', artistName: 'iTunes JP Artist', trackName: 'iTunes Track A', discNumber: 1, trackNumber: 1, trackTimeMillis: 190000 },
+              { wrapperType: 'track', kind: 'song', artistName: 'iTunes JP Artist', trackName: 'iTunes Track B', discNumber: 1, trackNumber: 2, trackTimeMillis: 210000 }
+            ]
+          }), { status: 200 });
+        }
+        if (u.endsWith('/api/status')) return new Response(JSON.stringify({ ok: true, paused: false }), { status: 200 });
+        if (u.includes('/api/state')) return new Response(JSON.stringify({ ok: true, state: { schemaVersion: 1, catalogs: {} } }), { status: 200 });
+        if (u.includes('/api/collection/batch')) {
+          syncedBatches.push(JSON.parse(init.body));
+          return new Response(JSON.stringify({ ok: true, results: [], syncSeq: syncedBatches.length }), { status: 200 });
+        }
+        if (u.includes('/api/collection')) return new Response(JSON.stringify({ items: [], hasMore: false, nextSeq: 0, latestSeq: 0 }), { status: 200 });
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    // Seed Owned release with CatNo ONLY (no barcode)
+    await app.clickElement('modeCollectionBtn');
+    await app.clickElement('addReleaseBtn');
+    await app.inputText('rfArtist', 'Owned Upgrade Artist');
+    await app.inputText('rfTitle', 'Owned Upgrade Title');
+    await app.inputText('rfCatNo', 'OWN-UPG-1');
+    await app.clickElement('saveReleaseFormBtn');
+    await app.flush();
+    assert.equal(app.elements.get('progressBadge').textContent, '1 release · 0 tracks');
+    syncedBatches.length = 0;
+
+    try {
+      await app.clickElement('openScannerBtn');
+      await app.clickElement('scannerConfirmDownloadBtn');
+      await app.flush();
+
+      // Scenario A: Feed barcode 4988004222221 via live worker -> MusicBrainz resolves OWN-UPG-1 -> upgrades batch entry to owned
+      const vid = app.elements.get('scannerVideo');
+      const cnv = app.elements.get('scannerCanvas');
+      vid.readyState = 4;
+      vid.videoWidth = 640;
+      vid.videoHeight = 480;
+      cnv.getContext = () => ({
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(210) })
+      });
+
+      await new Promise((r) => setTimeout(r, 450));
+      assert.ok(app.elements.get('scannerHudOnlineStatus').innerHTML.includes('Already Owned (OWN-UPG-1)'));
+      assert.ok(app.elements.get('scannerBatchSummary').textContent.includes('1 already owned'));
+      assert.equal(app.elements.get('scannerCommitBatchBtn').disabled, true);
+      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All to Collection (0)'));
+
+      // Check Include duplicate -> enables commit button -> commits duplicate cleanly
+      app.elements.get('scannerBatchList').dispatchEvent({
+        type: 'change',
+        target: { checked: true, getAttribute: (k) => (k === 'data-batch-dup' ? 'barcode:4988004222221' : null) },
+        preventDefault() {}
+      });
+      assert.equal(app.elements.get('scannerCommitBatchBtn').disabled, false);
+      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All to Collection (1)'));
+      await app.clickElement('scannerCommitBatchBtn');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(app.elements.get('progressBadge').textContent, '2 releases · 0 tracks');
+      assert.equal(syncedBatches.some((b) => Array.isArray(b.items) && b.items.some((it) => it.catNo === 'OWN-UPG-1' && it.barcode === '4988004222221')), true);
+
+      // Scenario B: iTunes JP fallback for unknown CatNo ITUN-777 + queue candidate + batch commit
+      syncedBatches.length = 0;
+      await app.inputText('scannerManualInput', 'ITUN-777');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 40));
+      const hudHtml = app.elements.get('scannerHudOnlineStatus').innerHTML;
+      assert.ok(hudHtml.includes('iTunes JP Album'));
+      assert.ok(hudHtml.includes('iTunes Track A'));
+
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-queue-cand' ? '0' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      const batchHtml = app.elements.get('scannerBatchList').innerHTML;
+      assert.ok(batchHtml.includes('iTunes JP Album'));
+      assert.ok(batchHtml.includes('2 tracks'));
+
+      await app.clickElement('scannerCommitBatchBtn');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(app.elements.get('progressBadge').textContent, '3 releases · 2 tracks');
+      assert.equal(syncedBatches.some((b) => Array.isArray(b.items) && b.items.some((it) => it.catNo === 'ITUN-777' && Array.isArray(it.tracks) && it.tracks.length === 2)), true);
+
+      // Scenario C (part 1): Non-native Engine Manager partial deletion of barcode-wasm -> Back to Scanner returns to Gate
+      await app.clickElement('scannerViewManagerBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      app.elements.get('scannerManagerPacksList').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-del' ? 'barcode-wasm' : null) }) },
+        preventDefault() {}
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      await app.clickElement('scannerBackToScanBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(app.elements.get('scannerGatePanel').classList.contains('hidden'), false);
+      assert.equal(app.elements.get('scannerViewfinderPanel').classList.contains('hidden'), true);
+    } finally {
+      if (app.elements.get('scannerModal')?.classList?.contains('open')) {
+        await app.clickElement('closeScannerModalBtn');
+      }
+    }
+
+    // Scenario C (part 2): Native BarcodeDetector skips barcode-wasm download & stays in Viewfinder on Back to Scanner
+    class NativeDetector {
+      static async getSupportedFormats() { return ['ean_13', 'ean_8', 'upc_a']; }
+      async detect() { return []; }
+    }
+    const nativeFetched = [];
+    const appNative = await bootApp({
+      catalogObject: huntCatalog,
+      indexedDBImpl: makeMemIdb(),
+      cachesImpl: makeCacheStorageMock(),
+      mbTrackMinIntervalMs: 0,
+      workerCtor: Test3bWorker,
+      barcodeDetectorCtor: NativeDetector,
+      extraNavigator: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tr = { getCapabilities: () => ({}), stop() {} };
+            return { getTracks: () => [tr], getVideoTracks: () => [tr] };
+          }
+        }
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        nativeFetched.push(u);
+        if (u.endsWith('scanner-assets/v1/manifest.json')) return new Response(JSON.stringify(mf3b), { status: 200 });
+        if (u.endsWith('scanner-assets/v1/engine-shell.wasm')) return new Response(shellWasm, { status: 200 });
+        if (u.endsWith('zxing-reader.iife.js') || u.endsWith('zxing_reader.wasm')) {
+          throw new Error('Native BarcodeDetector must not fetch barcode-wasm');
+        }
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    try {
+      await appNative.clickElement('openScannerBtn');
+      assert.ok(appNative.elements.get('scannerGateSizeText').textContent.includes('54 B'));
+      assert.ok(appNative.elements.get('scannerGateSizeText').textContent.includes('1 pack'));
+
+      await appNative.clickElement('scannerConfirmDownloadBtn');
+      await appNative.flush();
+      assert.equal(nativeFetched.some((u) => u.endsWith('engine-shell.wasm')), true);
+      assert.equal(nativeFetched.some((u) => u.includes('barcode-wasm') || u.includes('zxing')), false);
+      assert.equal(nonNativeFetched.some((u) => u.includes('zxing_reader.wasm')), true);
+
+      await appNative.clickElement('scannerViewManagerBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(appNative.elements.get('scannerCapsText').textContent.includes('Yes (0 MB)'));
+      await appNative.clickElement('scannerBackToScanBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(appNative.elements.get('scannerViewfinderPanel').classList.contains('hidden'), false);
+    } finally {
+      if (appNative.elements.get('scannerModal')?.classList?.contains('open')) {
+        await appNative.clickElement('closeScannerModalBtn');
+      }
+    }
+
+    // Regression check: background Hunt catalog load during ?mode=collection startup preserves Collection mode, URL param, and user search input
+    const reloadRaceIdb = makeMemIdb();
+    const raceSeedApp = await bootApp({
+      catalogObject: huntCatalog,
+      indexedDBImpl: reloadRaceIdb
+    });
+    await raceSeedApp.clickElement('modeCollectionBtn');
+    await raceSeedApp.clickElement('addReleaseBtn');
+    await raceSeedApp.inputText('rfArtist', 'Reload Race Artist');
+    await raceSeedApp.inputText('rfTitle', 'Owned Reload Target');
+    await raceSeedApp.inputText('rfCatNo', 'RACE-1');
+    await raceSeedApp.inputText('rfTracksInput', '1. Scanner Overture (3:00)');
+    await raceSeedApp.clickElement('saveReleaseFormBtn');
+
+    let resolveRaceCatalogFetch = null;
+    const raceApp = await bootApp({
+      search: '?mode=collection&catalog=' + encodeURIComponent('https://cdn.example/hunt-slow.json'),
+      indexedDBImpl: reloadRaceIdb,
+      fetchImpl: async (u) => {
+        if (String(u) === 'https://cdn.example/hunt-slow.json') {
+          return await new Promise((resolve) => { resolveRaceCatalogFetch = resolve; });
+        }
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+    await raceApp.inputText('searchInput', 'Scanner Overture');
+    assert.ok(resolveRaceCatalogFetch, 'Expected deferred catalog fetch to be in flight');
+    resolveRaceCatalogFetch(new Response(JSON.stringify(huntCatalog), { status: 200 }));
+    await raceApp.flush();
+
+    assert.equal(raceApp.elements.get('searchInput').value, 'Scanner Overture');
+    assert.equal(raceApp.elements.get('modeCollectionBtn').classList.contains('active'), true);
+    assert.ok(raceApp.window.location.search.includes('mode=collection'));
+    assert.ok(raceApp.elements.get('albumGrid').innerHTML.includes('Owned Reload Target'));
   });
 });

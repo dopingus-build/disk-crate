@@ -313,6 +313,41 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
           });
           return;
         }
+        if (reqUrl.pathname === '/ws/2/release/' && queryParam.includes('barcode:4988004222221')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              releases: [
+                {
+                  id: '42222000-0000-4000-8000-000000000003',
+                  title: 'Scanner E2E Release',
+                  barcode: '4988004222221',
+                  'artist-credit': [{ name: 'Scanner E2E Artist' }],
+                  'label-info': [{ 'catalog-number': 'E2E-SCN-1' }]
+                }
+              ]
+            })
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/ws/2/release/42222000-0000-4000-8000-000000000003') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              id: '42222000-0000-4000-8000-000000000003',
+              title: 'Scanner E2E Release',
+              barcode: '4988004222221',
+              'artist-credit': [{ name: 'Scanner E2E Artist' }],
+              'label-info': [{ 'catalog-number': 'E2E-SCN-1' }],
+              media: []
+            })
+          });
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -358,6 +393,94 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
       throw new Error(`Unexpected external browser request in offline E2E: ${reqUrl.href}`);
     }
   );
+}
+
+function installFakeBarcodeCamera(opts) {
+  const options = opts || {};
+  if (options.disableNativeBarcodeDetector) {
+    try {
+      Object.defineProperty(window, 'BarcodeDetector', { value: undefined, configurable: true, writable: true });
+    } catch (e) {
+      delete window.BarcodeDetector;
+    }
+  } else if (options.mockNativeBarcodeDetector) {
+    window.BarcodeDetector = class MockBrowserBarcodeDetector {
+      static async getSupportedFormats() {
+        return ['ean_13', 'ean_8', 'upc_a'];
+      }
+      async detect() {
+        return window.__e2eBarcode ? [{ rawValue: window.__e2eBarcode, format: 'ean_13' }] : [];
+      }
+    };
+  }
+
+  window.__e2eCamTracks = [];
+  window.__e2eDenyCamera = false;
+  window.__e2eBarcode = null;
+  const L_CODES = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+  const G_CODES = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
+  const R_CODES = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
+  const PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
+  function drawEan13OnCanvas(ctx, code, w, h) {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    if (!code || !/^\d{13}$/.test(code)) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(40, 60, w - 80, h - 120);
+      return;
+    }
+    let bits = '101';
+    const p = PARITY[Number(code[0])];
+    for (let i = 1; i <= 6; i++) bits += (p[i - 1] === 'L' ? L_CODES : G_CODES)[Number(code[i])];
+    bits += '01010';
+    for (let i = 7; i <= 12; i++) bits += R_CODES[Number(code[i])];
+    bits += '101';
+    const barW = 4;
+    const startX = Math.round((w - bits.length * barW) / 2);
+    const topY = Math.round(h * 0.25);
+    const barH = Math.round(h * 0.5);
+    ctx.fillStyle = '#000000';
+    for (let b = 0; b < bits.length; b++) {
+      if (bits[b] === '1') ctx.fillRect(startX + b * barW, topY, barW, barH);
+    }
+  }
+  const fakeDevices = {
+    async getUserMedia() {
+      if (window.__e2eDenyCamera) {
+        const denied = new Error('Permission denied');
+        denied.name = 'NotAllowedError';
+        throw denied;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 360;
+      const ctx = canvas.getContext('2d');
+      drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+      const redrawTimer = setInterval(() => {
+        drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+      }, 120);
+      const stream = canvas.captureStream(15);
+      stream.getTracks().forEach((tr) => {
+        const origStop = tr.stop.bind(tr);
+        tr.stop = () => {
+          clearInterval(redrawTimer);
+          origStop();
+        };
+        window.__e2eCamTracks.push(tr);
+      });
+      return stream;
+    }
+  };
+  try {
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: fakeDevices,
+      configurable: true
+    });
+  } catch (e) {
+    navigator.mediaDevices = fakeDevices;
+  }
 }
 
 async function assertNoHorizontalOverflow(page, label) {
@@ -569,6 +692,7 @@ async function main() {
   ]);
 
   let workerBaseUrl = '';
+  let collectionBatchPostCount = 0;
   const workerEnv = {
     DB: db,
     ALLOWED_ORIGINS: appOrigin,
@@ -595,6 +719,9 @@ async function main() {
 
   const workerServer = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, workerBaseUrl);
+    if (req.method === 'POST' && reqUrl.pathname === '/api/collection/batch') {
+      collectionBatchPostCount++;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const bodyBuf = Buffer.concat(chunks);
@@ -1343,78 +1470,11 @@ async function main() {
       await ctxC2.close();
     }
 
-    // ── Device D: Phase 3a/3b Opt-In Camera Scanner, Live EAN-13 Canvas Decode, Online MB Enrichment, Batch Tray Commit -> SQLite, & Wipe ──
+    // ── Device D: Forced zxing-wasm@3.1.8 Web Worker E2E, Offline Decode, visibilitychange Teardown, Hunt Mark Acquired, Online CatNo->Owned Upgrade, Batch Commit -> SQLite, Partial Delete, & Wipe ──
+    const deviceDStateFlags = { mbOffline: false };
     const ctxD = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    await attachExternalRoutes(ctxD, appOrigin, workerBaseUrl, { authCode: 'code_alice' });
-    await ctxD.addInitScript(() => {
-      window.__e2eCamTracks = [];
-      window.__e2eDenyCamera = false;
-      window.__e2eBarcode = null;
-      const L_CODES = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
-      const G_CODES = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
-      const R_CODES = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
-      const PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
-      function drawEan13OnCanvas(ctx, code, w, h) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        if (!code || !/^\d{13}$/.test(code)) {
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, w, h);
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillRect(40, 60, w - 80, h - 120);
-          return;
-        }
-        let bits = '101';
-        const p = PARITY[Number(code[0])];
-        for (let i = 1; i <= 6; i++) bits += (p[i - 1] === 'L' ? L_CODES : G_CODES)[Number(code[i])];
-        bits += '01010';
-        for (let i = 7; i <= 12; i++) bits += R_CODES[Number(code[i])];
-        bits += '101';
-        const barW = 4;
-        const startX = Math.round((w - bits.length * barW) / 2);
-        const topY = Math.round(h * 0.25);
-        const barH = Math.round(h * 0.5);
-        ctx.fillStyle = '#000000';
-        for (let b = 0; b < bits.length; b++) {
-          if (bits[b] === '1') ctx.fillRect(startX + b * barW, topY, barW, barH);
-        }
-      }
-      const fakeDevices = {
-        async getUserMedia() {
-          if (window.__e2eDenyCamera) {
-            const denied = new Error('Permission denied');
-            denied.name = 'NotAllowedError';
-            throw denied;
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = 640;
-          canvas.height = 360;
-          const ctx = canvas.getContext('2d');
-          drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
-          const redrawTimer = setInterval(() => {
-            drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
-          }, 120);
-          const stream = canvas.captureStream(15);
-          stream.getTracks().forEach((tr) => {
-            const origStop = tr.stop.bind(tr);
-            tr.stop = () => {
-              clearInterval(redrawTimer);
-              origStop();
-            };
-            window.__e2eCamTracks.push(tr);
-          });
-          return stream;
-        }
-      };
-      try {
-        Object.defineProperty(navigator, 'mediaDevices', {
-          value: fakeDevices,
-          configurable: true
-        });
-      } catch (e) {
-        navigator.mediaDevices = fakeDevices;
-      }
-    });
+    await attachExternalRoutes(ctxD, appOrigin, workerBaseUrl, { authCode: 'code_alice', stateFlags: deviceDStateFlags });
+    await ctxD.addInitScript(installFakeBarcodeCamera, { disableNativeBarcodeDetector: true });
     const pageD = await ctxD.newPage();
     const pageDErrors = [];
     pageD.on('pageerror', (err) => pageDErrors.push(err.message));
@@ -1442,37 +1502,88 @@ async function main() {
       await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '1 release · 0 tracks');
       assert.equal(scannerRequestLog.length, 0, 'Collection writes must fetch 0 scanner files before opt-in');
 
-      // Open Scan -> lazy loads JS/CSS + manifest only; ZERO WASM fetched & NO Cache Storage created yet
+      // Open Scan -> Gate must require 2 packs (~962.0 KB) when native BarcodeDetector is absent; ZERO WASM fetched yet
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerModal.open');
       await pageD.waitForSelector('#scannerGatePanel:not(.hidden)');
       await pageD.waitForFunction(() => {
         const txt = document.getElementById('scannerGateSizeText')?.textContent || '';
-        return txt.includes('54 B') || txt.includes('962.0 KB');
+        return txt.includes('962.0 KB') && txt.includes('2 packs');
       });
       assert.equal(scannerRequestLog.some((p) => p.endsWith('engine-shell.wasm') || p.endsWith('zxing_reader.wasm')), false);
       assert.equal(await pageD.evaluate(() => caches.has('disk-crate-scanner-assets-v1')), false);
 
-      // Camera permission denied -> HUD shows Worker Ready, banner shows denial while manual lookup stays usable, then Restart Camera recovers
+      // Camera permission denied -> downloads engine-shell + barcode-wasm -> Restart Camera recovers into WASM Live (ZXing)
       await pageD.evaluate(() => { window.__e2eDenyCamera = true; });
       await pageD.click('#scannerConfirmDownloadBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
       assert.equal(scannerRequestLog.some((p) => p.endsWith('engine-shell.wasm')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('zxing-reader.iife.js')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('zxing_reader.wasm')), true);
       assert.equal(await pageD.evaluate(() => caches.has('disk-crate-scanner-assets-v1')), true);
-      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('Ready'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('ZXing Barcode Ready'));
       await pageD.waitForSelector('#scannerCamError:not(.hidden)');
       assert.ok((await pageD.textContent('#scannerCamError')).toLowerCase().includes('denied'));
 
       await pageD.evaluate(() => { window.__e2eDenyCamera = false; });
       await pageD.click('#scannerStartCamBtn');
       await pageD.waitForSelector('#scannerCamError', { state: 'hidden' });
-      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
       await pageD.waitForFunction(() => parseInt(document.getElementById('scannerFrameCounter')?.textContent || '0', 10) >= 1);
 
       // Check 375x812 mobile responsiveness while Scan modal is open
       await pageD.setViewportSize({ width: 375, height: 812 });
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal');
       await pageD.setViewportSize({ width: 1280, height: 800 });
+
+      // Background tab visibilitychange while camera + ZXing Worker are live -> closes modal & stops every stream track
+      await pageD.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.visibilityState;
+      });
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+      const endedOnHidden = await pageD.evaluate(() =>
+        window.__e2eCamTracks.length > 0 && window.__e2eCamTracks.every((tr) => tr.readyState === 'ended')
+      );
+      assert.equal(endedOnHidden, true, 'visibilitychange hidden must close scanner and stop all camera tracks');
+
+      // Reopen 100% offline -> opens straight into WASM Live (ZXing) with ZERO network fetches & decodes live canvas barcode offline
+      scannerOfflineFlag = true;
+      deviceDStateFlags.mbOffline = true;
+      await pageD.evaluate(() => {
+        Object.defineProperty(navigator, 'onLine', { value: false, configurable: true });
+      });
+      const reqCountBeforeOffline = scannerRequestLog.length;
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
+      assert.equal(
+        scannerRequestLog.slice(reqCountBeforeOffline).some((p) =>
+          p.includes('engine-shell.wasm') || p.includes('zxing-reader.iife.js') || p.includes('zxing_reader.wasm')
+        ),
+        false,
+        'Offline reopen must load all WASM/JS packs from Cache Storage without network requests'
+      );
+
+      await pageD.evaluate(() => { window.__e2eBarcode = '4988003111113'; });
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Offline'));
+      await pageD.waitForFunction(() => {
+        const html = document.getElementById('scannerBatchList')?.innerHTML || '';
+        return html.includes('4988003111113') && html.includes('Code Only');
+      });
+      await pageD.evaluate(() => {
+        window.__e2eBarcode = null;
+        delete navigator.onLine;
+      });
+      await pageD.click('#scannerClearBatchBtn');
+      scannerOfflineFlag = false;
+      deviceDStateFlags.mbOffline = false;
+
+      // Manual barcode lookup matches seeded Owned release locally
+      await pageD.fill('#scannerManualInput', '4547366611397');
+      await pageD.click('#scannerManualSubmitBtn');
+      await pageD.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
 
       // Close modal -> stops camera stream tracks cleanly
       await pageD.click('#closeScannerModalBtn');
@@ -1482,27 +1593,7 @@ async function main() {
       );
       assert.equal(allEnded, true, 'Closing scanner modal must stop all active camera tracks');
 
-      // Reopen 100% offline -> opens straight into viewfinder with ZERO network fetches to /scanner-assets/
-      scannerOfflineFlag = true;
-      const reqCountBeforeOffline = scannerRequestLog.length;
-      await pageD.click('#openScannerBtn');
-      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
-      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live'));
-      assert.equal(
-        scannerRequestLog.slice(reqCountBeforeOffline).some((p) => p.includes('engine-shell.wasm')),
-        false,
-        'Offline reopen must load WASM from Cache Storage without network requests'
-      );
-
-      // Manual barcode lookup matches seeded Owned release locally
-      await pageD.fill('#scannerManualInput', '4547366611397');
-      await pageD.click('#scannerManualSubmitBtn');
-      await pageD.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
-
-      // Corrupted Cache Storage recovery -> falls back cleanly to Gate with error banner and re-downloads valid WASM
-      await pageD.click('#closeScannerModalBtn');
-      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
-      scannerOfflineFlag = false;
+      // Corrupted Cache Storage recovery -> test BOTH engine-shell.wasm and barcode-wasm/zxing_reader.wasm corruption
       await pageD.evaluate(async () => {
         const cache = await caches.open('disk-crate-scanner-assets-v1');
         const targetUrl = new URL('./scanner-assets/v1/engine-shell.wasm', window.location.href).href;
@@ -1514,7 +1605,23 @@ async function main() {
       assert.ok((await pageD.textContent('#scannerGateError')).toLowerCase().includes('corrupted'));
       await pageD.click('#scannerConfirmDownloadBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
-      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
+
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+      await pageD.evaluate(async () => {
+        const cache = await caches.open('disk-crate-scanner-assets-v1');
+        const targetUrl = new URL('./scanner-assets/v1/barcode-wasm/zxing_reader.wasm', window.location.href).href;
+        await cache.put(targetUrl, new Response(new Uint8Array([0, 1, 2, 3]), { status: 200 }));
+      });
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerGatePanel:not(.hidden)');
+      await pageD.waitForSelector('#scannerGateError:not(.hidden)');
+      const bcCorruptErr = (await pageD.textContent('#scannerGateError')) || '';
+      assert.ok(bcCorruptErr.toLowerCase().includes('corrupted') && bcCorruptErr.includes('zxing_reader.wasm'));
+      await pageD.click('#scannerConfirmDownloadBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
 
       // Manual Hunt catalog match (KSCL-737) -> Open in Hunt switches back to Hunt & opens Crate Flip
       await pageD.fill('#scannerManualInput', 'KSCL-737');
@@ -1527,7 +1634,38 @@ async function main() {
       await pageD.click('#closeLightboxBtn');
       await pageD.waitForSelector('#lightboxModal', { state: 'hidden' });
 
-      // Manual unknown barcode -> + Add to Collection prefills barcode, saves, and syncs to SQLite
+      // Hunt-mode scanner: Batch Queue defaults OFF & 1-click Mark Acquired updates UI + SQLite /api/state
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      assert.equal(await pageD.textContent('#scannerBatchToggleBtn'), 'Batch Queue: Off');
+      await pageD.waitForSelector('#scannerBatchTray', { state: 'hidden' });
+      await pageD.fill('#scannerManualInput', 'KSCL-737');
+      await pageD.click('#scannerManualSubmitBtn');
+      await pageD.waitForSelector('[data-scanner-acquire="sample-01"]');
+      await pageD.click('[data-scanner-acquire="sample-01"]');
+      await pageD.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('Marked acquired'));
+      await pageD.waitForSelector('[data-scanner-acquire="sample-01"]', { state: 'hidden' });
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+      await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '1 / 1');
+      const huntAcqDeadline = Date.now() + 4500;
+      let syncedHuntAcquire = false;
+      while (Date.now() < huntAcqDeadline) {
+        const rows = db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+        if (rows.length === 1) {
+          const parsed = JSON.parse(rows[0].state_json);
+          if (Object.values(parsed.catalogs || {}).some((c) => c && c.checklist && c.checklist['sample-01'] === true)) {
+            syncedHuntAcquire = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(syncedHuntAcquire, true, 'Expected 1-click Hunt Mark Acquired to sync to SQLite user_state');
+
+      // Switch to Collection & test manual unknown barcode -> + Add to Collection prefills barcode, saves, and syncs to SQLite
+      await pageD.click('#modeCollectionBtn');
+      await pageD.waitForSelector('#openScannerBtn:not(.hidden)');
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
       await pageD.fill('#scannerManualInput', '4900000088888');
@@ -1556,37 +1694,100 @@ async function main() {
       }
       assert.equal(syncedScannedAdd, true, 'Expected release added from Scanner (+ Add to Collection) to sync to SQLite');
 
-      // Phase 3b: Live EAN-13 canvas stream decoding -> Owned warning + MusicBrainz enrichment -> 375px check -> Batch Tray Commit -> Reload Persistence
+      // Phase 3b: Real zxing-wasm@3.1.8 EAN-13 canvas decoding -> Owned warning + Online CatNo->Owned upgrade -> MB enrichment + Edit & Add prefill -> 375px check -> Batch Commit + SQLite + Track Search
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
-      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
 
       await pageD.evaluate(() => { window.__e2eBarcode = '4547366611397'; });
       await pageD.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchSummary')?.textContent || '').includes('1 already owned'));
 
+      await pageD.evaluate(() => { window.__e2eBarcode = '4988004222221'; });
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Already Owned (E2E-SCN-1)'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerBatchSummary')?.textContent || '').includes('2 already owned'));
+      assert.equal(await pageD.isDisabled('#scannerCommitBatchBtn'), true);
+      assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All to Collection (0)'));
+
       await pageD.evaluate(() => { window.__e2eBarcode = '4988002901234'; });
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('Live Scan Album'));
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('2 tracks'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Live Scan Album'));
+
+      // Edit & Add from resolved candidate prefills #releaseFormModal cleanly, then Cancel keeps Batch Tray intact
+      await pageD.evaluate(() => { window.__e2eBarcode = null; });
+      await pageD.click('[data-scanner-edit-cand="0"]');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+      await pageD.waitForSelector('#releaseFormModal.open');
+      assert.equal(await pageD.inputValue('#rfArtist'), 'Live Scan Artist');
+      assert.equal(await pageD.inputValue('#rfTitle'), 'Live Scan Album');
+      assert.equal(await pageD.inputValue('#rfCatNo'), 'LACM-24156');
+      assert.equal(await pageD.inputValue('#rfBarcode'), '4988002901234');
+      const prefilledTracks = await pageD.inputValue('#rfTracksInput');
+      assert.ok(prefilledTracks.includes('Scanner Overture') && prefilledTracks.includes('Crate Finale'));
+      await pageD.click('#cancelReleaseFormBtn');
+      await pageD.waitForSelector('#releaseFormModal', { state: 'hidden' });
+
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('Live Scan Album'));
 
       await pageD.setViewportSize({ width: 375, height: 812 });
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal with populated Batch Tray');
       await pageD.setViewportSize({ width: 1280, height: 800 });
 
       await pageD.fill('#scannerBatchShop', 'Akihabara Book-Off');
+      await pageD.fill('#scannerBatchDate', '2026-11-29');
+      await pageD.fill('#scannerBatchCategory', 'Anime');
+      const batchPostsBefore = collectionBatchPostCount;
       await pageD.click('#scannerCommitBatchBtn');
       await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
-      await pageD.evaluate(() => { window.__e2eBarcode = null; });
+
+      // Verify single batched POST /api/collection/batch persists metadata, shared defaults, and tracks in SQLite
+      const batchDbDeadline = Date.now() + 4500;
+      let syncedBatchRow = null;
+      while (Date.now() < batchDbDeadline) {
+        const rows = db.queryRaw("SELECT data_json FROM owned_releases WHERE github_id = '1001'");
+        const matched = rows
+          .map((r) => JSON.parse(r.data_json))
+          .find((obj) => obj && obj.catNo === 'LACM-24156');
+        if (matched && collectionBatchPostCount > batchPostsBefore) {
+          syncedBatchRow = matched;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(syncedBatchRow, 'Expected batch-committed LACM-24156 to persist in SQLite owned_releases');
+      assert.equal(syncedBatchRow.barcode, '4988002901234');
+      assert.equal(syncedBatchRow.purchaseShop, 'Akihabara Book-Off');
+      assert.equal(syncedBatchRow.purchaseDate, '2026-11-29');
+      assert.equal(syncedBatchRow.category, 'Anime');
+      assert.equal(Array.isArray(syncedBatchRow.tracks) && syncedBatchRow.tracks.length, 2);
+      assert.equal(collectionBatchPostCount - batchPostsBefore, 1, 'Expected single batched /api/collection/batch push');
+
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
 
-      // Reload & confirm batch-committed release persisted cleanly in IndexedDB + SQLite
+      // Reload & confirm batch-committed release + tracks survived and work in track search
       await pageD.reload({ waitUntil: 'domcontentloaded' });
       await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
+      await pageD.fill('#searchInput', 'Scanner Overture');
+      await pageD.waitForFunction(() => {
+        const html = document.getElementById('albumGrid')?.innerHTML || '';
+        return html.includes('Live Scan Album') && html.includes('Scanner Overture');
+      });
+      await pageD.click('#clearSearchBtn');
 
-      // Engine Manager -> Wipe Scanner Engine & Cache -> removes Cache Storage, preserves Owned releases
+      // Engine Manager partial pack deletion (barcode-wasm) -> Back to Scanner returns to Gate; then Wipe removes Cache Storage
       await pageD.click('#openScannerBtn');
       await pageD.click('#scannerViewManagerBtn');
+      await pageD.waitForSelector('#scannerManagerPanel:not(.hidden)');
+      await pageD.click('[data-scanner-del="barcode-wasm"]');
+      await pageD.waitForSelector('[data-scanner-dl="barcode-wasm"]');
+      await pageD.click('#scannerBackToScanBtn');
+      await pageD.waitForSelector('#scannerGatePanel:not(.hidden)');
+
+      await pageD.click('#scannerOpenManagerBtn');
       await pageD.waitForSelector('#scannerManagerPanel:not(.hidden)');
       await pageD.click('#scannerWipeBtn');
       await pageD.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Wiped Scanner Engine & Cache'));
@@ -1601,6 +1802,56 @@ async function main() {
       throw err;
     } finally {
       await ctxD.close();
+    }
+
+    // ── Device D2: Native BarcodeDetector skips barcode-wasm (54 B / 1 pack only), live native decode, Engine Manager Back -> Viewfinder ──
+    const ctxD2 = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await attachExternalRoutes(ctxD2, appOrigin, workerBaseUrl, { authCode: 'code_alice' });
+    await ctxD2.addInitScript(installFakeBarcodeCamera, { mockNativeBarcodeDetector: true });
+    const pageD2 = await ctxD2.newPage();
+    const pageD2Errors = [];
+    pageD2.on('pageerror', (err) => pageD2Errors.push(err.message));
+
+    try {
+      scannerRequestLog.length = 0;
+      await pageD2.goto(`${appOrigin}/index.html?mode=collection&syncApi=${encodeURIComponent(workerBaseUrl)}`);
+      await pageD2.waitForSelector('#githubAuthBtn:not(.hidden)');
+      await pageD2.click('#githubAuthBtn');
+      await pageD2.waitForFunction(() => (document.getElementById('syncStatusPill')?.textContent || '').includes('Synced'));
+      await pageD2.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
+
+      await pageD2.click('#openScannerBtn');
+      await pageD2.waitForSelector('#scannerGatePanel:not(.hidden)');
+      await pageD2.waitForFunction(() => {
+        const txt = document.getElementById('scannerGateSizeText')?.textContent || '';
+        return txt.includes('54 B') && txt.includes('1 pack');
+      });
+
+      await pageD2.click('#scannerConfirmDownloadBtn');
+      await pageD2.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD2.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (Native)'));
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('engine-shell.wasm')), true);
+      assert.equal(scannerRequestLog.some((p) => p.includes('barcode-wasm') || p.includes('zxing')), false);
+
+      await pageD2.evaluate(() => { window.__e2eBarcode = '4547366611397'; });
+      await pageD2.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
+      await pageD2.evaluate(() => { window.__e2eBarcode = null; });
+
+      await pageD2.click('#scannerViewManagerBtn');
+      await pageD2.waitForSelector('#scannerManagerPanel:not(.hidden)');
+      await pageD2.waitForFunction(() => (document.getElementById('scannerCapsText')?.textContent || '').includes('EAN-13 Native: Yes (0 MB)'));
+      assert.ok((await pageD2.textContent('#scannerManagerPacksList')).includes('Download (962.0 KB)'));
+      await pageD2.click('#scannerBackToScanBtn');
+      await pageD2.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+
+      await pageD2.click('#closeScannerModalBtn');
+      await pageD2.waitForSelector('#scannerModal', { state: 'hidden' });
+      assert.equal(pageD2Errors.length, 0, `Unexpected Device D2 errors: ${pageD2Errors.join('; ')}`);
+    } catch (err) {
+      console.error('Device D2 debug:', { url: pageD2.url(), errors: pageD2Errors });
+      throw err;
+    } finally {
+      await ctxD2.close();
     }
 
     console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, & Phase 3a/3b Opt-In Barcode Scanner + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');

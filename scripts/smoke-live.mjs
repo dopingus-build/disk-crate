@@ -19,7 +19,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(html.includes('id="sheetSyncBotBanner"'), 'Expected #sheetSyncBotBanner in live HTML');
     assert.ok(html.includes('id="openScannerBtn"'), 'Expected opt-in #openScannerBtn in live HTML');
 
-    for (const eagerPath of ['scanner-manager.js', 'scanner-ui.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-ui.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerPath), false, `index.html must not statically load ${eagerPath} on startup`);
     }
 
@@ -78,10 +78,17 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.equal(mfRes.status, 200, `Expected ${manifestUrl} to return HTTP 200`);
     const manifest = await mfRes.json();
     assert.equal(manifest.schemaVersion, 1);
+    assert.equal(manifest.releaseTag, 'scanner-assets-v2');
     assert.ok(Array.isArray(manifest.packs));
 
     const availablePacks = manifest.packs.filter((p) => p && p.available !== false);
     assert.ok(availablePacks.some((p) => p.id === 'engine-shell' && Array.isArray(p.files) && p.files.length === 1));
+    const barcodePack = availablePacks.find((p) => p.id === 'barcode-wasm');
+    assert.ok(barcodePack, 'Expected available barcode-wasm pack in Stage 3b manifest');
+    assert.equal(barcodePack.requiredWithoutNativeEan13, true);
+    assert.equal(Array.isArray(barcodePack.files) && barcodePack.files.length === 2, true);
+    assert.ok(barcodePack.files.some((f) => String(f.path).endsWith('.js')));
+    assert.ok(barcodePack.files.some((f) => String(f.path).endsWith('.wasm')));
 
     for (const pack of availablePacks) {
       for (const fileMeta of pack.files || []) {
@@ -91,6 +98,8 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
         const ctype = (assetRes.headers.get('content-type') || '').toLowerCase();
         if (fileMeta.path.endsWith('.wasm')) {
           assert.ok(ctype.includes('application/wasm'), `Expected application/wasm content-type, got: ${ctype}`);
+        } else if (fileMeta.path.endsWith('.js')) {
+          assert.ok(ctype.includes('javascript'), `Expected javascript content-type, got: ${ctype}`);
         }
         const buf = Buffer.from(await assetRes.arrayBuffer());
         assert.equal(buf.length, fileMeta.bytes);

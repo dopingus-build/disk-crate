@@ -524,8 +524,15 @@
     }
   }
 
-  function resetAppStateForCatalog() {
-    state.search = '';
+  function resetAppStateForCatalog(preserveSearch) {
+    if (!preserveSearch) {
+      state.search = '';
+      trackMatchesByAlbumId = {};
+      const searchInput = document.getElementById('searchInput');
+      if (searchInput) searchInput.value = '';
+      const clearBtn = document.getElementById('clearSearchBtn');
+      if (clearBtn) clearBtn.classList.remove('visible');
+    }
     state.category = 'All';
     state.huntingOnly = false;
     state.viewMode = 'grid';
@@ -538,12 +545,7 @@
     activeTrackItemId = null;
     tracksExpanded = false;
     trackEditorOpen = false;
-    trackMatchesByAlbumId = {};
 
-    const searchInput = document.getElementById('searchInput');
-    if (searchInput) searchInput.value = '';
-    const clearBtn = document.getElementById('clearSearchBtn');
-    if (clearBtn) clearBtn.classList.remove('visible');
     const huntBtn = document.getElementById('huntingOnlyBtn');
     if (huntBtn) huntBtn.classList.remove('btn-active-filter');
   }
@@ -604,7 +606,8 @@
       activeCatalogLabel = null;
     }
 
-    resetAppStateForCatalog();
+    const preserveCollection = suppressSyncPush && isCollectionMode();
+    resetAppStateForCatalog(preserveCollection);
     applyCatalogData(catalog, opts);
     const hadExistingChecklist = safeGetItem(CHECKLIST_KEY) !== null;
     loadStateFromStorage();
@@ -626,7 +629,7 @@
 
     document.getElementById('viewModeLabel').textContent = state.viewMode === 'single' ? 'Grid View' : '1-Col View';
     hasLoadedCatalog = true;
-    if (isCollectionMode()) {
+    if (isCollectionMode() && !preserveCollection) {
       appMode = 'hunt';
       syncModeQueryParam('hunt');
     }
