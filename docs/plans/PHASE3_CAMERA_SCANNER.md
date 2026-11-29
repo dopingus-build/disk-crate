@@ -1,10 +1,11 @@
 # Phase 3 Design: Opt-In In-Browser Camera Scanner Engine (WASM)
 
 > [!IMPORTANT]
-> **Status: Phase 3a Completed (Stage 3a Shell & Asset Pipeline Live); Phases 3b–3c Planned (Not Yet Implemented)**
+> **Status: Phase 3a & Phase 3b Tier 1 Completed; Phase 3b Tier 2 & Phase 3c Planned (Not Yet Implemented)**
 > Phase 3 adds a continuous live-viewfinder scanner prioritizing **rapid at-home cataloging** into the Owned Collection while supporting **occasional quick in-shop Hunt/Owned lookups**. Normal page loads download **0 bytes** of scanner or WASM code until explicitly confirmed by the user.
-> - **Completed (Phase 3a):** Zero-cost lazy UI (`js/scanner-ui.js`, `css/scanner.css`), manifest + SHA-256 Cache Storage pack manager + 1-click Wipe (`js/scanner-manager.js`), single-threaded WASM Web Worker lifecycle + luminance telemetry (`js/scanner-worker.js`), local manual code fallback, and GitHub Releases (`scanner-assets-v1`) → GitHub Actions (`.github/workflows/deploy-pages.yml`) → GitHub Pages asset hosting.
-> - **Planned (Phases 3b–3c):** Stage 3b continuous barcode (`BarcodeDetector` / `zxing-wasm`) & spine CatNo OCR decoders + batch tray, and Stage 3c optional front-cover embedding matcher remain planned and are not yet implemented.
+> - **Completed (Phase 3a):** Zero-cost lazy UI (`js/scanner-ui.js`, `css/scanner.css`), manifest + SHA-256 Cache Storage pack manager + 1-click Wipe (`js/scanner-manager.js`), single-threaded WASM Web Worker lifecycle + luminance telemetry (`js/scanner-worker.js`), local manual code fallback, and GitHub Releases → GitHub Actions (`.github/workflows/deploy-pages.yml`) → GitHub Pages asset hosting.
+> - **Completed (Phase 3b Tier 1):** Live continuous EAN-13/JAN-13/EAN-8/UPC-A barcode decoding via zero-download native `BarcodeDetector` on supported browsers or pinned `zxing-wasm@3.1.8` single-threaded WASM pack (`barcode-wasm` on `scanner-assets-v2`), GS1 check-digit validation (`js/scanner-decoders.js`), 2s per-code cooldown + audio/haptic feedback, online MusicBrainz/iTunes HUD enrichment, 1-click Hunt `Mark Acquired`, and rapid Batch Queue Tray committing in one IndexedDB + `/api/collection/batch` push.
+> - **Planned (Phase 3b Tier 2 & Phase 3c):** Stage 3b Tier 2 spine CatNo OCR (`catno-ocr`) and Stage 3c optional front-cover embedding matcher (`cover-embed`) remain planned and are not yet implemented.
 
 ---
 
@@ -117,18 +118,18 @@ flowchart LR
 - **Viewfinder Overlay:** Guide reticle tailored to barcodes/spines (horizontal guide band + optional full-square guide for Stage 3c), live status pill, online/offline indicator, and explicit permission-denied / no-camera manual-entry fallback.
 - **Engine Manager UI:** Shows pack sizes, download/ready/error status, SHA-256 verification status, offline cache footprint, **Pre-Download All**, and **Wipe Scanner Engine & Cache**.
 
-### 4.2 Stage 3b — Tier 1 (Barcode) + Tier 2 (Catalog Number OCR)
-- **Tier 1 — Barcode / JAN-13:**
-  - Feature-detect `window.BarcodeDetector` (`BarcodeDetector.getSupportedFormats()` containing `'ean_13'`). When supported natively, run zero-download decoding; otherwise load `barcode-wasm` (`zxing-wasm`).
-  - Normalize valid EAN-13 / JAN-13 codes (Japanese releases start with `49` or `45`, alongside standard UPC/EAN).
-  - Match locally against `owned_releases.barcode` + active Hunt `items[].barcode`, falling back online to MusicBrainz `barcode:<ean>` (`+ inc=recordings`) and resolving cover art via existing MusicBrainz/iTunes helpers.
-- **Tier 2 — Spine / Back Catalog Number OCR:**
+### 4.2 Stage 3b — Tier 1 (Barcode ✅) + Tier 2 (Catalog Number OCR *Planned*)
+- **Tier 1 — Barcode / JAN-13 *(Completed)*:**
+  - Feature-detects `window.BarcodeDetector` (`BarcodeDetector.getSupportedFormats()` containing `'ean_13'`). When supported natively, skips downloading `barcode-wasm` (`0 MB` barcode download); otherwise fetches and SHA-256 verifies `barcode-wasm` (`zxing-wasm@3.1.8` single-threaded WASM pack from `scanner-assets-v2`) via `downloadRequiredPacks`.
+  - Validates GS1 modulo-10 check digits and normalizes `JAN-13` (`45`/`49` prefixes), `EAN-13`, `UPC-A`, and `EAN-8` codes (`js/scanner-decoders.js` + `js/scanner-worker.js`).
+  - Matches locally against `owned_releases.barcode` + active Hunt `items[].barcode` (plus 1-click Hunt `Mark Acquired`), and enriches unknown scans online via MusicBrainz `barcode:<ean>` (`+ inc=recordings`) & iTunes lookup (`lookupReleaseOnline`) directly in the scanner HUD.
+- **Tier 2 — Spine / Back Catalog Number OCR *(Planned)*:**
   - Japanese CDs almost universally print `PREFIX-DIGITS` (`LACM-24156`, `SRCL-13050`, `CPCA-1043~4`) on spines and back inserts — essential when Book-Off/Suruga-ya price stickers obscure the barcode or when MusicBrainz lacks `barcode` metadata.
   - Restrict the OCR recognizer strictly to `[A-Z0-9-~]` with high-contrast ROI preprocessing and extract matches via `/\b([A-Z]{2,6}-\d{3,6}(?:[~～〜]\d+)?)\b/` (aligning with `SHEET_CAT_CODE_REGEX` in [`worker/index.js`](../../worker/index.js)), normalizing fullwidth tildes and resolving base-disc prefixes.
   - Match locally against normalized `regCatNo`, `mbEditions[].catno`, and `owned_releases.catNo`, then fall back online to MusicBrainz `catno:` + iTunes lookup.
-- **Batch Queue UX (At-Home Speed):**
-  - Maintain a **2-second per-code cooldown** so holding a CD steady does not queue duplicates.
-  - Show a compact scrolling **Scan Tray** (`3 queued · 1 already owned warning`) letting the user inspect/remove false hits, optionally fill purchase notes, and click **Add All to Collection** (one IndexedDB transaction + one `/api/collection/batch` cloud push).
+- **Batch Queue UX (At-Home Speed *(Completed)*):**
+  - Maintains a **2-second per-code cooldown** so holding a CD steady does not queue duplicates, with optional audio/haptic confirmation.
+  - Shows a compact scrolling **Scan Tray** (`N queued · M already owned`) with shared Shop/Date/Category defaults, optional duplicate inclusion toggle, row removal, and 1-click **Add All to Collection** (one `db.putOwnedReleasesBatch` transaction + one `/api/collection/batch` cloud push).
 
 ### 4.3 Stage 3c — Optional Tier 3: Front-Cover Visual Matching
 - **Explicit Closed-Set Scope:** Visual embedding matching operates strictly over the **closed set** of covers present in the user's active **Hunt Catalog + Owned Collection** (100–2,000 items → `< 1 ms` brute-force float32 cosine similarity in JS). Open-world identification for uncataloged CDs continues relying on Tier 1 (Barcode) + Tier 2 (CatNo OCR) + MusicBrainz/iTunes.

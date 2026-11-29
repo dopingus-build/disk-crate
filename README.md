@@ -4,7 +4,7 @@ A mobile-first, zero-dependency web application (formerly **CD Hunt**) for hunti
 
 Catalog metadata lives externally (such as the companion flat repository [`dopingus-build/cd-metadata`](https://github.com/dopingus-build/cd-metadata), which hosts `index.json` and `2026-japan.json`). Users can pick a built-in preset, paste a direct JSON file URL or bare GitHub metadata repository URL, or load a local `.json` file from their device.
 
-> **Roadmap Status:** Architecture specifications live in [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–2 & Phase 3a Opt-In Scanner Shell implemented; Phases 3b–3c WASM barcode/OCR and cover decoders remain planned and are not yet implemented).
+> **Roadmap Status:** Architecture specifications live in [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–2, Phase 3a Opt-In Scanner Shell, & Phase 3b Tier 1 Live Barcode Scanner + Batch Queue Tray implemented; Phase 3b Tier 2 Spine OCR and Phase 3c Cover Matcher remain planned).
 
 ## Key Features
 
@@ -14,7 +14,7 @@ Catalog metadata lives externally (such as the companion flat repository [`dopin
 - **Isolated Storage per Catalog:** Progress, cover caches, view mode, and banner dismissal are automatically namespaced (`deriveStoragePrefix`) so separate catalogs never collide in `localStorage`.
 - **Schema Validation (`schemaVersion: 1`):** Loaded catalogs are validated client-side by `js/validate.js` against [`schemas/catalog.v1.schema.json`](./schemas/catalog.v1.schema.json).
 - **Multi-Disc Track Lists & Track Search:** Optional `tracks[]`, `barcode`, and `mbid` schema fields, lazy on-demand MusicBrainz (`1 req/s`) / Apple iTunes track fetching cached locally in IndexedDB (`disk_crate_db_v1`), fast paste/edit manual overrides inside **Crate Flip**, and track-title search across Grid and 1-Column views (`js/db.js`, `js/track-resolver.js`).
-- **Opt-In Camera Scanner Shell (Stage 3a) & Owned Collection:** Dedicated **Collection** mode (`Hunt | Collection`) with IndexedDB storage, incremental D1 `sync_seq` sync, lossless JSON / 11-column Sheet backup, Hunt ↔ Owned overlap badges + 1-click graduation (`js/collection.js`), plus zero-cost opt-in **Scan** modal (`js/scanner-manager.js`, `js/scanner-ui.js`, `js/scanner-worker.js`) featuring SHA-256 verified Cache Storage, 1-click Wipe, live camera viewfinder, and instant local manual barcode/catalog lookup.
+- **Opt-In Camera Barcode Scanner (Stage 3a/3b Tier 1) & Owned Collection:** Dedicated **Collection** mode (`Hunt | Collection`) with IndexedDB storage, incremental D1 `sync_seq` sync, lossless JSON / 11-column Sheet backup, Hunt ↔ Owned overlap badges + 1-click graduation (`js/collection.js`), plus zero-cost opt-in **Scan** modal (`js/scanner-manager.js`, `js/scanner-decoders.js`, `js/scanner-ui.js`, `js/scanner-worker.js`) featuring SHA-256 verified Cache Storage (`scanner-assets-v2`), 1-click Wipe, live JAN-13/EAN-13/EAN-8/UPC-A decoding (native `BarcodeDetector` or `zxing-wasm`), online MusicBrainz/iTunes HUD enrichment, and a Rapid Batch Queue Tray.
 - **通常盤-Priority Cover Art Resolution:** Instant offline SVG jewel-case + obi strip covers (`buildJewelCaseDataURI`), lazy two-stage resolution via MusicBrainz/Cover Art Archive (`mbEditions`) and Apple iTunes Search API (`itunesQuery` + `requiredGroups`), multi-edition carousel, and separation of `digitalOnly: true` tracks from the physical shelf-hunting counter.
 
 ## Project Structure
@@ -46,9 +46,10 @@ disk-crate/
 │   ├── collection.js              # Owned Collection domain model, Hunt↔Owned matcher, graduation, JSON/CSV I/O
 │   ├── sync.js                    # GitHub session JWT handling, Hunt state merge, & incremental Collection sync
 │   ├── sheet-adapter.js           # 9-column Hunt CSV overlay & 11-column Owned Collection CSV parser/exporter
-│   ├── scanner-manager.js         # Lazily loaded Stage 3a manifest, SHA-256 Cache Storage manager & Wipe API
-│   ├── scanner-ui.js              # Lazily loaded Stage 3a gate, Engine Manager, live viewfinder & manual fallback
-│   ├── scanner-worker.js          # Isolated single-threaded WASM Web Worker runtime & frame telemetry
+│   ├── scanner-manager.js         # Lazily loaded Stage 3a/3b manifest, SHA-256 Cache Storage manager & Wipe API
+│   ├── scanner-decoders.js        # Lazily loaded Stage 3b GS1 barcode validator, cooldown & Batch Queue engine
+│   ├── scanner-ui.js              # Lazily loaded Stage 3b gate, Manager, live viewfinder, MB HUD & Batch Queue tray
+│   ├── scanner-worker.js          # Isolated single-threaded WASM Web Worker (engine-shell + zxing-wasm decoding)
 │   └── app.js                     # App state, Hunt & Collection modes, rendering, modals, & sync wiring
 ├── schemas/
 │   ├── catalog.v1.schema.json     # JSON Schema (Draft 2020-12) for schemaVersion: 1 Hunt catalogs

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -268,6 +269,50 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
           });
           return;
         }
+        if (reqUrl.pathname === '/ws/2/release/' && queryParam.includes('barcode:4988002901234')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              releases: [
+                {
+                  id: '24156000-0000-4000-8000-000000000002',
+                  title: 'Live Scan Album',
+                  barcode: '4988002901234',
+                  'artist-credit': [{ name: 'Live Scan Artist' }],
+                  'label-info': [{ 'catalog-number': 'LACM-24156' }]
+                }
+              ]
+            })
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/ws/2/release/24156000-0000-4000-8000-000000000002') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              id: '24156000-0000-4000-8000-000000000002',
+              title: 'Live Scan Album',
+              barcode: '4988002901234',
+              'artist-credit': [{ name: 'Live Scan Artist' }],
+              'label-info': [{ 'catalog-number': 'LACM-24156' }],
+              media: [
+                {
+                  position: 1,
+                  format: 'CD',
+                  tracks: [
+                    { position: 1, title: 'Scanner Overture', length: 180000 },
+                    { position: 2, title: 'Crate Finale', length: 210000 }
+                  ]
+                }
+              ]
+            })
+          });
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -328,9 +373,9 @@ async function assertNoHorizontalOverflow(page, label) {
 
 async function main() {
   const { default: worker } = await import('../worker/index.mjs');
-  const { buildEngineShellWasmBytes, buildScannerManifest } = await import('./build-scanner-assets.mjs');
-  const e2eWasmBytes = buildEngineShellWasmBytes();
-  const e2eScannerManifestJson = JSON.stringify(buildScannerManifest(e2eWasmBytes), null, 2);
+  const { fetchAndVerifyScannerAssets } = await import('./fetch-scanner-assets.mjs');
+  const tmpScannerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'disk-crate-e2e-assets-'));
+  await fetchAndVerifyScannerAssets({ outDir: tmpScannerDir });
   let scannerOfflineFlag = false;
   const scannerRequestLog = [];
   const db = createSqliteD1Database();
@@ -345,24 +390,22 @@ async function main() {
       res.end();
       return;
     }
-    if (reqUrl.pathname === '/scanner-assets/v1/manifest.json') {
+    if (reqUrl.pathname.startsWith('/scanner-assets/v1/')) {
       if (scannerOfflineFlag) {
         res.writeHead(503);
         res.end('Offline');
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(e2eScannerManifestJson);
-      return;
-    }
-    if (reqUrl.pathname === '/scanner-assets/v1/engine-shell.wasm') {
-      if (scannerOfflineFlag) {
-        res.writeHead(503);
-        res.end('Offline');
+      const relAsset = reqUrl.pathname.slice('/scanner-assets/v1/'.length);
+      const assetPath = path.resolve(tmpScannerDir, relAsset);
+      if (!assetPath.startsWith(tmpScannerDir) || !fs.existsSync(assetPath) || fs.statSync(assetPath).isDirectory()) {
+        res.writeHead(404);
+        res.end('Not found');
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/wasm' });
-      res.end(Buffer.from(e2eWasmBytes));
+      const ext = path.extname(assetPath);
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      fs.createReadStream(assetPath).pipe(res);
       return;
     }
     const relPath = decodeURIComponent(reqUrl.pathname === '/' ? '/index.html' : reqUrl.pathname);
@@ -1300,12 +1343,42 @@ async function main() {
       await ctxC2.close();
     }
 
-    // ── Device D: Phase 3a Opt-In Camera Scanner, Camera Denied -> Restart Recovery, Corrupted Cache Repair, Hunt Jump, + Add -> SQLite & Wipe ──
+    // ── Device D: Phase 3a/3b Opt-In Camera Scanner, Live EAN-13 Canvas Decode, Online MB Enrichment, Batch Tray Commit -> SQLite, & Wipe ──
     const ctxD = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     await attachExternalRoutes(ctxD, appOrigin, workerBaseUrl, { authCode: 'code_alice' });
     await ctxD.addInitScript(() => {
       window.__e2eCamTracks = [];
       window.__e2eDenyCamera = false;
+      window.__e2eBarcode = null;
+      const L_CODES = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+      const G_CODES = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
+      const R_CODES = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
+      const PARITY = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
+      function drawEan13OnCanvas(ctx, code, w, h) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        if (!code || !/^\d{13}$/.test(code)) {
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, w, h);
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillRect(40, 60, w - 80, h - 120);
+          return;
+        }
+        let bits = '101';
+        const p = PARITY[Number(code[0])];
+        for (let i = 1; i <= 6; i++) bits += (p[i - 1] === 'L' ? L_CODES : G_CODES)[Number(code[i])];
+        bits += '01010';
+        for (let i = 7; i <= 12; i++) bits += R_CODES[Number(code[i])];
+        bits += '101';
+        const barW = 4;
+        const startX = Math.round((w - bits.length * barW) / 2);
+        const topY = Math.round(h * 0.25);
+        const barH = Math.round(h * 0.5);
+        ctx.fillStyle = '#000000';
+        for (let b = 0; b < bits.length; b++) {
+          if (bits[b] === '1') ctx.fillRect(startX + b * barW, topY, barW, barH);
+        }
+      }
       const fakeDevices = {
         async getUserMedia() {
           if (window.__e2eDenyCamera) {
@@ -1314,15 +1387,22 @@ async function main() {
             throw denied;
           }
           const canvas = document.createElement('canvas');
-          canvas.width = 320;
-          canvas.height = 240;
+          canvas.width = 640;
+          canvas.height = 360;
           const ctx = canvas.getContext('2d');
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, 320, 240);
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillRect(40, 60, 240, 120);
+          drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+          const redrawTimer = setInterval(() => {
+            drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+          }, 120);
           const stream = canvas.captureStream(15);
-          stream.getTracks().forEach((tr) => window.__e2eCamTracks.push(tr));
+          stream.getTracks().forEach((tr) => {
+            const origStop = tr.stop.bind(tr);
+            tr.stop = () => {
+              clearInterval(redrawTimer);
+              origStop();
+            };
+            window.__e2eCamTracks.push(tr);
+          });
           return stream;
         }
       };
@@ -1366,8 +1446,11 @@ async function main() {
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerModal.open');
       await pageD.waitForSelector('#scannerGatePanel:not(.hidden)');
-      await pageD.waitForFunction(() => (document.getElementById('scannerGateSizeText')?.textContent || '').includes('54 B'));
-      assert.equal(scannerRequestLog.some((p) => p.endsWith('engine-shell.wasm')), false);
+      await pageD.waitForFunction(() => {
+        const txt = document.getElementById('scannerGateSizeText')?.textContent || '';
+        return txt.includes('54 B') || txt.includes('962.0 KB');
+      });
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('engine-shell.wasm') || p.endsWith('zxing_reader.wasm')), false);
       assert.equal(await pageD.evaluate(() => caches.has('disk-crate-scanner-assets-v1')), false);
 
       // Camera permission denied -> HUD shows Worker Ready, banner shows denial while manual lookup stays usable, then Restart Camera recovers
@@ -1473,6 +1556,34 @@ async function main() {
       }
       assert.equal(syncedScannedAdd, true, 'Expected release added from Scanner (+ Add to Collection) to sync to SQLite');
 
+      // Phase 3b: Live EAN-13 canvas stream decoding -> Owned warning + MusicBrainz enrichment -> 375px check -> Batch Tray Commit -> Reload Persistence
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live'));
+
+      await pageD.evaluate(() => { window.__e2eBarcode = '4547366611397'; });
+      await pageD.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerBatchSummary')?.textContent || '').includes('1 already owned'));
+
+      await pageD.evaluate(() => { window.__e2eBarcode = '4988002901234'; });
+      await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('Live Scan Album'));
+      await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('2 tracks'));
+
+      await pageD.setViewportSize({ width: 375, height: 812 });
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal with populated Batch Tray');
+      await pageD.setViewportSize({ width: 1280, height: 800 });
+
+      await pageD.fill('#scannerBatchShop', 'Akihabara Book-Off');
+      await pageD.click('#scannerCommitBatchBtn');
+      await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
+      await pageD.evaluate(() => { window.__e2eBarcode = null; });
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+
+      // Reload & confirm batch-committed release persisted cleanly in IndexedDB + SQLite
+      await pageD.reload({ waitUntil: 'domcontentloaded' });
+      await pageD.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
+
       // Engine Manager -> Wipe Scanner Engine & Cache -> removes Cache Storage, preserves Owned releases
       await pageD.click('#openScannerBtn');
       await pageD.click('#scannerViewManagerBtn');
@@ -1483,7 +1594,7 @@ async function main() {
 
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
-      assert.equal(await pageD.textContent('#progressBadge'), '2 releases · 0 tracks');
+      assert.equal(await pageD.textContent('#progressBadge'), '3 releases · 2 tracks');
       assert.equal(pageDErrors.length, 0, `Unexpected Device D errors: ${pageDErrors.join('; ')}`);
     } catch (err) {
       console.error('Device D debug:', { url: pageD.url(), errors: pageDErrors });
@@ -1492,9 +1603,10 @@ async function main() {
       await ctxD.close();
     }
 
-    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, & Phase 3a Opt-In Scanner, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
+    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, & Phase 3a/3b Opt-In Barcode Scanner + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
   } finally {
     await browser.close();
+    fs.rmSync(tmpScannerDir, { recursive: true, force: true });
     await Promise.all([
       closeServer(staticServer),
       closeServer(mockGithubServer),

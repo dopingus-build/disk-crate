@@ -3716,7 +3716,7 @@
       });
     }
 
-    // ── Phase 3a: Zero-Cost Opt-In Scanner Lazy Loader ──
+    // ── Phase 3a/3b: Zero-Cost Opt-In Scanner Lazy Loader ──
     let scannerRuntimePromise = null;
     let scannerCssInjected = false;
 
@@ -3738,8 +3738,8 @@
 
     async function loadScannerRuntime() {
       const ns = window.DiskCrate || window.CDHunt || {};
-      if (ns.scannerManager && ns.scannerUI) {
-        return { scannerManager: ns.scannerManager, scannerUI: ns.scannerUI };
+      if (ns.scannerManager && ns.scannerDecoders && ns.scannerUI) {
+        return { scannerManager: ns.scannerManager, scannerDecoders: ns.scannerDecoders, scannerUI: ns.scannerUI };
       }
       if (!scannerRuntimePromise) {
         scannerRuntimePromise = (async function () {
@@ -3760,14 +3760,22 @@
             await loadScriptDynamically('./js/scanner-manager.js');
           }
           const afterMgrNs = window.DiskCrate || window.CDHunt || {};
-          if (!afterMgrNs.scannerUI) {
+          if (!afterMgrNs.scannerDecoders) {
+            await loadScriptDynamically('./js/scanner-decoders.js');
+          }
+          const afterDecNs = window.DiskCrate || window.CDHunt || {};
+          if (!afterDecNs.scannerUI) {
             await loadScriptDynamically('./js/scanner-ui.js');
           }
           const finalNs = window.DiskCrate || window.CDHunt || {};
           if (!finalNs.scannerManager || !finalNs.scannerUI) {
             throw new Error('Scanner runtime modules failed to register');
           }
-          return { scannerManager: finalNs.scannerManager, scannerUI: finalNs.scannerUI };
+          return {
+            scannerManager: finalNs.scannerManager,
+            scannerDecoders: finalNs.scannerDecoders || null,
+            scannerUI: finalNs.scannerUI
+          };
         })().catch(function (err) {
           scannerRuntimePromise = null;
           throw err;
@@ -3804,7 +3812,7 @@
         const hunt = ALBUMS[j];
         if (!hunt) continue;
         if (isBarcode && hunt.barcode && String(hunt.barcode).replace(/[\s-]+/g, '') === digitsOnly) {
-          return { status: 'hunt', hunt: hunt };
+          return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
         }
         const codes = [];
         if (hunt.regCatNo) codes.push(hunt.regCatNo);
@@ -3818,11 +3826,64 @@
           return nc && (nc === normCat || nc.split('~')[0] === normCat);
         });
         if (matched) {
-          return { status: 'hunt', hunt: hunt };
+          return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
         }
       }
 
       return { status: 'unknown', code: cleanRaw };
+    }
+
+    async function commitScannedBatch(draftEntries) {
+      if (!collectionMod || !db || typeof db.putOwnedReleasesBatch !== 'function') {
+        return { ok: false, count: 0 };
+      }
+      const list = Array.isArray(draftEntries) ? draftEntries : [];
+      if (list.length === 0) return { ok: false, count: 0 };
+
+      const usedIds = new Set(ownedAllReleases.map(function (r) { return r && r.id; }).filter(Boolean));
+      const nowMs = Date.now();
+      const toCreate = [];
+
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i] || {};
+        const d = entry.draft || entry;
+        const catNo = String(d.catNo || 'SCAN-' + (i + 1)).trim() || ('SCAN-' + (i + 1));
+        const newId = collectionMod.generateReleaseId(catNo, usedIds);
+        usedIds.add(newId);
+        toCreate.push(collectionMod.createOwnedRelease({
+          id: newId,
+          artist: String(d.artist || 'Unknown Artist').trim() || 'Unknown Artist',
+          artistJa: d.artistJa || '',
+          title: String(d.title || catNo).trim() || catNo,
+          titleJa: d.titleJa || '',
+          category: String(d.category || 'Uncategorized').trim() || 'Uncategorized',
+          catNo: catNo,
+          editionLabel: d.editionLabel || '',
+          barcode: d.barcode || '',
+          mbid: d.mbid || '',
+          tracks: Array.isArray(d.tracks) && d.tracks.length > 0 ? d.tracks : undefined,
+          trackSource: d.trackSource || undefined,
+          purchasePrice: d.purchasePrice || '',
+          purchaseShop: d.purchaseShop || '',
+          purchaseDate: d.purchaseDate || '',
+          notes: d.notes || '',
+          createdAt: nowMs + i,
+          clientUpdatedAt: nowMs + i,
+          deletedAt: null,
+          dirty: 1
+        }, nowMs + i));
+      }
+
+      const saved = await db.putOwnedReleasesBatch(toCreate);
+      const resolvedList = saved || toCreate;
+      for (let j = 0; j < resolvedList.length; j++) {
+        await upsertLocalOwnedState(resolvedList[j]);
+      }
+      renderCategoryPills();
+      renderAll();
+      scheduleCollectionSync();
+      showToast('Added ' + resolvedList.length + (resolvedList.length === 1 ? ' release' : ' releases') + ' to Owned Collection');
+      return { ok: true, count: resolvedList.length, records: resolvedList };
     }
 
     const openScannerBtn = document.getElementById('openScannerBtn');
@@ -3833,6 +3894,8 @@
           const ns = window.DiskCrate || window.CDHunt || {};
           await runtime.scannerUI.open({
             scannerManager: runtime.scannerManager,
+            scannerDecoders: runtime.scannerDecoders,
+            appMode: appMode,
             config: ns.config || {},
             locationSearch: window.location && window.location.search,
             locationHref: window.location && window.location.href,
@@ -3840,6 +3903,16 @@
             db: db,
             showToast: showToast,
             lookupCodeLocally: lookupCodeLocally,
+            lookupReleaseOnline: async function (code) {
+              if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
+              return trackResolver.lookupReleaseCandidates(code);
+            },
+            onMarkHuntAcquired: function (huntId) {
+              if (!huntId) return false;
+              if (!state.acquiredMap[huntId]) toggleAcquired(huntId);
+              showToast('Marked acquired on Hunt list');
+              return true;
+            },
             onJumpToItem: function (targetMode, targetId) {
               if (targetMode === 'owned') {
                 if (!isCollectionMode()) setAppMode('collection');
@@ -3859,6 +3932,26 @@
               const idx = visible.findIndex(function (x) { return x && x.id === targetId; });
               openLightbox(idx >= 0 ? idx : 0);
             },
+            openAddReleaseWithCandidate: function (cand, fallbackCode) {
+              const c = cand || {};
+              const clean = String(fallbackCode || '').trim();
+              const digits = clean.replace(/[\s-]+/g, '').trim();
+              const isBc = /^\d{8,14}$/.test(digits);
+              const draft = {
+                artist: c.artist || '',
+                artistJa: c.artistJa || '',
+                title: c.title || '',
+                titleJa: c.titleJa || '',
+                catNo: c.catNo || (isBc ? '' : clean.toUpperCase()),
+                editionLabel: c.editionLabel || '',
+                barcode: c.barcode || (isBc ? digits : ''),
+                mbid: c.mbid || '',
+                tracks: Array.isArray(c.tracks) && c.tracks.length > 0 ? c.tracks : undefined,
+                trackSource: c.trackSource || undefined
+              };
+              if (!isCollectionMode()) setAppMode('collection');
+              openReleaseFormModal(draft, 'Add Scanned Release');
+            },
             openAddReleaseWithCode: function (rawCode) {
               const clean = String(rawCode || '').trim();
               const digits = clean.replace(/[\s-]+/g, '').trim();
@@ -3867,7 +3960,8 @@
                 : { catNo: clean.toUpperCase() };
               if (!isCollectionMode()) setAppMode('collection');
               openReleaseFormModal(draft, 'Add Scanned Release');
-            }
+            },
+            commitScannedBatch: commitScannedBatch
           });
         } catch (err) {
           showToast('Unable to open scanner: ' + (err && err.message ? err.message : 'Load error'));

@@ -310,7 +310,7 @@ async function bootApp({
     },
     getElementById(id) {
       if (elements.has(id)) return elements.get(id);
-      if (/^(?:art-slot|single-variants|refresh-icon)-/.test(id)) {
+      if (/^(?:art-slot|single-variants|refresh-icon)-|^scannerHudOnlineStatus$/.test(id)) {
         const dynamicEl = createElementStub(id, [], extractFallbackImgs);
         elements.set(id, dynamicEl);
         return dynamicEl;
@@ -5825,10 +5825,15 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
         coverResolver: coverResolverMod,
         db: edgeDb,
         scannerManager: { async detectCapabilities() { return {}; } },
+        scannerDecoders: {},
         scannerUI: {
           async open(opts) {
+            opts.lookupCodeLocally('');
             opts.lookupCodeLocally('HUNT-1');
             opts.lookupCodeLocally('CAT-2');
+            opts.lookupCodeLocally('ED-CAMEL');
+            await opts.commitScannedBatch([{ draft: { artist: 'A' } }]);
+            await opts.lookupReleaseOnline('123');
           },
           close() {}
         }
@@ -5869,5 +5874,304 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     vm.runInContext(appScript, vmCtx3, { filename: APP_PATH });
     await new Promise((r) => setTimeout(r, 25));
     assert.ok(trMod);
+  });
+
+  it('wires Phase 3b lazy scanner-decoders.js, barcode-wasm, live MB/iTunes enrichment, Hunt Mark Acquired, openAddReleaseWithCandidate, and Batch Queue commit', async () => {
+    const crypto = require('node:crypto');
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const shellWasm = buildEngineShellWasmBytes();
+    const fakeJs = Buffer.from('self.ZXingWASM={prepareZXingModule:async()=>{},readBarcodes:async()=>[],purgeZXingModule:()=>{}};', 'utf8');
+    const fakeWasm = Buffer.from(shellWasm);
+    const mf3b = buildScannerManifest(shellWasm, {
+      barcodePack: {
+        version: '3.1.8',
+        files: [
+          { path: 'barcode-wasm/zxing-reader.iife.js', bytes: fakeJs.length, contentType: 'application/javascript', sha256: crypto.createHash('sha256').update(fakeJs).digest('hex') },
+          { path: 'barcode-wasm/zxing_reader.wasm', bytes: fakeWasm.length, contentType: 'application/wasm', sha256: crypto.createHash('sha256').update(fakeWasm).digest('hex') }
+        ]
+      }
+    });
+
+    const scannerWorkerMod = require('../js/scanner-worker.js');
+    const frameQueue = ['4547366611397', '4988002901234'];
+    class Phase3bMockWorker {
+      constructor() {
+        this._core = scannerWorkerMod.createScannerWorkerCore({
+          loadZxingFromBytes: async () => ({
+            prepareZXingModule: async () => {},
+            readBarcodes: async () => {
+              const next = frameQueue.shift();
+              return next ? [{ text: next }] : [];
+            },
+            purgeZXingModule: () => {}
+          })
+        });
+        this.onmessage = null;
+      }
+      postMessage(msg) {
+        Promise.resolve(this._core.handleMessage(msg)).then((reply) => {
+          if (reply && typeof this.onmessage === 'function') this.onmessage({ data: reply });
+        });
+      }
+      terminate() {}
+    }
+
+    const cachesImpl = makeCacheStorageMock();
+    const huntCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Phase 3b Integ Catalog' },
+      items: [
+        {
+          id: 'h3b-1',
+          category: 'Anime',
+          artist: 'Hunt Artist',
+          title: 'Hunt Disc',
+          regCatNo: 'HNT-301',
+          catalog: 'HNT-301 (通常盤)',
+          barcode: '4988001122333',
+          kana: 'ハ',
+          filing: 'A1',
+          price: '¥1,200'
+        }
+      ]
+    };
+
+    const jwt = makeFakeSyncJwt({ sub: '301', login: 'scanner3b' });
+    let batchPutCalls = 0;
+    const syncedPayloads = [];
+    const backing = { stores: new Map() };
+    const idb = {
+      open() {
+        const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+        queueMicrotask(() => {
+          const dbObj = {
+            objectStoreNames: { contains: (s) => backing.stores.has(s) },
+            createObjectStore: (s, opts) => {
+              if (!backing.stores.has(s)) backing.stores.set(s, { keyPath: opts.keyPath, rows: new Map() });
+              return { indexNames: { contains: () => true }, createIndex: () => {} };
+            },
+            transaction: (storeName) => {
+              const storeMeta = backing.stores.get(storeName);
+              const tx = { error: null, oncomplete: null, onerror: null, onabort: null };
+              const makeReq = (exec) => {
+                const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => { exec(r); });
+                return r;
+              };
+              tx.objectStore = () => ({
+                get: (k) => makeReq((r) => { r.result = storeMeta.rows.get(k); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                put: (v) => makeReq((r) => { storeMeta.rows.set(v[storeMeta.keyPath], JSON.parse(JSON.stringify(v))); r.result = v[storeMeta.keyPath]; if (r.onsuccess) r.onsuccess({ target: r }); }),
+                delete: (k) => makeReq((r) => { storeMeta.rows.delete(k); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                getAll: () => makeReq((r) => { r.result = Array.from(storeMeta.rows.values()).map((v) => JSON.parse(JSON.stringify(v))); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                clear: () => makeReq((r) => { storeMeta.rows.clear(); if (r.onsuccess) r.onsuccess({ target: r }); })
+              });
+              setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+              return tx;
+            }
+          };
+          req.result = dbObj;
+          req.transaction = { objectStore: () => ({ indexNames: { contains: () => true }, createIndex: () => {} }) };
+          if (req.onupgradeneeded) req.onupgradeneeded({ target: { result: dbObj } });
+          if (req.onsuccess) req.onsuccess({ target: req });
+        });
+        return req;
+      }
+    };
+
+    const app = await bootApp({
+      catalogObject: huntCatalog,
+      indexedDBImpl: idb,
+      cachesImpl,
+      mbTrackMinIntervalMs: 0,
+      workerCtor: Phase3bMockWorker,
+      syncApiUrl: 'https://cd-hunt-sync.tndo.workers.dev',
+      syncDebounceMs: 15,
+      initialStorage: { cd_hunt_sync_token_v1: jwt },
+      extraNavigator: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tr = { getCapabilities: () => ({}), stop() {} };
+            return { getTracks: () => [tr], getVideoTracks: () => [tr] };
+          }
+        }
+      },
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.endsWith('scanner-assets/v1/manifest.json')) return new Response(JSON.stringify(mf3b), { status: 200 });
+        if (u.endsWith('scanner-assets/v1/engine-shell.wasm')) return new Response(shellWasm, { status: 200 });
+        if (u.endsWith('zxing-reader.iife.js')) return new Response(fakeJs, { status: 200 });
+        if (u.endsWith('zxing_reader.wasm')) return new Response(fakeWasm, { status: 200 });
+        if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988002901234')) {
+          return new Response(JSON.stringify({ releases: [{ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', title: 'Live Batch Release', 'artist-credit': [{ name: 'Batch Artist' }] }] }), { status: 200 });
+        }
+        if (u.includes('musicbrainz.org/ws/2/release/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')) {
+          return new Response(JSON.stringify({
+            id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            title: 'Live Batch Release',
+            barcode: '4988002901234',
+            'artist-credit': [{ name: 'Batch Artist' }],
+            'label-info': [{ 'catalog-number': 'BCH-900' }],
+            media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Track One', length: 200000 }] }]
+          }), { status: 200 });
+        }
+        if (u.endsWith('/api/status')) return new Response(JSON.stringify({ ok: true, paused: false }), { status: 200 });
+        if (u.includes('/api/state')) return new Response(JSON.stringify({ ok: true, state: { schemaVersion: 1, catalogs: {} } }), { status: 200 });
+        if (u.includes('/api/collection/batch')) {
+          batchPutCalls++;
+          syncedPayloads.push(JSON.parse(init.body));
+          return new Response(JSON.stringify({ ok: true, results: [], syncSeq: batchPutCalls }), { status: 200 });
+        }
+        if (u.includes('/api/collection')) return new Response(JSON.stringify({ items: [], hasMore: false, nextSeq: 0, latestSeq: 0 }), { status: 200 });
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    // Startup loads 0 scanner files
+    assert.equal(app.loadedDynamicAssets.length, 0);
+
+    // Seed Owned item in Collection mode, then open Scanner -> Batch Mode defaults ON
+    await app.clickElement('modeCollectionBtn');
+    await app.clickElement('addReleaseBtn');
+    await app.inputText('rfArtist', 'Seed Owner');
+    await app.inputText('rfTitle', 'Seed Album');
+    await app.inputText('rfCatNo', 'SED-1');
+    await app.inputText('rfBarcode', '4547366611397');
+    await app.clickElement('saveReleaseFormBtn');
+    await app.flush();
+
+    batchPutCalls = 0;
+    syncedPayloads.length = 0;
+
+    try {
+      await app.clickElement('openScannerBtn');
+      assert.ok(app.loadedDynamicAssets.includes('./js/scanner-decoders.js'));
+      assert.ok(app.elements.get('scannerGateSizeText').textContent.includes('2 packs'));
+
+      // Confirm download -> downloads engine-shell + barcode-wasm
+      await app.clickElement('scannerConfirmDownloadBtn');
+      await app.flush();
+      assert.ok(app.elements.get('scannerHudStatus').textContent.includes('ZXing Barcode Ready'));
+
+      // Attach video & canvas dims so 333ms sampler fires real pixel frames to Phase3bMockWorker
+      const vid = app.elements.get('scannerVideo');
+      const cnv = app.elements.get('scannerCanvas');
+      vid.readyState = 4;
+      vid.videoWidth = 640;
+      vid.videoHeight = 480;
+      cnv.getContext = () => ({
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(210) })
+      });
+
+      // Wait for both live frames + MusicBrainz enrichment
+      await new Promise((r) => setTimeout(r, 800));
+      assert.ok(app.elements.get('scannerBatchSummary').textContent.includes('2 queued'));
+      assert.ok(app.elements.get('scannerBatchSummary').textContent.includes('1 already owned'));
+      assert.ok(app.elements.get('scannerBatchList').innerHTML.includes('Live Batch Release'));
+      assert.ok(app.elements.get('scannerBatchList').innerHTML.includes('1 tracks'));
+
+      // Test HUD 1-click Hunt Mark Acquired via manual Hunt lookup (plus re-lookup when already acquired)
+      await app.inputText('scannerManualInput', 'HNT-301');
+      await app.clickElement('scannerManualSubmitBtn');
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-acquire' ? 'h3b-1' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.flush();
+      assert.ok(app.elements.get('toast').textContent.includes('Marked acquired'));
+      assert.equal(app.elements.get('scannerManualResult').innerHTML.includes('data-scanner-acquire'), false);
+
+      // Edit & Add with out-of-range cand index while lastHudCode is Hunt CatNo -> hits null candidate + catNo fallback
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-edit-cand' ? '99' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.flush();
+      assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), true);
+      assert.equal(app.elements.get('rfCatNo').value, 'HNT-301');
+      await app.clickElement('cancelReleaseFormBtn');
+
+      // Test Edit & Add from online candidate ([data-scanner-edit-cand]) on resolved barcode
+      await app.clickElement('openScannerBtn');
+      await app.inputText('scannerManualInput', '4988002901234');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 40));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-edit-cand' ? '0' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.flush();
+      assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), true);
+      assert.equal(app.elements.get('rfCatNo').value, 'BCH-900');
+      await app.clickElement('cancelReleaseFormBtn');
+
+      // Reopen scanner -> Batch Commit -> Single putOwnedReleasesBatch + ONE scheduled sync!
+      await app.clickElement('openScannerBtn');
+      await app.clickElement('scannerCommitBatchBtn');
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(app.elements.get('progressBadge').textContent, '2 releases · 1 track');
+      assert.equal(batchPutCalls, 1);
+      assert.equal(syncedPayloads[0].items.some((u) => u.catNo === 'BCH-900'), true);
+
+      // Queue 2 manual fallback releases and commit multi-item batch ('2 releases' toast + fallback fields)
+      await app.inputText('scannerManualInput', '0012345678905');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-queue' ? '0012345678905' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.inputText('scannerManualInput', 'MAN-CAT-2');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 25));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-queue' ? 'MAN-CAT-2' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.clickElement('scannerCommitBatchBtn');
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(app.elements.get('progressBadge').textContent, '4 releases · 1 track');
+      assert.ok(app.elements.get('toast').textContent.includes('2 releases'));
+    } finally {
+      if (app.elements.get('scannerModal')?.classList?.contains('open')) {
+        await app.clickElement('closeScannerModalBtn');
+      }
+    }
+
+    // Exercise remaining js/app.js Phase 3b callbacks via clean Hunt-mode boot
+    let capturedOpts = null;
+    const huntOptsApp = await bootApp({ catalogObject: huntCatalog, indexedDBImpl: idb });
+    huntOptsApp.window.DiskCrate.scannerManager = {};
+    huntOptsApp.window.DiskCrate.scannerDecoders = {};
+    huntOptsApp.window.DiskCrate.scannerUI = { async open(o) { capturedOpts = o; } };
+    await huntOptsApp.clickElement('openScannerBtn');
+    const resNull = await capturedOpts.commitScannedBatch(null);
+    assert.equal(resNull.ok, false);
+    assert.equal(resNull.count, 0);
+    const resEmpty = await capturedOpts.commitScannedBatch([]);
+    assert.equal(resEmpty.ok, false);
+    assert.equal(resEmpty.count, 0);
+    const sparseBatchRes = await capturedOpts.commitScannedBatch([
+      null,
+      { draft: { catNo: ' ', artist: ' ', title: ' ', category: ' ' } }
+    ]);
+    assert.equal(sparseBatchRes.ok, true);
+    assert.equal(sparseBatchRes.records[0].artist, 'Unknown Artist');
+    assert.equal(sparseBatchRes.records[1].category, 'Uncategorized');
+    assert.equal(capturedOpts.onMarkHuntAcquired(''), false);
+    capturedOpts.openAddReleaseWithCandidate(null, '');
+    assert.equal(huntOptsApp.elements.get('releaseFormModal').classList.contains('open'), true);
+    capturedOpts.openAddReleaseWithCandidate({ artist: 'A', title: 'B' }, '4988002901234');
+    assert.equal(huntOptsApp.elements.get('rfBarcode').value, '4988002901234');
   });
 });

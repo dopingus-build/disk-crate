@@ -61,6 +61,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/cover-resolver.js',
       'js/track-resolver.js',
       'js/scanner-manager.js',
+      'js/scanner-decoders.js',
       'js/scanner-ui.js',
       'js/scanner-worker.js',
       'css/styles.css',
@@ -71,7 +72,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     }
   });
 
-  it('serves same-origin /scanner-assets/v1/manifest.json and verified engine-shell.wasm on GitHub Pages', async () => {
+  it('serves same-origin /scanner-assets/v1/manifest.json and verified WASM/JS packs on GitHub Pages', async () => {
     const manifestUrl = new URL('scanner-assets/v1/manifest.json', SITE_URL);
     const mfRes = await fetch(manifestUrl);
     assert.equal(mfRes.status, 200, `Expected ${manifestUrl} to return HTTP 200`);
@@ -79,20 +80,24 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.equal(manifest.schemaVersion, 1);
     assert.ok(Array.isArray(manifest.packs));
 
-    const shellPack = manifest.packs.find((p) => p && p.id === 'engine-shell');
-    assert.ok(shellPack && shellPack.available && Array.isArray(shellPack.files) && shellPack.files.length === 1);
-    const wasmMeta = shellPack.files[0];
+    const availablePacks = manifest.packs.filter((p) => p && p.available !== false);
+    assert.ok(availablePacks.some((p) => p.id === 'engine-shell' && Array.isArray(p.files) && p.files.length === 1));
 
-    const wasmUrl = new URL(`scanner-assets/v1/${wasmMeta.path}`, SITE_URL);
-    const wasmRes = await fetch(wasmUrl);
-    assert.equal(wasmRes.status, 200, `Expected ${wasmUrl} to return HTTP 200`);
-    const ctype = (wasmRes.headers.get('content-type') || '').toLowerCase();
-    assert.ok(ctype.includes('application/wasm'), `Expected application/wasm content-type, got: ${ctype}`);
-
-    const wasmBuf = Buffer.from(await wasmRes.arrayBuffer());
-    assert.equal(wasmBuf.length, wasmMeta.bytes);
-    const actualSha = crypto.createHash('sha256').update(wasmBuf).digest('hex');
-    assert.equal(actualSha, wasmMeta.sha256);
+    for (const pack of availablePacks) {
+      for (const fileMeta of pack.files || []) {
+        const assetUrl = new URL(`scanner-assets/v1/${fileMeta.path}`, SITE_URL);
+        const assetRes = await fetch(assetUrl);
+        assert.equal(assetRes.status, 200, `Expected ${assetUrl} to return HTTP 200`);
+        const ctype = (assetRes.headers.get('content-type') || '').toLowerCase();
+        if (fileMeta.path.endsWith('.wasm')) {
+          assert.ok(ctype.includes('application/wasm'), `Expected application/wasm content-type, got: ${ctype}`);
+        }
+        const buf = Buffer.from(await assetRes.arrayBuffer());
+        assert.equal(buf.length, fileMeta.bytes);
+        const actualSha = crypto.createHash('sha256').update(buf).digest('hex');
+        assert.equal(actualSha, fileMeta.sha256);
+      }
+    }
   });
 
   it('responds cleanly on Worker /api/status with CORS headers and quota metadata', async () => {

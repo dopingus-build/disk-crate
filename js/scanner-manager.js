@@ -352,7 +352,17 @@
       throw fetchError || new Error('Scanner manifest unavailable offline');
     }
 
-    async function getPackStatus(manifest) {
+    function isPackRequiredForCaps(pack, statusOpts) {
+      if (!pack || pack.available === false) return false;
+      if (pack.required) return true;
+      const isBarcodePack = pack.requiredWithoutNativeEan13 || pack.id === 'barcode-wasm';
+      if (isBarcodePack && statusOpts && statusOpts.nativeEan13 === false) {
+        return true;
+      }
+      return false;
+    }
+
+    async function getPackStatus(manifest, statusOpts) {
       const mf = manifest || lastManifest;
       if (!mf || !Array.isArray(mf.packs)) {
         return {
@@ -376,9 +386,10 @@
       for (let i = 0; i < mf.packs.length; i++) {
         const pack = mf.packs[i];
         const available = pack.available !== false;
+        const effectiveRequired = isPackRequiredForCaps(pack, statusOpts);
         const files = Array.isArray(pack.files) ? pack.files : [];
         if (available) totalAvailableBytes += pack.totalBytes || 0;
-        if (available && pack.required) requiredBytes += pack.totalBytes || 0;
+        if (available && effectiveRequired) requiredBytes += pack.totalBytes || 0;
 
         let installed = available && files.length > 0;
         let cachedBytes = 0;
@@ -399,7 +410,7 @@
 
         if (installed) {
           installedBytes += cachedBytes || pack.totalBytes || 0;
-        } else if (available && pack.required) {
+        } else if (available && effectiveRequired) {
           missingRequiredPacks.push(pack.id);
         }
 
@@ -408,7 +419,8 @@
           title: pack.title || pack.id,
           description: pack.description || '',
           stage: pack.stage || '3a',
-          required: !!pack.required,
+          required: effectiveRequired,
+          requiredWithoutNativeEan13: !!pack.requiredWithoutNativeEan13,
           available: available,
           version: pack.version || '1.0.0',
           totalBytes: pack.totalBytes || 0,
@@ -576,6 +588,31 @@
       return { ok: true, results: results };
     }
 
+    async function downloadRequiredPacks(manifestArg, statusOpts, onProgress) {
+      let mf = manifestArg;
+      let optsArg = statusOpts;
+      let cb = onProgress;
+      if (typeof manifestArg === 'function') {
+        cb = manifestArg;
+        mf = null;
+        optsArg = null;
+      } else if (typeof statusOpts === 'function') {
+        cb = statusOpts;
+        optsArg = null;
+      }
+      const targetMf = mf || lastManifest || (await fetchManifest());
+      const requiredPacks = targetMf.packs.filter(function (p) {
+        return isPackRequiredForCaps(p, optsArg);
+      });
+      const results = [];
+      for (let i = 0; i < requiredPacks.length; i++) {
+        const res = await downloadPack(requiredPacks[i], targetMf, cb);
+        if (!res.ok) return res;
+        results.push(res);
+      }
+      return { ok: true, results: results };
+    }
+
     async function deletePack(packId, manifestArg) {
       const mf = manifestArg || lastManifest;
       const pack = resolvePackObj(packId, mf);
@@ -637,6 +674,7 @@
       getPackStatus: getPackStatus,
       downloadPack: downloadPack,
       downloadAllAvailablePacks: downloadAllAvailablePacks,
+      downloadRequiredPacks: downloadRequiredPacks,
       deletePack: deletePack,
       readCachedFileBytes: readCachedFileBytes,
       wipeAll: wipeAll

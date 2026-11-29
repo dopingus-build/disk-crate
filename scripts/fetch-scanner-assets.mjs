@@ -7,9 +7,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const REPO = 'dopingus-build/disk-crate';
-export const RELEASE_TAG = 'scanner-assets-v1';
-export const ARCHIVE_NAME = 'scanner-assets-v1.tar.gz';
-export const ARCHIVE_SHA256 = 'e124fa7bc221839b0b4042f15d2df1e9c90f28aa836e5a12324322a03c30a9f6';
+export const RELEASE_TAG = 'scanner-assets-v2';
+export const ARCHIVE_NAME = 'scanner-assets-v2.tar.gz';
+export const ARCHIVE_SHA256 = '0a69e96027f373ca559caa9ca0f12d25f45adf09c3453f54d51d280f297e5d46';
 export const DEFAULT_ARCHIVE_URL = `https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${ARCHIVE_NAME}`;
 
 function sha256HexSync(buf) {
