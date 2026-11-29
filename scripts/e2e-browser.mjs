@@ -333,6 +333,7 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
           return;
         }
         if (reqUrl.pathname === '/ws/2/release/42222000-0000-4000-8000-000000000003') {
+          assert.ok(reqUrl.searchParams.get('inc')?.includes('labels'), 'Expected +labels in MusicBrainz detail query');
           await route.fulfill({
             status: 200,
             contentType: 'application/json',
@@ -342,8 +343,52 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
               title: 'Scanner E2E Release',
               barcode: '4988004222221',
               'artist-credit': [{ name: 'Scanner E2E Artist' }],
-              'label-info': [{ 'catalog-number': 'E2E-SCN-1' }],
               media: []
+            })
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/ws/2/release/' && queryParam.includes('barcode:4988002526055')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              releases: [
+                {
+                  id: '52605500-0000-4000-8000-000000000004',
+                  title: 'Sol-fa (romanesque E2E)',
+                  status: 'Pseudo-Release',
+                  country: 'JP',
+                  barcode: '4988002526055',
+                  'artist-credit': [{ name: 'Asian Kung-Fu Generation' }],
+                  'label-info': [{ 'catalog-number': 'KSCL-737' }]
+                },
+                {
+                  id: '52605500-0000-4000-8000-000000000005',
+                  title: 'Sol-fa',
+                  status: 'Official',
+                  country: 'JP',
+                  barcode: '4988002526055',
+                  'artist-credit': [{ name: 'Asian Kung-Fu Generation' }],
+                  'label-info': [{ 'catalog-number': 'KSCL-737' }]
+                }
+              ]
+            })
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/ws/2/release/52605500-0000-4000-8000-000000000005') {
+          assert.ok(reqUrl.searchParams.get('inc')?.includes('labels'), 'Expected +labels in MusicBrainz detail query');
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              id: '52605500-0000-4000-8000-000000000005',
+              title: 'Sol-fa',
+              'artist-credit': [{ name: 'Asian Kung-Fu Generation' }],
+              media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Siren', length: 320000 }] }]
             })
           });
           return;
@@ -1634,15 +1679,20 @@ async function main() {
       await pageD.click('#closeLightboxBtn');
       await pageD.waitForSelector('#lightboxModal', { state: 'hidden' });
 
-      // Hunt-mode scanner: Batch Queue defaults OFF & 1-click Mark Acquired updates UI + SQLite /api/state
+      // Hunt-mode scanner: live barcode 4988002526055 decodes via ZXing -> correlates via MusicBrainz catNo (KSCL-737) to Hunt item -> 1-click Mark Acquired -> SQLite /api/state
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
       assert.equal(await pageD.textContent('#scannerBatchToggleBtn'), 'Batch Queue: Off');
       await pageD.waitForSelector('#scannerBatchTray', { state: 'hidden' });
-      await pageD.fill('#scannerManualInput', 'KSCL-737');
-      await pageD.click('#scannerManualSubmitBtn');
-      await pageD.waitForSelector('[data-scanner-acquire="sample-01"]');
-      await pageD.click('[data-scanner-acquire="sample-01"]');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
+      await pageD.evaluate(() => { window.__e2eBarcode = '4988002526055'; });
+      await pageD.waitForFunction(() => {
+        const html = document.getElementById('scannerHudPrimaryCard')?.innerHTML || '';
+        return html.includes('On Hunt List') && html.includes('KSCL-737');
+      });
+      await pageD.waitForSelector('#scannerHudPrimaryCard [data-scanner-acquire="sample-01"]');
+      await pageD.evaluate(() => { window.__e2eBarcode = null; });
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-acquire="sample-01"]');
       await pageD.waitForFunction(() => (document.getElementById('toast')?.textContent || '').includes('Marked acquired'));
       await pageD.waitForSelector('[data-scanner-acquire="sample-01"]', { state: 'hidden' });
       await pageD.click('#closeScannerModalBtn');

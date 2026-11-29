@@ -1548,5 +1548,89 @@ describe('Smart Paste Parser & Variant-Aware Track Matcher (js/track-resolver.js
       requiredGroups: 'not-array'
     });
     assert.equal(covRes.length, 0);
+
+    // 7) lookupReleaseCandidates: +labels detail fetch, Pseudo-Release deduplication, summary label-info fallback, and 503/429 retries
+    const mbCalls = [];
+    let busyCount = 0;
+    const romanCands = await trackResolver.lookupReleaseCandidates('4988002526055', {
+      queue: fastQueue,
+      respectRetryAfter: true,
+      retryDelayMs: 0,
+      sleepFn: async () => {},
+      fetchImpl: async (u) => {
+        const s = String(u);
+        mbCalls.push(s);
+        if (s.includes('query=barcode%3A4988002526055') && busyCount === 0) {
+          busyCount++;
+          return {
+            ok: false,
+            status: 503,
+            headers: new Headers({ 'retry-after': '1' })
+          };
+        }
+        if (s.includes('query=barcode%3A4988002526055')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                releases: [
+                  {
+                    id: '1db160ab-daa7-4a29-8031-599c4441920f',
+                    title: 'romanesque',
+                    status: 'Pseudo-Release',
+                    country: 'JP',
+                    barcode: '4988002526055',
+                    'artist-credit': [{ name: 'FictionJunction YUUKA' }],
+                    'label-info': [{ 'catalog-number': 'VICL-36363' }]
+                  },
+                  {
+                    id: '0ec12de8-78a6-4ea1-b5a5-b5749692cae1',
+                    title: 'romanesque',
+                    status: 'Official',
+                    country: 'JP',
+                    barcode: '4988002526055',
+                    'artist-credit': [{ name: 'FictionJunction YUUKA' }],
+                    'label-info': [{ 'catalog-number': 'VICL-36363' }, { 'catalog-number': '[none]' }]
+                  }
+                ]
+              };
+            }
+          };
+        }
+        if (s.includes('/ws/2/release/0ec12de8-78a6-4ea1-b5a5-b5749692cae1') && s.includes('+labels')) {
+          if (busyCount === 1) {
+            busyCount++;
+            return { ok: false, status: 429, headers: new Headers({ 'retry-after': '2' }) };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                id: '0ec12de8-78a6-4ea1-b5a5-b5749692cae1',
+                title: 'romanesque',
+                media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'romanesque', length: 280000 }] }]
+              };
+            }
+          };
+        }
+        throw new Error('Unexpected URL (Pseudo-Release should be skipped & +labels required): ' + s);
+      }
+    });
+    assert.equal(romanCands.length, 1);
+    assert.equal(romanCands[0].catNo, 'VICL-36363');
+    assert.deepEqual(romanCands[0].catNos, ['VICL-36363']);
+    assert.equal(romanCands[0].tracks[0].title, 'romanesque');
+    assert.equal(mbCalls.some((u) => u.includes('+labels')), true);
+    assert.equal(mbCalls.some((u) => u.includes('1db160ab-daa7-4a29-8031-599c4441920f')), false);
+
+    // Exhausted 503 retries returns [] cleanly using default setTimeout sleeper
+    const exhausted503 = await trackResolver.lookupReleaseCandidates('4988002526055', {
+      queue: fastQueue,
+      retryDelayMs: 1,
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers({ 'retry-after': 'invalid' }) })
+    });
+    assert.deepEqual(exhausted503, []);
   });
 });

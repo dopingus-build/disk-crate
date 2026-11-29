@@ -969,15 +969,49 @@
 
   const CATALOG_NUMBER_QUERY_REGEX = /^[A-Z]{2,6}-\d{3,6}(?:[~～〜]\d+)?$/i;
 
-  function extractMbCatNoString(rel) {
-    const labels = Array.isArray(rel && rel['label-info']) ? rel['label-info'] : [];
-    for (let i = 0; i < labels.length; i++) {
-      const cat = labels[i] && labels[i]['catalog-number'] ? String(labels[i]['catalog-number']).trim() : '';
-      if (cat && !/^\[?none\]?$/i.test(cat)) {
-        return cat.replace(/[～〜]/g, '~').toUpperCase();
+  function extractMbCatNos(rel, fallbackRel) {
+    const out = [];
+    const seen = new Set();
+    function collect(obj) {
+      const labels = Array.isArray(obj && obj['label-info']) ? obj['label-info'] : [];
+      for (let i = 0; i < labels.length; i++) {
+        const cat = labels[i] && labels[i]['catalog-number'] ? String(labels[i]['catalog-number']).trim() : '';
+        if (!cat || /^\[?none\]?$/i.test(cat)) continue;
+        const norm = cat.replace(/[～〜]/g, '~').toUpperCase();
+        if (!seen.has(norm)) {
+          seen.add(norm);
+          out.push(norm);
+        }
       }
     }
-    return '';
+    collect(rel);
+    collect(fallbackRel);
+    return out;
+  }
+
+  function filterAndSortSearchReleases(releases) {
+    const list = (Array.isArray(releases) ? releases : []).filter(function (r) { return r && r.id; });
+    const officialKeys = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
+      if (String(r.status || '').toLowerCase() === 'pseudo-release') continue;
+      const bc = cleanBarcodeDigits(r.barcode);
+      if (bc) officialKeys.add('b:' + bc);
+      extractMbCatNos(r).forEach(function (c) { officialKeys.add('c:' + c); });
+    }
+    const filtered = list.filter(function (r) {
+      if (String(r.status || '').toLowerCase() !== 'pseudo-release') return true;
+      const bc = cleanBarcodeDigits(r.barcode);
+      if (bc && officialKeys.has('b:' + bc)) return false;
+      return !extractMbCatNos(r).some(function (c) { return officialKeys.has('c:' + c); });
+    });
+    return filtered.slice().sort(function (a, b) {
+      function rank(rel) {
+        const st = String((rel && rel.status) || '').toLowerCase();
+        return (st === 'official' ? 10 : st === 'pseudo-release' ? -10 : 0) + (rel && rel.country === 'JP' ? 5 : 0);
+      }
+      return rank(b) - rank(a);
+    });
   }
 
   function extractMbEditionLabel(rel) {
@@ -996,7 +1030,7 @@
    * Look up candidate physical/digital releases from MusicBrainz (with iTunes fallback)
    * by JAN/EAN barcode digits, catalog number, or free-text query.
    * @param {string} rawQuery
-   * @param {{ fetchImpl?: typeof fetch, queue?: { schedule: Function }, maxCandidates?: number }} [opts]
+   * @param {{ fetchImpl?: typeof fetch, queue?: { schedule: Function }, maxCandidates?: number, retryDelayMs?: number, respectRetryAfter?: boolean, sleepFn?: (ms: number) => Promise<void> }} [opts]
    * @returns {Promise<Array<object>>}
    */
   async function lookupReleaseCandidates(rawQuery, opts) {
@@ -1011,13 +1045,39 @@
     const maxCandidates = Number.isInteger(options.maxCandidates) && options.maxCandidates > 0
       ? options.maxCandidates
       : 4;
+    const sleepFn = typeof options.sleepFn === 'function'
+      ? options.sleepFn
+      : function (ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); };
+
+    function computeRetryDelayMs(res) {
+      if (typeof options.retryDelayMs === 'number' && options.retryDelayMs >= 0) {
+        return options.retryDelayMs;
+      }
+      if (getConfiguredMbMinIntervalMs() === 0 && !options.respectRetryAfter) {
+        return 0;
+      }
+      const rawRetry = res && res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('retry-after')
+        : null;
+      const parsed = parseInt(String(rawRetry || ''), 10);
+      return (Number.isFinite(parsed) && parsed > 0 ? Math.min(3, parsed) : 1) * 1000;
+    }
 
     async function fetchMbJson(url) {
-      return queue.schedule(async function () {
-        const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
-        if (!res.ok) return null;
-        return res.json();
-      });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const res = await queue.schedule(async function () {
+          return fetchFn(url, { headers: { Accept: 'application/json' } });
+        });
+        if (res && res.ok) {
+          return res.json();
+        }
+        if (!res || (res.status !== 503 && res.status !== 429) || attempt === 2) {
+          return null;
+        }
+        const waitMs = computeRetryDelayMs(res);
+        if (waitMs > 0) await sleepFn(waitMs);
+      }
+      return null;
     }
 
     const digitsOnly = query.replace(/[\s-]+/g, '');
@@ -1046,26 +1106,28 @@
         const searchUrl = 'https://musicbrainz.org/ws/2/release/?query=' +
           encodeURIComponent(mbQueries[q]) + '&fmt=json&limit=' + maxCandidates;
         const data = await fetchMbJson(searchUrl);
-        const releases = Array.isArray(data && data.releases) ? data.releases : [];
+        const rawReleases = Array.isArray(data && data.releases) ? data.releases : [];
+        const releases = filterAndSortSearchReleases(rawReleases);
 
         for (let i = 0; i < releases.length && candidates.length < maxCandidates; i++) {
           const summary = releases[i];
-          if (!summary || !summary.id || seenIds.has(summary.id)) continue;
+          if (seenIds.has(summary.id)) continue;
           seenIds.add(summary.id);
 
           let fullRel = null;
           try {
             fullRel = await fetchMbJson(
               'https://musicbrainz.org/ws/2/release/' + encodeURIComponent(summary.id) +
-              '?inc=recordings+artist-credits+media&fmt=json'
+              '?inc=recordings+artist-credits+media+labels&fmt=json'
             );
           } catch (err) {}
 
           const rel = fullRel || summary;
-          const artistCredit = formatArtistCredit(rel['artist-credit']) || 'Unknown Artist';
-          const titleStr = String(rel.title || '').trim() || 'Untitled Release';
-          const catNoStr = extractMbCatNoString(rel) || (isCatNo ? cleanCatalogCode(query) : '');
-          const barcodeDigits = cleanBarcodeDigits(rel.barcode) || (isBarcode ? digitsOnly : '');
+          const artistCredit = formatArtistCredit(rel['artist-credit'] || summary['artist-credit']) || 'Unknown Artist';
+          const titleStr = String(rel.title || summary.title || '').trim() || 'Untitled Release';
+          const catNos = extractMbCatNos(rel, summary);
+          const catNoStr = catNos[0] || (isCatNo ? cleanCatalogCode(query) : '');
+          const barcodeDigits = cleanBarcodeDigits(rel.barcode) || cleanBarcodeDigits(summary.barcode) || (isBarcode ? digitsOnly : '');
           const tempItem = { artist: artistCredit, title: titleStr, regCatNo: catNoStr };
           const tracks = fullRel ? mapMbReleaseToTracks(fullRel, tempItem) : [];
 
@@ -1075,6 +1137,7 @@
             title: titleStr,
             titleJa: CJK_CHAR_REGEX.test(titleStr) ? titleStr : '',
             catNo: catNoStr,
+            catNos: catNos.length > 0 ? catNos : (catNoStr ? [catNoStr] : []),
             editionLabel: extractMbEditionLabel(rel),
             barcode: barcodeDigits,
             mbid: String(rel.id || summary.id),
@@ -1111,12 +1174,14 @@
               }
             } catch (err) {}
 
+            const itCatNo = isCatNo ? cleanCatalogCode(query) : '';
             candidates.push({
               artist: String(album.artistName || 'Unknown Artist').trim(),
               artistJa: CJK_CHAR_REGEX.test(album.artistName || '') ? String(album.artistName).trim() : '',
               title: String(album.collectionName).trim(),
               titleJa: CJK_CHAR_REGEX.test(album.collectionName || '') ? String(album.collectionName).trim() : '',
-              catNo: isCatNo ? cleanCatalogCode(query) : '',
+              catNo: itCatNo,
+              catNos: itCatNo ? [itCatNo] : [],
               editionLabel: classifyItunesEdition(album.collectionName, false).label,
               barcode: '',
               mbid: '',

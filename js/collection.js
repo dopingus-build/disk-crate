@@ -738,6 +738,9 @@
   const collectionApi = {
     normalizeCatNo: normalizeCatNo,
     normalizeBarcode: normalizeBarcode,
+    normalizeTextKey: normalizeTextKey,
+    stripTrailingParens: stripTrailingParens,
+    extractItemCatCodes: extractItemCatCodes,
     generateReleaseId: generateReleaseId,
     createOwnedRelease: createOwnedRelease,
     ownedToDisplayItem: ownedToDisplayItem,

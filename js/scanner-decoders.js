@@ -200,9 +200,22 @@
       return { added: true, entry: entry };
     }
 
-    function applyLocalUpgrade(entry, cand, lookupCodeLocally) {
-      if (!cand || typeof lookupCodeLocally !== 'function') return;
-      const probes = [cand.catNo, cand.barcode].filter(Boolean);
+    function applyLocalUpgrade(entry, cand, lookupCodeLocally, lookupCandidateLocally) {
+      if (!cand) return;
+      if (typeof lookupCandidateLocally === 'function') {
+        const res = lookupCandidateLocally(cand, entry.code);
+        if (res && (res.status === 'owned' || res.status === 'hunt')) {
+          entry.localStatus = res.status;
+          entry.ownedItem = res.owned || null;
+          entry.huntItem = res.hunt || null;
+          return;
+        }
+      }
+      if (typeof lookupCodeLocally !== 'function') return;
+      const probes = [cand.catNo]
+        .concat(Array.isArray(cand.catNos) ? cand.catNos : [])
+        .concat([cand.barcode])
+        .filter(Boolean);
       for (let i = 0; i < probes.length; i++) {
         const res = lookupCodeLocally(probes[i]);
         if (res && (res.status === 'owned' || res.status === 'hunt')) {
@@ -214,14 +227,14 @@
       }
     }
 
-    function setLookupState(key, status, candidates, lookupCodeLocally) {
+    function setLookupState(key, status, candidates, lookupCodeLocally, lookupCandidateLocally) {
       const entry = findByKey(key);
       if (!entry) return null;
       entry.lookupStatus = status;
       entry.candidates = Array.isArray(candidates) ? candidates.slice() : [];
       entry.selectedCandidateIndex = 0;
       if (status === 'resolved' && entry.candidates.length > 0 && entry.localStatus === 'unknown') {
-        applyLocalUpgrade(entry, entry.candidates[0], lookupCodeLocally);
+        applyLocalUpgrade(entry, entry.candidates[0], lookupCodeLocally, lookupCandidateLocally);
       }
       return entry;
     }

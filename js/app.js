@@ -3787,7 +3787,69 @@
       return scannerRuntimePromise;
     }
 
-    function lookupCodeLocally(rawCode) {
+    const learnedBarcodeTargets = new Map();
+
+    function extractRecordCatCodes(record) {
+      if (!record) return [];
+      const codes = [];
+      if (record.catNo) codes.push(record.catNo);
+      if (record.regCatNo) codes.push(record.regCatNo);
+      if (Array.isArray(record.mbEditions)) {
+        record.mbEditions.forEach(function (ed) {
+          if (ed && (ed.catno || ed.catNo)) codes.push(ed.catno || ed.catNo);
+        });
+      }
+      if (collectionMod && typeof collectionMod.extractItemCatCodes === 'function') {
+        collectionMod.extractItemCatCodes(record).forEach(function (c) { codes.push(c); });
+      }
+      return codes;
+    }
+
+    function codeListMatchesTarget(codes, targetNormCat) {
+      return codes.some(function (c) {
+        const nc = collectionMod ? collectionMod.normalizeCatNo(c) : String(c || '').trim().toUpperCase();
+        return nc && (nc === targetNormCat || nc.split('~')[0] === targetNormCat);
+      });
+    }
+
+    function recordLearnedBarcode(scannedCode, targetRecord, isOwned) {
+      const digits = String(scannedCode || '').replace(/[\s-]+/g, '').trim();
+      if (!/^\d{8,14}$/.test(digits) || !targetRecord) return;
+      const key = isOwned
+        ? (targetRecord.catNo || targetRecord.id || '')
+        : (targetRecord.regCatNo || targetRecord.id || '');
+      if (key) learnedBarcodeTargets.set(digits, key);
+    }
+
+    function buildTextMatchKeySet(primary, secondary) {
+      const keys = new Set();
+      if (!collectionMod || typeof collectionMod.normalizeTextKey !== 'function') return keys;
+      const strip = typeof collectionMod.stripTrailingParens === 'function'
+        ? collectionMod.stripTrailingParens
+        : function (s) { return String(s || ''); };
+      [primary, secondary].forEach(function (raw) {
+        if (!raw) return;
+        [String(raw), strip(raw)].forEach(function (variant) {
+          const norm = collectionMod.normalizeTextKey(variant);
+          if (norm && norm.length >= 2) keys.add(norm);
+        });
+      });
+      return keys;
+    }
+
+    function matchRecordByArtistAndTitle(candArtistKeys, candTitleKeys, record) {
+      if (!record || candArtistKeys.size === 0 || candTitleKeys.size === 0) return false;
+      const itemArtists = buildTextMatchKeySet(record.artist, record.artistJa);
+      let artistHit = false;
+      itemArtists.forEach(function (k) { if (candArtistKeys.has(k)) artistHit = true; });
+      if (!artistHit) return false;
+      const itemTitles = buildTextMatchKeySet(record.title, record.titleJa);
+      let titleHit = false;
+      itemTitles.forEach(function (k) { if (candTitleKeys.has(k)) titleHit = true; });
+      return titleHit;
+    }
+
+    function lookupCodeLocally(rawCode, skipLearnedLookup) {
       const cleanRaw = String(rawCode || '').trim();
       if (!cleanRaw) return { status: 'unknown', code: '' };
 
@@ -3803,10 +3865,7 @@
         if (isBarcode && owned.barcode && owned.barcode.replace(/[\s-]+/g, '') === digitsOnly) {
           return { status: 'owned', owned: owned };
         }
-        const ownedCat = collectionMod
-          ? collectionMod.normalizeCatNo(owned.catNo)
-          : String(owned.catNo || '').trim().toUpperCase();
-        if (ownedCat && (ownedCat === normCat || ownedCat.split('~')[0] === normCat)) {
+        if (owned.id === cleanRaw || codeListMatchesTarget(extractRecordCatCodes(owned), normCat)) {
           return { status: 'owned', owned: owned };
         }
       }
@@ -3817,23 +3876,78 @@
         if (isBarcode && hunt.barcode && String(hunt.barcode).replace(/[\s-]+/g, '') === digitsOnly) {
           return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
         }
-        const codes = [];
-        if (hunt.regCatNo) codes.push(hunt.regCatNo);
-        if (Array.isArray(hunt.mbEditions)) {
-          hunt.mbEditions.forEach(function (ed) {
-            if (ed && (ed.catno || ed.catNo)) codes.push(ed.catno || ed.catNo);
-          });
-        }
-        const matched = codes.some(function (c) {
-          const nc = collectionMod ? collectionMod.normalizeCatNo(c) : String(c || '').trim().toUpperCase();
-          return nc && (nc === normCat || nc.split('~')[0] === normCat);
-        });
-        if (matched) {
+        if (hunt.id === cleanRaw || codeListMatchesTarget(extractRecordCatCodes(hunt), normCat)) {
           return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
         }
       }
 
+      if (!skipLearnedLookup && isBarcode && learnedBarcodeTargets.has(digitsOnly)) {
+        const learnedTarget = learnedBarcodeTargets.get(digitsOnly);
+        if (learnedTarget && learnedTarget !== cleanRaw) {
+          const aliased = lookupCodeLocally(learnedTarget, true);
+          if (aliased.status === 'owned' || aliased.status === 'hunt') {
+            return Object.assign({}, aliased, { matchedVia: learnedTarget });
+          }
+        }
+      }
+
       return { status: 'unknown', code: cleanRaw };
+    }
+
+    function lookupCandidateLocally(cand, scannedCode) {
+      if (!cand || typeof cand !== 'object') {
+        return { status: 'unknown', code: String(scannedCode || '') };
+      }
+
+      const probes = [];
+      if (cand.catNo) probes.push(cand.catNo);
+      if (Array.isArray(cand.catNos)) {
+        cand.catNos.forEach(function (c) {
+          if (c && probes.indexOf(c) === -1) probes.push(c);
+        });
+      }
+      if (cand.barcode && probes.indexOf(cand.barcode) === -1) probes.push(cand.barcode);
+
+      for (let i = 0; i < probes.length; i++) {
+        const hit = lookupCodeLocally(probes[i]);
+        if (hit.status === 'owned' || hit.status === 'hunt') {
+          recordLearnedBarcode(scannedCode, hit.owned || hit.hunt, hit.status === 'owned');
+          return Object.assign({}, hit, { matchedVia: probes[i] });
+        }
+      }
+
+      const mbid = String(cand.mbid || '').trim().toLowerCase();
+      if (mbid) {
+        const ownedMbid = ownedReleases.find(function (r) { return r && String(r.mbid || '').trim().toLowerCase() === mbid; });
+        if (ownedMbid) {
+          recordLearnedBarcode(scannedCode, ownedMbid, true);
+          return { status: 'owned', owned: ownedMbid, matchedVia: 'MusicBrainz ID' };
+        }
+        const huntMbid = ALBUMS.find(function (h) { return h && String(h.mbid || '').trim().toLowerCase() === mbid; });
+        if (huntMbid) {
+          recordLearnedBarcode(scannedCode, huntMbid, false);
+          return { status: 'hunt', hunt: huntMbid, acquired: !!state.acquiredMap[huntMbid.id], matchedVia: 'MusicBrainz ID' };
+        }
+      }
+
+      const candArtists = buildTextMatchKeySet(cand.artist, cand.artistJa);
+      const candTitles = buildTextMatchKeySet(cand.title, cand.titleJa);
+      if (candArtists.size > 0 && candTitles.size > 0) {
+        for (let i = 0; i < ownedReleases.length; i++) {
+          if (matchRecordByArtistAndTitle(candArtists, candTitles, ownedReleases[i])) {
+            recordLearnedBarcode(scannedCode, ownedReleases[i], true);
+            return { status: 'owned', owned: ownedReleases[i], matchedVia: 'Artist & Title' };
+          }
+        }
+        for (let j = 0; j < ALBUMS.length; j++) {
+          if (matchRecordByArtistAndTitle(candArtists, candTitles, ALBUMS[j])) {
+            recordLearnedBarcode(scannedCode, ALBUMS[j], false);
+            return { status: 'hunt', hunt: ALBUMS[j], acquired: !!state.acquiredMap[ALBUMS[j].id], matchedVia: 'Artist & Title' };
+          }
+        }
+      }
+
+      return { status: 'unknown', code: String(scannedCode || cand.barcode || cand.catNo || '') };
     }
 
     async function commitScannedBatch(draftEntries) {
@@ -3906,9 +4020,10 @@
             db: db,
             showToast: showToast,
             lookupCodeLocally: lookupCodeLocally,
+            lookupCandidateLocally: lookupCandidateLocally,
             lookupReleaseOnline: async function (code) {
               if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
-              return trackResolver.lookupReleaseCandidates(code);
+              return trackResolver.lookupReleaseCandidates(code, { maxCandidates: 3 });
             },
             onMarkHuntAcquired: function (huntId) {
               if (!huntId) return false;

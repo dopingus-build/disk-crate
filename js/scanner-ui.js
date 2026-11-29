@@ -43,7 +43,9 @@
     let batchQueue = null;
     let lastHudCode = '';
     let lastHudLookupToken = 0;
+    let lastHudLookupState = 'idle';
     let lastResolvedCandidates = [];
+    const onlineLookupCache = new Map();
 
     function getEl(id) {
       return typeof document !== 'undefined' ? document.getElementById(id) : null;
@@ -702,9 +704,110 @@
       }
     }
 
+    function matchCandidateLocally(cand, rawCode) {
+      if (!cand || typeof cand !== 'object') {
+        return { status: 'unknown', code: String(rawCode || '') };
+      }
+      if (typeof currentContext.lookupCandidateLocally === 'function') {
+        const direct = currentContext.lookupCandidateLocally(cand, rawCode);
+        if (direct && (direct.status === 'owned' || direct.status === 'hunt')) {
+          return direct;
+        }
+      }
+      if (typeof currentContext.lookupCodeLocally === 'function') {
+        const probes = [cand.catNo]
+          .concat(Array.isArray(cand.catNos) ? cand.catNos : [])
+          .concat([cand.barcode])
+          .filter(Boolean);
+        for (let i = 0; i < probes.length; i++) {
+          const res = currentContext.lookupCodeLocally(probes[i]);
+          if (res && (res.status === 'owned' || res.status === 'hunt')) {
+            return Object.assign({}, res, { matchedVia: res.matchedVia || probes[i] });
+          }
+        }
+      }
+      return { status: 'unknown', code: String(rawCode || '') };
+    }
+
+    function buildMatchCardHtml(norm, match, viaLabel) {
+      const queueBtnHtml = batchQueue
+        ? '<button type="button" class="btn" data-scanner-queue="' + escHtml(norm.code) + '">+ Queue</button>'
+        : '';
+      const viaNote = viaLabel && viaLabel !== norm.code
+        ? ' · via ' + escHtml(viaLabel)
+        : '';
+
+      if (match.status === 'owned' && match.owned) {
+        return (
+          '<div class="scanner-match-card">' +
+            '<div>' +
+              '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">Already Owned</span> ' +
+              '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong> ' +
+              '<span class="preset-sub">(' + escHtml(match.owned.catNo) + viaNote + ')</span>' +
+            '</div>' +
+            '<div class="scanner-match-actions">' +
+              '<button type="button" class="btn" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      if (match.status === 'hunt' && match.hunt) {
+        const acquireBtn = match.acquired
+          ? ''
+          : '<button type="button" class="btn" data-scanner-acquire="' + escHtml(match.hunt.id) + '">Mark Acquired</button>';
+        return (
+          '<div class="scanner-match-card">' +
+            '<div>' +
+              '<span class="tag-sky">On Hunt List</span> ' +
+              '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong> ' +
+              '<span class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + viaNote + '</span>' +
+            '</div>' +
+            '<div class="scanner-match-actions">' +
+              acquireBtn +
+              queueBtnHtml +
+              '<button type="button" class="btn btn-primary" data-scanner-jump="hunt" data-target-id="' + escHtml(match.hunt.id) + '">Open in Hunt</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      return (
+        '<div class="scanner-match-card">' +
+          '<div>' +
+            '<span class="scanner-stage-badge planned">Not in Local DB</span> ' +
+            '<span>No Hunt or Owned match for <code>' + escHtml(norm.code) + '</code></span>' +
+          '</div>' +
+          '<div class="scanner-match-actions">' +
+            queueBtnHtml +
+            '<button type="button" class="btn btn-primary" data-scanner-add="' + escHtml(norm.code) + '">+ Add to Collection</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
     function renderOnlineCandidatesIntoHud(code, candidates, token) {
       if (token !== lastHudLookupToken || lastHudCode !== code) return;
+      lastHudLookupState = 'resolved';
       lastResolvedCandidates = Array.isArray(candidates) ? candidates : [];
+
+      const candMatches = lastResolvedCandidates.slice(0, 3).map(function (c) {
+        return { cand: c, localCheck: matchCandidateLocally(c, code) };
+      });
+      const firstLocalHit = candMatches.find(function (m) {
+        return m.localCheck && (m.localCheck.status === 'owned' || m.localCheck.status === 'hunt');
+      });
+      if (firstLocalHit) {
+        const primaryEl = getEl('scannerHudPrimaryCard');
+        if (primaryEl) {
+          primaryEl.innerHTML = buildMatchCardHtml(
+            normalizeCode(code),
+            firstLocalHit.localCheck,
+            firstLocalHit.localCheck.matchedVia || firstLocalHit.cand.catNo || ''
+          );
+        }
+      }
+
       const onlineBox = getEl('scannerHudOnlineStatus');
       if (!onlineBox) return;
 
@@ -713,13 +816,22 @@
         return;
       }
 
-      onlineBox.innerHTML = lastResolvedCandidates.slice(0, 3).map(function (c, idx) {
-        const localCheck = c.catNo && typeof currentContext.lookupCodeLocally === 'function'
-          ? currentContext.lookupCodeLocally(c.catNo)
-          : null;
-        const dupBadge = localCheck && localCheck.status === 'owned'
-          ? '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned (' + escHtml(localCheck.owned.catNo) + ')</span> '
-          : '';
+      onlineBox.innerHTML = candMatches.map(function (entry, idx) {
+        const c = entry.cand;
+        const localCheck = entry.localCheck;
+        let statusBadge = '';
+        let extraBtns = '';
+
+        if (localCheck && localCheck.status === 'owned' && localCheck.owned) {
+          statusBadge = '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned (' + escHtml(localCheck.owned.catNo) + ')</span> ';
+        } else if (localCheck && localCheck.status === 'hunt' && localCheck.hunt) {
+          statusBadge = '<span class="tag-sky">On Hunt List (' + escHtml(localCheck.hunt.regCatNo || localCheck.hunt.id) + ')</span> ';
+          if (!localCheck.acquired) {
+            extraBtns += '<button type="button" class="btn" data-scanner-acquire="' + escHtml(localCheck.hunt.id) + '">Mark Acquired</button>';
+          }
+          extraBtns += '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(localCheck.hunt.id) + '">Open in Hunt</button>';
+        }
+
         const trList = Array.isArray(c.tracks) ? c.tracks : [];
         const preview = trList.length > 0
           ? '<div class="scanner-hud-tracks">' +
@@ -733,11 +845,12 @@
         return (
           '<div class="scanner-match-card scanner-cand-card">' +
             '<div style="min-width:0; flex:1 1 200px;">' +
-              '<div>' + dupBadge + '<strong>' + escHtml((c.artist || 'Unknown Artist') + ' — ' + (c.title || code)) + '</strong></div>' +
+              '<div>' + statusBadge + '<strong>' + escHtml((c.artist || 'Unknown Artist') + ' — ' + (c.title || code)) + '</strong></div>' +
               '<div class="preset-sub">' + escHtml([c.catNo, c.editionLabel, c.barcode].filter(Boolean).join(' · ') || 'No catalog #') + '</div>' +
               preview +
             '</div>' +
             '<div class="scanner-match-actions">' +
+              extraBtns +
               queueBtn +
               '<button type="button" class="btn btn-primary" data-scanner-edit-cand="' + idx + '">Edit &amp; Add</button>' +
             '</div>' +
@@ -754,62 +867,30 @@
       lastResolvedCandidates = [];
       resultEl.classList.remove('hidden');
 
-      const queueBtnHtml = batchQueue
-        ? '<button type="button" class="btn" data-scanner-queue="' + escHtml(norm.code) + '">+ Queue</button>'
-        : '';
-
-      if (match.status === 'owned' && match.owned) {
-        resultEl.innerHTML =
-          '<div class="scanner-match-card">' +
-            '<div>' +
-              '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">Already Owned</span> ' +
-              '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong> ' +
-              '<span class="preset-sub">(' + escHtml(match.owned.catNo) + ')</span>' +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              '<button type="button" class="btn" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
-            '</div>' +
-          '</div>';
-        return;
-      }
-
-      if (match.status === 'hunt' && match.hunt) {
-        const acquireBtn = match.acquired
-          ? ''
-          : '<button type="button" class="btn" data-scanner-acquire="' + escHtml(match.hunt.id) + '">Mark Acquired</button>';
-        resultEl.innerHTML =
-          '<div class="scanner-match-card">' +
-            '<div>' +
-              '<span class="tag-sky">On Hunt List</span> ' +
-              '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong> ' +
-              '<span class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + '</span>' +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              acquireBtn +
-              queueBtnHtml +
-              '<button type="button" class="btn btn-primary" data-scanner-jump="hunt" data-target-id="' + escHtml(match.hunt.id) + '">Open in Hunt</button>' +
-            '</div>' +
-          '</div>';
+      if (match.status === 'owned' || match.status === 'hunt') {
+        resultEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia);
         return;
       }
 
       resultEl.innerHTML =
-        '<div class="scanner-match-card">' +
-          '<div>' +
-            '<span class="scanner-stage-badge planned">Not in Local DB</span> ' +
-            '<span>No Hunt or Owned match for <code>' + escHtml(norm.code) + '</code></span>' +
-          '</div>' +
-          '<div class="scanner-match-actions">' +
-            queueBtnHtml +
-            '<button type="button" class="btn btn-primary" data-scanner-add="' + escHtml(norm.code) + '">+ Add to Collection</button>' +
-          '</div>' +
-        '</div>' +
+        '<div id="scannerHudPrimaryCard">' + buildMatchCardHtml(norm, match) + '</div>' +
         '<div id="scannerHudOnlineStatus" class="scanner-cand-list"></div>';
     }
 
     function enrichUnknownScan(norm, token, queuedEntryKey) {
       const onlineBox = getEl('scannerHudOnlineStatus');
+      if (onlineLookupCache.has(norm.code)) {
+        const cachedList = onlineLookupCache.get(norm.code);
+        if (queuedEntryKey && batchQueue) {
+          batchQueue.setLookupState(queuedEntryKey, 'resolved', cachedList, currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
+          renderBatchTray();
+        }
+        renderOnlineCandidatesIntoHud(norm.code, cachedList, token);
+        return Promise.resolve(cachedList);
+      }
+
       if (typeof currentContext.lookupReleaseOnline !== 'function' || !isNavigatorOnline()) {
+        lastHudLookupState = 'resolved';
         if (onlineBox) {
           onlineBox.innerHTML = '<div class="preset-sub">Offline — enter metadata manually or queue code for later enrichment.</div>';
         }
@@ -825,8 +906,11 @@
       return Promise.resolve(currentContext.lookupReleaseOnline(norm.code))
         .then(function (candidates) {
           const list = Array.isArray(candidates) ? candidates : [];
+          if (list.length > 0) {
+            onlineLookupCache.set(norm.code, list);
+          }
           if (queuedEntryKey && batchQueue) {
-            batchQueue.setLookupState(queuedEntryKey, 'resolved', list, currentContext.lookupCodeLocally);
+            batchQueue.setLookupState(queuedEntryKey, 'resolved', list, currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
             renderBatchTray();
           }
           renderOnlineCandidatesIntoHud(norm.code, list, token);
@@ -838,6 +922,7 @@
             renderBatchTray();
           }
           if (token === lastHudLookupToken && lastHudCode === norm.code) {
+            lastHudLookupState = 'error';
             const box = getEl('scannerHudOnlineStatus');
             if (box) box.innerHTML = '<div class="preset-sub">Online lookup unavailable — add or queue manually.</div>';
           }
@@ -851,6 +936,10 @@
       if (!norm.code) return false;
 
       if (options.fromLiveCamera) {
+        if (norm.code === lastHudCode && (lastHudLookupState === 'loading' || lastHudLookupState === 'resolved')) {
+          if (scanCooldown) scanCooldown.shouldAccept(norm.code);
+          return false;
+        }
         if (scanCooldown && !scanCooldown.shouldAccept(norm.code)) {
           return false;
         }
@@ -865,6 +954,7 @@
 
       lastHudLookupToken++;
       const token = lastHudLookupToken;
+      lastHudLookupState = match.status === 'unknown' ? 'loading' : 'resolved';
       renderHudMatchCard(norm, match);
 
       let queuedKey = null;
@@ -1180,6 +1270,7 @@
       if (wipeBtn) {
         wipeBtn.addEventListener('click', async function () {
           if (!activeManager) return;
+          onlineLookupCache.clear();
           await activeManager.wipeAll({ onBeforeWipe: teardownWorkerAndCamera });
           setHudStatus('Scanner Wiped (0 KB cached)');
           await refreshManagerPanel();
@@ -1261,7 +1352,7 @@
               : { status: 'unknown', code: norm.code };
             const qRes = batchQueue.enqueue({ code: norm.code, codeType: norm.codeType, source: 'online-match', localMatch: match });
             if (qRes.entry && c) {
-              batchQueue.setLookupState(qRes.entry.key, 'resolved', [c], currentContext.lookupCodeLocally);
+              batchQueue.setLookupState(qRes.entry.key, 'resolved', [c], currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
             }
             renderBatchTray();
           } else if (editCandIdx !== null && typeof currentContext.openAddReleaseWithCandidate === 'function') {
@@ -1309,6 +1400,10 @@
       }
 
       batchMode = currentContext.appMode === 'collection';
+      lastHudLookupState = 'idle';
+      lastHudCode = '';
+      lastResolvedCandidates = [];
+      onlineLookupCache.clear();
       updateModeToggleButtons();
 
       activeManager =

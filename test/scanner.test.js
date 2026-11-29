@@ -3211,6 +3211,109 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
       } finally {
         uiMin.close();
       }
+
+      // Correlation, same-barcode re-scan guard, session cache, and Hunt HUD upgrade
+      const corrDec = scannerDecodersMod.createScanBatchQueue();
+      const viaFnEntry = corrDec.enqueue({ code: '4988002526055' });
+      corrDec.setLookupState(
+        viaFnEntry.entry.key,
+        'resolved',
+        [{ artist: 'FictionJunction YUUKA', title: 'romanesque' }],
+        null,
+        (cand, sc) => (cand.title === 'romanesque' && sc === '4988002526055'
+          ? { status: 'hunt', hunt: { id: 'cd-10', artist: 'FictionJunction YUUKA', title: 'romanesque', regCatNo: 'VICL-36363' } }
+          : { status: 'unknown' })
+      );
+      assert.equal(corrDec.getEntry(viaFnEntry.entry.key).localStatus, 'hunt');
+
+      const catNosEntry = corrDec.enqueue({ code: '4988009999990' });
+      corrDec.setLookupState(
+        catNosEntry.entry.key,
+        'resolved',
+        [{ catNos: ['ALT-900'] }],
+        (probe) => (probe === 'ALT-900' ? { status: 'owned', owned: { id: 'o-alt', catNo: 'ALT-900' } } : { status: 'unknown' })
+      );
+      assert.equal(corrDec.getEntry(catNosEntry.entry.key).localStatus, 'owned');
+
+      let onlineCalls = 0;
+      const corrEls = new Map();
+      ['scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+        'scannerConfirmDownloadBtn', 'scannerWipeBtn', 'scannerManualInput', 'scannerManualSubmitBtn',
+        'scannerManualResult', 'scannerHudPrimaryCard', 'scannerHudOnlineStatus', 'scannerVideo', 'scannerCanvas',
+        'scannerBatchTray', 'scannerBatchList', 'scannerBatchSummary', 'scannerCommitBatchBtn', 'scannerHudStatus'
+      ].forEach((id) => corrEls.set(id, mkEl(id)));
+      const corrBox = {
+        DiskCrate: { scannerManager: scannerManagerMod, scannerDecoders: scannerDecodersMod },
+        ArrayBuffer, Uint8Array, Uint8ClampedArray, Response, Promise, Date, Math, Number, Set, Map,
+        navigator: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+        document: { visibilityState: 'visible', body: { appendChild() {} }, createElement: (t) => mkEl(t), getElementById: (id) => corrEls.get(id) || null, addEventListener() {} },
+        setInterval: () => 8,
+        clearInterval: () => {}
+      };
+      corrBox.window = corrBox; corrBox.self = corrBox; corrBox.globalThis = corrBox;
+      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), corrBox, { filename: UI_PATH });
+      const uiCorr = corrBox.DiskCrate.scannerUI;
+      let acquiredCd10 = false;
+      try {
+        await uiCorr.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: FlexWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: FlexWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: (c) => {
+            if (c === 'VICL-36363' || c === 'LEARNED-VIA-CD10') {
+              return { status: 'hunt', hunt: { id: 'cd-10', artist: 'FictionJunction YUUKA', title: 'romanesque', regCatNo: 'VICL-36363', price: '¥300', filing: 'F' }, acquired: acquiredCd10 };
+            }
+            return { status: 'unknown', code: c };
+          },
+          lookupReleaseOnline: async () => {
+            onlineCalls++;
+            return [{ artist: 'FictionJunction YUUKA', title: 'romanesque', catNo: 'VICL-36363', catNos: ['VICL-36363'], barcode: '4988002526055', tracks: [] }];
+          },
+          onMarkHuntAcquired: () => { acquiredCd10 = true; }
+        });
+        assert.equal(uiCorr.handleDetectedCode('4988002526055', 'camera', { fromLiveCamera: true }), true);
+        // Same-code live camera detection while resolved/loading must NOT re-query or wipe HUD
+        assert.equal(uiCorr.handleDetectedCode('4988002526055', 'camera', { fromLiveCamera: true }), false);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(onlineCalls, 1);
+        assert.ok(corrEls.get('scannerHudPrimaryCard').innerHTML.includes('On Hunt List'));
+        assert.ok(corrEls.get('scannerHudPrimaryCard').innerHTML.includes('via VICL-36363'));
+        assert.ok(corrEls.get('scannerHudOnlineStatus').innerHTML.includes('On Hunt List (VICL-36363)'));
+
+        // Session cache serves manual re-lookup without another network call, then Mark Acquired clears button
+        corrEls.get('scannerManualInput').value = '4988002526055';
+        await corrEls.get('scannerManualSubmitBtn').trigger('click');
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(onlineCalls, 1);
+        await corrEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-acquire' ? 'cd-10' : null) }) }
+        });
+        assert.equal(acquiredCd10, true);
+
+        // Fallback via lookupCandidateLocally + wiping clears onlineLookupCache
+        await uiCorr.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: FlexWorker,
+          lookupCodeLocally: () => ({ status: 'unknown', code: '' }),
+          lookupCandidateLocally: () => ({ status: 'hunt', hunt: { id: 'h-cand', artist: 'X', title: 'Y', regCatNo: 'HC-1' }, matchedVia: 'Artist & Title' }),
+          lookupReleaseOnline: async () => [{ artist: 'X', title: 'Y' }]
+        });
+        uiCorr.handleDetectedCode('4988002526055', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(corrEls.get('scannerHudPrimaryCard').innerHTML.includes('via Artist &amp; Title'));
+        await corrEls.get('scannerWipeBtn').trigger('click');
+      } finally {
+        uiCorr.close();
+      }
     } finally {
       uiDec.close();
     }

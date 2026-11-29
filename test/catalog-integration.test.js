@@ -311,7 +311,7 @@ async function bootApp({
     },
     getElementById(id) {
       if (elements.has(id)) return elements.get(id);
-      if (/^(?:art-slot|single-variants|refresh-icon)-|^scannerHudOnlineStatus$/.test(id)) {
+      if (/^(?:art-slot|single-variants|refresh-icon)-|^scannerHudOnlineStatus$|^scannerHudPrimaryCard$/.test(id)) {
         const dynamicEl = createElementStub(id, [], extractFallbackImgs);
         elements.set(id, dynamicEl);
         return dynamicEl;
@@ -6515,5 +6515,192 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(raceApp.elements.get('modeCollectionBtn').classList.contains('active'), true);
     assert.ok(raceApp.window.location.search.includes('mode=collection'));
     assert.ok(raceApp.elements.get('albumGrid').innerHTML.includes('Owned Reload Target'));
+
+    // Real-fidelity 4988002526055 ("romanesque" / VICL-36363) live Hunt correlation + (artist + title) fallback
+    const romanCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Romanesque Correlation Test' },
+      items: [
+        {
+          id: 'cd-10',
+          category: 'Anime Themes & Chara',
+          artist: 'FictionJunction YUUKA',
+          artistJa: 'FictionJunction YUUKA (梶浦由記 / 南里侑香)',
+          title: '"romanesque" (El Cazador de la Bruja ED)',
+          titleJa: 'romanesque',
+          regCatNo: 'VICL-36363',
+          catalog: 'VICL-36363 (通常盤)',
+          kana: 'フ',
+          filing: 'FictionJunction',
+          price: '¥250–¥550'
+        },
+        {
+          id: 'cd-99',
+          category: 'Rock',
+          artist: 'Secondary Code Artist',
+          title: 'Secondary Album',
+          regCatNo: 'ALT-001',
+          catalog: 'ALT-001 (通常盤) / ALT-999 (初回盤)',
+          kana: 'ア',
+          filing: 'A',
+          price: '¥500'
+        }
+      ]
+    };
+
+    const romanFrames = ['4988002526055', '4988002526055'];
+    class RomanWorker {
+      constructor() {
+        this._core = scannerWorkerMod.createScannerWorkerCore({
+          loadZxingFromBytes: async () => ({
+            prepareZXingModule: async () => {},
+            readBarcodes: async () => {
+              const next = romanFrames.shift();
+              return next ? [{ text: next }] : [];
+            },
+            purgeZXingModule: () => {}
+          })
+        });
+        this.onmessage = null;
+      }
+      postMessage(msg) {
+        Promise.resolve(this._core.handleMessage(msg)).then((reply) => {
+          if (reply && typeof this.onmessage === 'function') this.onmessage({ data: reply });
+        });
+      }
+      terminate() {}
+    }
+
+    let romanMbSearchCalls = 0;
+    let romanDetailSawLabels = false;
+    let romanAltMode = false;
+    const romanApp = await bootApp({
+      catalogObject: romanCatalog,
+      indexedDBImpl: makeMemIdb(),
+      cachesImpl: makeCacheStorageMock(),
+      mbTrackMinIntervalMs: 0,
+      workerCtor: RomanWorker,
+      extraNavigator: {
+        mediaDevices: {
+          async getUserMedia() {
+            const tr = { getCapabilities: () => ({}), stop() {} };
+            return { getTracks: () => [tr], getVideoTracks: () => [tr] };
+          }
+        }
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('scanner-assets/v1/manifest.json')) return new Response(JSON.stringify(mf3b), { status: 200 });
+        if (u.endsWith('scanner-assets/v1/engine-shell.wasm')) return new Response(shellWasm, { status: 200 });
+        if (u.endsWith('zxing-reader.iife.js')) return new Response(fakeJs, { status: 200 });
+        if (u.endsWith('zxing_reader.wasm')) return new Response(fakeWasm, { status: 200 });
+        if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988002526055')) {
+          romanMbSearchCalls++;
+          if (romanMbSearchCalls === 1) {
+            return new Response(JSON.stringify({ error: 'busy' }), { status: 503, headers: { 'retry-after': '1' } });
+          }
+          return new Response(JSON.stringify({
+            releases: [
+              {
+                id: '1db160ab-daa7-4a29-8031-599c4441920f',
+                title: 'romanesque',
+                status: 'Pseudo-Release',
+                country: 'JP',
+                barcode: '4988002526055',
+                'artist-credit': [{ name: 'FictionJunction YUUKA' }],
+                'label-info': [{ 'catalog-number': 'VICL-36363' }]
+              },
+              {
+                id: '0ec12de8-78a6-4ea1-b5a5-b5749692cae1',
+                title: 'romanesque',
+                status: 'Official',
+                country: 'JP',
+                barcode: '4988002526055',
+                'artist-credit': [{ name: 'FictionJunction YUUKA' }],
+                'label-info': [{ 'catalog-number': 'VICL-36363' }]
+              }
+            ]
+          }), { status: 200 });
+        }
+        if (u.includes('/ws/2/release/0ec12de8-78a6-4ea1-b5a5-b5749692cae1')) {
+          romanDetailSawLabels = u.includes('+labels');
+          return new Response(JSON.stringify({
+            id: '0ec12de8-78a6-4ea1-b5a5-b5749692cae1',
+            title: 'romanesque',
+            media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'romanesque', length: 280000 }] }]
+          }), { status: 200 });
+        }
+        if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988007654328')) {
+          return new Response(JSON.stringify({
+            releases: [
+              {
+                id: '99999999-9999-4999-8999-999999999999',
+                title: romanAltMode ? 'Secondary Album' : 'romanesque',
+                status: 'Official',
+                'artist-credit': [{ name: romanAltMode ? 'Secondary Code Artist' : 'FictionJunction YUUKA' }]
+              }
+            ]
+          }), { status: 200 });
+        }
+        if (u.includes('/ws/2/release/99999999-9999-4999-8999-999999999999')) {
+          return new Response(JSON.stringify({
+            id: '99999999-9999-4999-8999-999999999999',
+            title: romanAltMode ? 'Secondary Album' : 'romanesque',
+            'artist-credit': [{ name: romanAltMode ? 'Secondary Code Artist' : 'FictionJunction YUUKA' }],
+            media: []
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    try {
+      await romanApp.clickElement('openScannerBtn');
+      await romanApp.clickElement('scannerConfirmDownloadBtn');
+      await romanApp.flush();
+
+      const rVid = romanApp.elements.get('scannerVideo');
+      const rCnv = romanApp.elements.get('scannerCanvas');
+      rVid.readyState = 4;
+      rVid.videoWidth = 640;
+      rVid.videoHeight = 480;
+      rCnv.getContext = () => ({
+        drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(210) })
+      });
+
+      await new Promise((r) => setTimeout(r, 750));
+      assert.equal(romanDetailSawLabels, true);
+      assert.equal(romanMbSearchCalls, 2); // 1 initial 503 + 1 retry -> zero duplicate scan calls
+      assert.ok(romanApp.elements.get('scannerHudPrimaryCard').innerHTML.includes('On Hunt List'));
+      assert.ok(romanApp.elements.get('scannerHudPrimaryCard').innerHTML.includes('VICL-36363'));
+
+      const searchCallsBeforeAcquire = romanMbSearchCalls;
+      romanApp.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-acquire' ? 'cd-10' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await romanApp.flush();
+      assert.equal(romanMbSearchCalls, searchCallsBeforeAcquire);
+      assert.ok(romanApp.elements.get('toast').textContent.includes('Marked acquired'));
+      assert.equal(romanApp.elements.get('progressBadge').textContent, '1 / 2');
+
+      // Secondary catalog# extraction from `catalog` string + (artist + title) fallback without label-info
+      await romanApp.inputText('scannerManualInput', 'ALT-999');
+      await romanApp.clickElement('scannerManualSubmitBtn');
+      assert.ok(romanApp.elements.get('scannerManualResult').innerHTML.includes('Secondary Code Artist'));
+
+      await romanApp.inputText('scannerManualInput', '4988007654328');
+      await romanApp.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(romanApp.elements.get('scannerHudPrimaryCard').innerHTML.includes('Artist &amp; Title'));
+      assert.ok(romanApp.elements.get('scannerHudPrimaryCard').innerHTML.includes('FictionJunction YUUKA'));
+    } finally {
+      if (romanApp.elements.get('scannerModal')?.classList?.contains('open')) {
+        await romanApp.clickElement('closeScannerModalBtn');
+      }
+    }
   });
 });
