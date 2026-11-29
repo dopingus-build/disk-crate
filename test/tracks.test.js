@@ -659,4 +659,894 @@ describe('Smart Paste Parser & Variant-Aware Track Matcher (js/track-resolver.js
     assert.equal(searchSortRes.trackSource, 'musicbrainz');
     assert.equal(searchSortRes.sourceDetail, 'ALT-JP-01');
   });
+
+  it('covers track-resolver & cover-resolver standalone VM fallbacks, edge branches, and negative HTTP paths', async () => {
+    const coverPath = path.join(ROOT_DIR, 'js', 'cover-resolver.js');
+    const trackPath = path.join(ROOT_DIR, 'js', 'track-resolver.js');
+
+    // 1) Standalone VM load of track-resolver WITHOUT coverResolver + legacy window.CDHunt alias -> hits fallback normalizeForMatch (23-31) & classifyItunesEdition (36-47)
+    const sbNoCover = { window: null, self: null, globalThis: null, CDHunt: { config: {} }, URL, setTimeout };
+    sbNoCover.window = sbNoCover;
+    sbNoCover.self = sbNoCover;
+    sbNoCover.globalThis = sbNoCover;
+    vm.runInNewContext(fs.readFileSync(trackPath, 'utf8'), sbNoCover, { filename: trackPath });
+    const trStandalone = sbNoCover.DiskCrate.trackResolver;
+    assert.equal(trStandalone.deriveTrackReleaseKey({ artistJa: 'ヤマ', titleJa: 'スラッシュ' }), 'item:ヤマ|スラッシュ');
+    assert.equal(trStandalone.deriveTrackReleaseKey(null), '');
+    assert.equal(trStandalone.deriveTrackReleaseKey({}), '');
+    assert.equal(trStandalone.deriveTrackReleaseKey({ barcode: '123' }), '');
+    assert.equal(trStandalone.deriveTrackReleaseKey({ regCatNo: 'NONE', id: 'id-only' }), 'item:|id only');
+    assert.equal(trStandalone.deriveTrackReleaseKey({ mbEditions: [{ catno: 'ED-001' }] }), 'catno:ED-001');
+
+    // Exercise fallback classifyItunesEdition inside tryItunesTracks without coverResolver
+    const sbItunes = await trStandalone.tryItunesTracks(
+      { artist: 'yama', title: 'slash', digitalOnly: false, artistJa: 'ヤマ', titleJa: 'スラッシュ', requiredGroups: [[], [' ', 'yama']] },
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/search')) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  results: [
+                    null,
+                    { collectionId: 101, artistName: 'yama', collectionName: 'slash (Limited Edition)' },
+                    { collectionId: 102, artistName: 'yama', collectionName: 'slash (Anime Edition)' },
+                    { collectionId: 103, artistName: 'yama', collectionName: 'slash (Regular)' },
+                    { collectionId: 104, artistName: 'yama', collectionName: 'slash' },
+                    { collectionId: 105, artistName: 'yama', collectionName: 'slash (Deluxe)' },
+                    { collectionId: 106, artistName: 'yama', collectionName: 'slash (Special Edition)' }
+                  ]
+                };
+              }
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                results: [
+                  { wrapperType: 'track', discNumber: 1, trackNumber: 1, trackName: 'slash', artistName: 'Guest Artist', trackTimeMillis: 210000 }
+                ]
+              };
+            }
+          };
+        }
+      }
+    );
+    assert.equal(sbItunes.trackSource, 'itunes');
+    assert.equal(sbItunes.tracks[0].artist, 'Guest Artist');
+
+    // Digital fallback song-only & direct tryItunesTracks guards
+    assert.equal((await trStandalone.tryItunesTracks(null, { fetchImpl: async () => ({}) })).tracks.length, 0);
+    assert.equal((await trStandalone.tryItunesTracks({ title: '' }, { fetchImpl: async () => ({}) })).tracks.length, 0);
+    const digSongOnly = await trStandalone.tryItunesTracks(
+      { artist: 'Solo', title: 'SingleSong', digitalOnly: true, itunesQuery: 'Solo SingleSong' },
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/search')) {
+            return { ok: true, status: 200, async json() { return { results: [{ trackName: 'SingleSong', artistName: 'Solo', trackTimeMillis: 150000 }] }; } };
+          }
+          return { ok: false, status: 404 };
+        }
+      }
+    );
+    assert.equal(digSongOnly.tracks[0].mediaType, 'Digital');
+    assert.equal(digSongOnly.tracks[0].durationMs, 150000);
+
+    // 2) Normalization, formatting, parsing, comparison edge cases on trackResolver
+    assert.equal(trackResolver.formatDurationMs(null), '');
+    assert.equal(trackResolver.formatDurationMs(-5), '');
+    assert.equal(trackResolver.formatDurationMs(3661000), '1:01:01');
+    const normList = trackResolver.normalizeTracksList([
+      null,
+      { title: '   ' },
+      { disc: 0, mediaType: 'Blu-ray', number: 'bad', title: 'BD Concert', titleJa: 'コンサート', artist: 'Live Act', durationMs: -1, notes: 'Short Ver.' },
+      { disc: 2, mediaType: 'DVD', number: 1, title: 'Making', durationMs: 65000 },
+      { disc: 3, mediaType: 'Digital', number: 1, title: 'Dig Track' }
+    ]);
+    assert.equal(normList.length, 3);
+    assert.equal(normList[0].mediaType, 'BD');
+    assert.equal(normList[0].number, 1);
+    assert.equal(normList[1].mediaType, 'DVD');
+    assert.equal(normList[2].mediaType, 'Digital');
+
+    assert.equal(trackResolver.resolveEffectiveTracks(null).tracks.length, 0);
+    assert.equal(trackResolver.resolveEffectiveTracks({ id: 'x', mbid: 'uuid-1' }).mbid, 'uuid-1');
+    const manRes = trackResolver.resolveEffectiveTracks(
+      { id: 'x', regCatNo: 'Z-1' },
+      { manualRecord: { tracks: [{ number: 1, title: 'Manual Track' }] }, cacheRecord: { mbid: 'cache-mbid' } }
+    );
+    assert.equal(manRes.sourceDetail, 'Custom');
+    assert.equal(manRes.mbid, 'cache-mbid');
+    const catFallback = trackResolver.resolveEffectiveTracks({ id: 'x', tracks: [{ number: 1, title: 'Cat Track' }] });
+    assert.equal(catFallback.sourceDetail, 'Catalog');
+    const cacheObj = trackResolver.resolveEffectiveTracks(
+      { id: 'x', regCatNo: 'Z-1' },
+      { cacheRecord: { tracks: [{ number: 1, title: 'Cached Track' }] } }
+    );
+    assert.equal(cacheObj.trackSource, 'musicbrainz');
+
+    // Explicit source modes + Cassette fallback mediaType + defaultMbQueue config branches
+    const queue = { schedule(fn) { return fn(); } };
+    sbNoCover.CDHunt.config.mbTrackMinIntervalMs = 0;
+    assert.equal((await trStandalone.fetchTracksForItem({ artist: 'A', title: 'B', regCatNo: 'X-1', digitalOnly: false }, { source: 'musicbrainz', fetchImpl: async () => ({ ok: false, status: 500 }) })).tracks.length, 0);
+    delete sbNoCover.CDHunt.config.mbTrackMinIntervalMs;
+    assert.equal(trackResolver.normalizeTracksList([{ number: 1, title: 'Tape', mediaType: 'Cassette' }])[0].mediaType, 'CD');
+    assert.equal((await trackResolver.fetchTracksForItem({ artist: 'A', title: 'B' }, { source: 'itunes', fetchImpl: async () => ({ ok: false, status: 500 }) })).tracks.length, 0);
+
+    // Rate-limited queue exercising default sleepFn & dynamic minIntervalMs function
+    let nowTick = 0;
+    const dynQueue = trackResolver.createRateLimitedQueue({
+      minIntervalMs: () => 5,
+      nowFn: () => nowTick++
+    });
+    assert.equal(await dynQueue.schedule(() => 'first'), 'first');
+    assert.equal(await dynQueue.schedule(() => 'second'), 'second');
+
+    // parseTracklistText & formatTracklistForEdit (tabbed, disc headers, bare durations, blank/dash lines)
+    assert.equal(trackResolver.formatTracklistForEdit([]), '');
+    const parsedMulti = trackResolver.parseTracklistText([
+      '',
+      '[CD]:',
+      '1\tOpening\tGuest\t3:05',
+      '2. Middle - 4:10',
+      '[Blu-ray]',
+      'Disc 2 - DVD:',
+      'Bonus 1:02:03',
+      '----'
+    ].join('\n'));
+    assert.ok(parsedMulti.length >= 3);
+    assert.equal(parsedMulti[0].artist, 'Guest');
+    assert.equal(parsedMulti[1].durationMs, 250000);
+    const formattedOut = trackResolver.formatTracklistForEdit(parsedMulti);
+    assert.ok(formattedOut.includes('Disc 2'));
+    assert.ok(formattedOut.includes('\tGuest\t'));
+
+    // Variant classification & comparison (instrumental/short/alternate/CJK compact/titleJa)
+    assert.equal(trackResolver.classifyTrackVariant('Theme (Off Vocal)'), 'instrumental');
+    assert.equal(trackResolver.classifyTrackVariant('Theme - TV Size'), 'short');
+    assert.equal(trackResolver.classifyTrackVariant('Theme', 'Acoustic'), 'alternate');
+    assert.equal(trackResolver.normalizeTrackTitle('Theme - Off Vocal -').base, 'theme');
+    assert.equal(trackResolver.normalizeTrackTitle('Theme [Short Size]').base, 'theme');
+    const cmp = trackResolver.compareTrackLists(
+      [{ number: 1, title: 'ア イ ウ', titleJa: 'ア イ ウ' }, { number: 2, title: 'Song (TV Size)' }, { number: 3, title: '' }],
+      [{ number: 1, title: 'アイウ', titleJa: 'アイウ' }, { number: 2, title: 'Song', titleJa: 'ソング' }]
+    );
+    assert.equal(cmp.matches[0].matchType, 'exact');
+    assert.equal(cmp.matches[1].matchType, 'variant');
+
+    // fetchTracksForItem & tryMusicBrainzTracks & lookupReleaseCandidates HTTP error/non-ok/empty branches
+    assert.equal((await trackResolver.fetchTracksForItem(null)).tracks.length, 0);
+    assert.equal((await trackResolver.tryMusicBrainzTracks(null, { fetchImpl: async () => ({}) })).tracks.length, 0);
+    const emptyMbRes = await trackResolver.fetchTracksForItem(
+      { artist: 'A', title: 'B', digitalOnly: false, regCatNo: ' ', mbEditions: [{ catno: 'BAD-1' }], mbid: '99999999-9999-4999-8999-999999999999' },
+      {
+        source: 'auto',
+        queue,
+        fetchImpl: async (u) => {
+          if (String(u).includes('99999999-9999-4999-8999-999999999999')) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return { media: [null, { tracks: [null, { title: '', recording: {} }, { position: 0, number: 'x', recording: { title: 'RecTitle', 'artist-credit': [{ artist: { name: 'Side' }, joinphrase: '' }] } }] }] };
+              }
+            };
+          }
+          return { ok: false, status: 500 };
+        }
+      }
+    );
+    assert.equal(emptyMbRes.tracks[0].title, 'RecTitle');
+
+    const failMbSearch = await trackResolver.tryMusicBrainzTracks(
+      { artist: '日本語', title: '曲名', requiredGroups: [['日本語']], regCatNo: 'N/A', barcode: '4547366000099' },
+      {
+        queue,
+        fetchImpl: async () => ({ ok: true, status: 200, async json() { return { releases: [null, { id: '44444444-4444-4444-8444-444444444444' }] }; } })
+      }
+    );
+    assert.equal(failMbSearch.tracks.length, 0);
+
+    // lookupReleaseCandidates malformed JSON / throw / duplicate IDs / iTunes error branches
+    const errCands = await trackResolver.lookupReleaseCandidates('text query', {
+      queue,
+      fetchImpl: async (u) => {
+        if (String(u).includes('musicbrainz.org/ws/2/release/?')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { releases: [null, { id: '55555555-5555-4555-8555-555555555555', title: '東京' }, { id: '55555555-5555-4555-8555-555555555555' }] };
+            }
+          };
+        }
+        if (String(u).includes('55555555-5555-4555-8555-555555555555')) {
+          throw new Error('detail fetch fail');
+        }
+        return { ok: false, status: 503 };
+      }
+    });
+    assert.equal(errCands.length, 1);
+    assert.equal(errCands[0].titleJa, '東京');
+
+    const itunesErrCands = await trackResolver.lookupReleaseCandidates('unknown artist', {
+      queue,
+      fetchImpl: async (u) => {
+        if (String(u).includes('musicbrainz.org')) throw new Error('mb down');
+        if (String(u).includes('itunes.apple.com/search')) {
+          return { ok: true, status: 200, async json() { return { results: [null, { collectionId: 777, collectionName: 'Album X' }] }; } };
+        }
+        throw new Error('lookup down');
+      }
+    });
+    assert.equal(itunesErrCands.length, 1);
+    assert.equal(itunesErrCands[0].artist, 'Unknown Artist');
+
+    // 3) Cover-resolver VM test covering Image failures, buildJacketSearchQuery, tryMusicBrainzCovers, tryItunesCovers
+    const coverSb = {
+      window: null,
+      self: null,
+      globalThis: null,
+      CDHunt: {},
+      setTimeout,
+      clearTimeout,
+      Image: class {
+        set src(v) {
+          if (String(v).includes('good')) {
+            this.naturalWidth = 600;
+            this.naturalHeight = 600;
+            setTimeout(() => { if (this.onload) this.onload(); }, 0);
+          } else {
+            this.naturalWidth = 0;
+            this.naturalHeight = 0;
+            setTimeout(() => { if (this.onerror) this.onerror(); }, 0);
+          }
+        }
+      },
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.includes('musicbrainz.org') && u.includes('ERR')) return { ok: false, status: 500 };
+        if (u.includes('musicbrainz.org')) {
+          return { ok: true, status: 200, async json() { return { releases: [{ id: 'bad-id' }, { id: 'good-rel' }] }; } };
+        }
+        if (u.includes('itunes.apple.com') && u.includes('FAIL')) return { ok: false, status: 502 };
+        if (u.includes('itunes.apple.com') && u.includes('FallbackTerm')) {
+          return { ok: true, status: 200, async json() { return { results: [{ trackName: '邦題', artworkUrl100: 'https://img.example/good-100x100bb.jpg' }] }; } };
+        }
+        return { ok: true, status: 200, async json() { return { results: [] }; } };
+      }
+    };
+    coverSb.window = coverSb;
+    coverSb.self = coverSb;
+    coverSb.globalThis = coverSb;
+    vm.runInNewContext(fs.readFileSync(coverPath, 'utf8'), coverSb, { filename: coverPath });
+    const cov = coverSb.DiskCrate.coverResolver;
+
+    assert.equal(cov.buildJacketSearchQuery(null), '通常盤 CD');
+    assert.equal(cov.buildJacketSearchQuery({ digitalOnly: true }), 'ジャケット');
+    assert.ok(cov.buildJacketSearchQuery({ artist: 'A (feat. B)', titleJa: 'タイトル', digitalOnly: true }).includes('ジャケット'));
+    sbNoCover.CDHunt.config.mbTrackMinIntervalMs = -1;
+    try { await trStandalone.tryMusicBrainzTracks({ regCatNo: 'ERR-1' }, { fetchImpl: async () => ({}) }); } catch (e) {}
+    try { await trStandalone.tryMusicBrainzTracks({ regCatNo: 'ERR-1' }, { queue: { schedule() { return Promise.reject(new Error('qfail')); } }, fetchImpl: async () => ({}) }); } catch (e) {}
+    assert.equal(cov.buildJacketSearchQuery({ artist: 'A', title: 'T', regCatNo: 'N/A' }), 'A T 通常盤 CD');
+    assert.equal(cov.classifyItunesEdition('T (Standard)', false).score, 120);
+    assert.equal(cov.classifyItunesEdition('T (Special Edition)', false).score, 80);
+    assert.equal(cov.classifyItunesEdition('T', true).label, '配信 Digital');
+
+    const mbCovers = await cov.tryMusicBrainzCovers({ regCatNo: 'BAD', mbEditions: [{ catno: 'ERR' }, { catno: 'OK-1', label: '通常盤' }] });
+    assert.equal(mbCovers.length, 1);
+
+    const itCovers = await cov.tryItunesCovers({
+      artist: 'A',
+      artistJa: 'アーティスト',
+      title: 'Title',
+      titleJa: 'FallbackTerm',
+      itunesQuery: 'A Title',
+      digitalOnly: false,
+      requiredGroups: [[], [' ', '邦題']]
+    });
+    assert.equal(itCovers.length, 1);
+    assert.equal((await cov.tryItunesCovers({ itunesQuery: 'FAIL', digitalOnly: false })).length, 0);
+  });
+
+  it('sweeps remaining branch edge cases in track-resolver.js and cover-resolver.js', async () => {
+    const cov = require('../js/cover-resolver.js');
+    const tr = require('../js/track-resolver.js');
+    const vm = require('node:vm');
+    const fs = require('node:fs');
+    const path = require('node:path');
+
+    // --- 1) js/cover-resolver.js remaining branches ---
+    assert.equal(
+      (await cov.tryMusicBrainzCovers({ regCatNo: 'C-1', title: 'T', artist: 'A' }, async () => ({
+        ok: true,
+        async json() { return { releases: 'not-array' }; }
+      }))).length,
+      0
+    );
+    assert.equal(
+      (await cov.tryItunesCovers(
+        { artist: '', title: '', itunesQuery: '', digitalOnly: false, requiredGroups: null },
+        async () => ({ ok: true, async json() { return { results: 'not-array' }; } })
+      )).length,
+      0
+    );
+    assert.equal(
+      (await cov.tryItunesCovers(
+        { artist: 'Act (Alias)', title: 'Title', itunesQuery: '', digitalOnly: false, requiredGroups: [] },
+        async () => ({ ok: true, async json() { return { results: 'bad' }; } })
+      )).length,
+      0
+    );
+
+    // Build item hitting duplicate/blank fallback terms & >2 fallback terms
+    const qDup = cov.buildJacketSearchQuery({ artist: 'A', title: 'T (A)', titleJa: 'T (B)', regCatNo: '' });
+    assert.ok(qDup.length > 0);
+
+    // --- 2) js/track-resolver.js: classifyItunesEdition, parseTracklistText, normalizeTrackTitle, compareTrackLists ---
+    assert.deepEqual(cov.classifyItunesEdition(null, true), { isRegular: true, label: '配信 Digital', score: 100 });
+    assert.equal(cov.classifyItunesEdition(null, false).isRegular, true);
+    assert.equal(tr.classifyTrackVariant('Song (Instrumental)'), 'instrumental');
+    assert.equal(tr.classifyTrackVariant('Song (TV Size)'), 'short');
+    assert.equal(tr.classifyTrackVariant('Song (Remix)'), 'alternate');
+    assert.equal(tr.normalizeTrackTitle('Title (Chorus) [Instrumental] -TV Size-').base, tr.normalizeTrackTitle('Title (Chorus)').base);
+    assert.equal(tr.classifyTrackVariant('Title (Live Version)'), 'alternate');
+    assert.equal(tr.compareTrackLists([], []).exactCount, 0);
+
+    const parsedBlank = tr.parseTracklistText('\n  ---  \n01. Alpha (01:02:03)\n02. Beta (99:99)\n');
+    assert.equal(parsedBlank.length, 3);
+    assert.equal(parsedBlank[1].durationMs, (3600 + 120 + 3) * 1000);
+    assert.equal(parsedBlank[2].durationMs, undefined);
+
+    const normEmptyTracks = tr.normalizeTracksList([
+      { number: 1, title: 'Dvd Track', mediaType: 'DVD-Video' },
+      { number: 2, title: 'Web Track', mediaType: 'Web Stream' },
+      { number: 3, title: 'Unknown', mediaType: null }
+    ]);
+    assert.equal(normEmptyTracks[0].mediaType, 'DVD');
+    assert.equal(normEmptyTracks[1].mediaType, 'Digital');
+    assert.equal(normEmptyTracks[2].mediaType, 'CD');
+
+    // --- 3) tryMusicBrainzTracks edge branches ---
+    const fastQueue = { schedule: (fn) => fn() };
+    const mbEdgeTracks = await tr.tryMusicBrainzTracks(
+      { id: 'mb-e', artist: '', title: 'T', regCatNo: 'MB-1' },
+      {
+        queue: fastQueue,
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('?query=')) {
+            return {
+              ok: true,
+              async json() {
+                return {
+                  releases: [
+                    { id: 'rel-null-full', 'label-info': [{ 'catalog-number': 'MB-1' }] },
+                    { id: 'rel-good', 'label-info': [{ 'catalog-number': '' }] }
+                  ]
+                };
+              }
+            };
+          }
+          if (u.includes('rel-null-full')) {
+            return { ok: false };
+          }
+          return {
+            ok: true,
+            async json() {
+              return {
+                title: '',
+                'artist-credit': [null, { artist: { name: 'Act' } }],
+                'label-info': [{ 'catalog-number': '' }],
+                media: [
+                  { format: 'DVD', tracks: 'bad' },
+                  { format: 'Digital Media', tracks: [{ position: 1, title: 'T1' }] }
+                ]
+              };
+            }
+          };
+        }
+      }
+    );
+    assert.equal(mbEdgeTracks.trackSource, 'musicbrainz');
+    assert.equal(mbEdgeTracks.mbid, 'rel-good');
+
+    // VM default opts check on tryMusicBrainzTracks without fetch
+    const trPath = path.join(__dirname, '..', 'js', 'track-resolver.js');
+    const trVm = { URL, URLSearchParams, Map, Set, Object, Array, String, Number, Math, Date, JSON, RegExp, Error, Promise };
+    trVm.window = trVm;
+    trVm.globalThis = trVm;
+    vm.runInNewContext(fs.readFileSync(trPath, 'utf8'), trVm, { filename: trPath });
+    assert.equal((await trVm.DiskCrate.trackResolver.tryMusicBrainzTracks({ id: 'x', title: 'T', regCatNo: 'C-1' })).tracks.length, 0);
+
+    // --- 4) tryItunesTracks edge branches (CJK compact, US storefront, throwing fetch, digitalOnly bestSongMatch) ---
+    const itCjk = await tr.tryItunesTracks(
+      {
+        id: 'it-cjk',
+        artist: '',
+        artistJa: '歌手 名',
+        title: '',
+        titleJa: '曲 タイトル',
+        digitalOnly: true,
+        requiredGroups: [[], [' ', '曲タイトル']]
+      },
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('country=jp')) {
+            return { ok: true, async json() { return { results: 'non-array' }; } };
+          }
+          if (u.includes('/search?')) {
+            return {
+              ok: true,
+              async json() {
+                return {
+                  results: [
+                    { wrapperType: 'track', trackName: 'Fail', collectionName: 'Other', artistName: 'Other' },
+                    { wrapperType: 'track', kind: 'song', trackName: '曲タイトル', collectionName: '', artistName: '歌手名' }
+                  ]
+                };
+              }
+            };
+          }
+          throw new Error('lookup failed');
+        }
+      }
+    );
+    assert.equal(itCjk.trackSource, 'itunes');
+    assert.equal(itCjk.tracks[0].mediaType, 'Digital');
+
+    const itNoSongs = await tr.tryItunesTracks(
+      { id: 'it-empty', artist: 'A', title: 'T', digitalOnly: false },
+      {
+        fetchImpl: async () => ({
+          ok: true,
+          async json() { return { results: [{ wrapperType: 'collection', collectionId: 1, collectionName: 'T', artistName: 'A' }] }; }
+        })
+      }
+    );
+    assert.equal(itNoSongs.tracks.length, 0);
+
+    // --- 5) lookupReleaseCandidates edge branches ---
+    assert.deepEqual(await tr.lookupReleaseCandidates('   '), []);
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = undefined;
+      assert.deepEqual(await tr.lookupReleaseCandidates('query without fetch'), []);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // MB !res.ok + non-array releases fallback to iTunes non-array/CJK/catNo/throwing lookup
+    const itFallbackCands = await tr.lookupReleaseCandidates('CAT-123~4', {
+      queue: fastQueue,
+      maxCandidates: 2,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('musicbrainz.org')) {
+          return { ok: true, async json() { return { releases: 'not-array' }; } };
+        }
+        if (u.includes('/search?')) {
+          return {
+            ok: true,
+            async json() {
+              return {
+                results: [
+                  null,
+                  { collectionId: 10, collectionName: '日本語アルバム', artistName: '日本語歌手', artworkUrl100: 'https://mzstatic.example/100x100bb.jpg' }
+                ]
+              };
+            }
+          };
+        }
+        throw new Error('lookup err');
+      }
+    });
+    assert.equal(itFallbackCands.length, 1);
+    assert.equal(itFallbackCands[0].catNo, 'CAT-123~4');
+    assert.equal(itFallbackCands[0].artistJa, '日本語歌手');
+    assert.equal(itFallbackCands[0].titleJa, '日本語アルバム');
+
+    // MB candidates with missing title, CJK artist-credit, disambiguation, media formats, and iTunes non-array results
+    const mbFallbackCands = await tr.lookupReleaseCandidates('自由検索', {
+      queue: fastQueue,
+      maxCandidates: 2,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('?query=')) {
+          return {
+            ok: true,
+            async json() {
+              return {
+                releases: [
+                  null,
+                  { id: 'dup-id', 'artist-credit': [{ name: '日本語アーティスト' }], disambiguation: 'Deluxe', media: [{ format: 'SACD' }], 'label-info': [{ 'catalog-number': 'SB-1' }] },
+                  { id: 'dup-id' },
+                  { id: 'rel-no-title', 'artist-credit': [] }
+                ]
+              };
+            }
+          };
+        }
+        return { ok: false };
+      }
+    });
+    assert.equal(mbFallbackCands.length, 2);
+    assert.equal(mbFallbackCands[0].editionLabel, 'Deluxe');
+    assert.equal(mbFallbackCands[1].title, 'Untitled Release');
+
+    // iTunes throwing completely & !res.ok on search
+    const mbBadHttp = await tr.lookupReleaseCandidates('text', {
+      queue: fastQueue,
+      fetchImpl: async (url) => {
+        if (String(url).includes('musicbrainz.org')) return { ok: false };
+        return { ok: true, async json() { return { results: 'non-array' }; } };
+      }
+    });
+    assert.deepEqual(mbBadHttp, []);
+  });
+
+  it('covers remaining track-resolver iTunes/lookup and cover-resolver tryItunesCovers fallback branches', async () => {
+    const fastQueue = { schedule: (fn) => fn() };
+
+    // tryItunesTracks: requiredGroups: [] + CJK compact match + empty collectionName + digitalOnly song fallback + throwing search
+    const cjkHit = await trackResolver.tryItunesTracks(
+      { artist: 'アーティスト', title: '日本語タイトル', requiredGroups: [] },
+      {
+        fetchImpl: async (url) => {
+          const u = String(url);
+          if (u.includes('/search?')) {
+            if (u.includes('country=us')) throw new Error('network boom');
+            return {
+              ok: true,
+              async json() {
+                return {
+                  results: [
+                    { collectionId: 888, artistName: 'アーティスト', collectionName: '', trackName: '日本語 タイトル' }
+                  ]
+                };
+              }
+            };
+          }
+          if (u.includes('/lookup?id=888')) {
+            return {
+              ok: true,
+              async json() {
+                return {
+                  results: [
+                    { wrapperType: 'collection', collectionName: '' },
+                    { wrapperType: 'track', discNumber: 1, trackNumber: 1, trackName: '日本語タイトル Track', trackTimeMillis: 120000 }
+                  ]
+                };
+              }
+            };
+          }
+          return { ok: false };
+        }
+      }
+    );
+    assert.equal(cjkHit.trackSource, 'itunes');
+    assert.equal(cjkHit.sourceDetail, 'iTunes JP');
+
+    // tryItunesTracks digitalOnly bestSongMatch fallback with empty collectionName & non-finite duration
+    const digitalSong = await trackResolver.tryItunesTracks(
+      { artist: 'yama', title: 'slash', requiredGroups: [], digitalOnly: true },
+      {
+        fetchImpl: async (url) => {
+          if (String(url).includes('/search?')) {
+            return {
+              ok: true,
+              async json() {
+                return { results: [{ trackName: 'slash', collectionName: '', artistName: 'yama' }] };
+              }
+            };
+          }
+          return { ok: false };
+        }
+      }
+    );
+    assert.equal(digitalSong.trackSource, 'itunes');
+    assert.equal(digitalSong.sourceDetail, 'iTunes JP');
+
+    // lookupReleaseCandidates: maxCandidates: 0, MB rel missing .id, non-catNo iTunes fallback with empty artistName, throwing search
+    assert.deepEqual(await trackResolver.lookupReleaseCandidates('yama slash', { maxCandidates: 0, queue: fastQueue, fetchImpl: async () => ({ ok: false }) }), []);
+
+    const mbMissingIdRes = await trackResolver.lookupReleaseCandidates('ABCD-1234', {
+      queue: fastQueue,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('musicbrainz.org/ws/2/release/?query=')) {
+          return { ok: true, async json() { return { releases: [{ id: '22222222-2222-4222-8222-222222222222', title: 'Rel' }] }; } };
+        }
+        if (u.includes('musicbrainz.org/ws/2/release/22222222-2222-4222-8222-222222222222')) {
+          return { ok: true, async json() { return { title: 'Missing Id' }; } };
+        }
+        if (u.includes('itunes.apple.com/search')) throw new Error('itunes err');
+        return { ok: false };
+      }
+    });
+    assert.equal(mbMissingIdRes.length, 1);
+    assert.equal(mbMissingIdRes[0].mbid, '22222222-2222-4222-8222-222222222222');
+    assert.equal(mbMissingIdRes[0].title, 'Missing Id');
+
+    const textItunesEmptyArtist = await trackResolver.lookupReleaseCandidates('yama slash', {
+      queue: fastQueue,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('musicbrainz.org')) return { ok: true, async json() { return { releases: [] }; } };
+        if (u.includes('itunes.apple.com/search')) {
+          return {
+            ok: true,
+            async json() {
+              return { results: [{ collectionId: 777, artistName: '', collectionName: 'Slash EP', trackCount: 2 }] };
+            }
+          };
+        }
+        if (u.includes('itunes.apple.com/lookup?id=777')) {
+          return {
+            ok: true,
+            async json() {
+              return {
+                results: [
+                  { wrapperType: 'collection', artistName: '', collectionName: 'Slash EP' },
+                  { wrapperType: 'track', discNumber: 1, trackNumber: 1, trackName: 'slash', trackTimeMillis: 190000 }
+                ]
+              };
+            }
+          };
+        }
+        return { ok: false };
+      }
+    });
+    assert.equal(textItunesEmptyArtist.length, 1);
+    assert.equal(textItunesEmptyArtist[0].artist, 'Unknown Artist');
+
+    // js/cover-resolver.js tryItunesCovers fallbackTerms branches (titleJa, cleanArtist replace L324, artistJa+baseTitle L326)
+    const coverPath = path.join(ROOT_DIR, 'js', 'cover-resolver.js');
+    const coverCode = fs.readFileSync(coverPath, 'utf8');
+    const seenTerms = [];
+    const coverBox = {
+      setTimeout,
+      clearTimeout,
+      Image: class MockImg {
+        set src(_v) {
+          this.naturalWidth = 300;
+          this.naturalHeight = 300;
+          setTimeout(() => { if (this.onload) this.onload(); }, 0);
+        }
+      },
+      fetch: async (url) => {
+        const u = decodeURIComponent(String(url));
+        seenTerms.push(u);
+        if (u.includes('titleJaOnly')) {
+          return {
+            ok: true,
+            async json() {
+              return {
+                results: [{
+                  artistName: 'Kenshi Yonezu',
+                  collectionName: 'Iris Out',
+                  artworkUrl100: 'https://covers.example.test/100x100bb.jpg'
+                }]
+              };
+            }
+          };
+        }
+        return { ok: true, async json() { return { results: [] }; } };
+      }
+    };
+    coverBox.window = coverBox;
+    coverBox.self = coverBox;
+    coverBox.globalThis = coverBox;
+    vm.runInNewContext(coverCode, coverBox, { filename: coverPath });
+
+    const coverRes = await coverBox.DiskCrate.coverResolver.tryItunesCovers({
+      itunesQuery: 'titleJaOnly',
+      artist: 'Kenshi Yonezu feat. Guest',
+      artistJa: '米津玄師',
+      title: '"IRIS OUT"',
+      titleJa: 'titleJaOnly',
+      requiredGroups: []
+    });
+    assert.equal(coverRes.length, 1);
+
+    const noHitCover = await coverBox.DiskCrate.coverResolver.tryItunesCovers({
+      itunesQuery: 'NoMatch Album',
+      artist: 'NoMatch feat. Guest',
+      artistJa: '別名義',
+      title: 'Album',
+      titleJa: 'アルバム名',
+      requiredGroups: ['MustHaveMissingGroup']
+    });
+    assert.equal(noHitCover.length, 0);
+    const baseFallbackCover = await coverBox.DiskCrate.coverResolver.tryItunesCovers({
+      itunesQuery: 'DifferentQuery',
+      artist: 'NoMatch (Note)',
+      artistJa: '別名義2',
+      title: '"Quoted Title"',
+      requiredGroups: ['MustHaveMissingGroup']
+    });
+    assert.equal(baseFallbackCover.length, 0);
+    assert.ok(seenTerms.some((t) => t.includes('別名義')));
+    assert.ok(seenTerms.some((t) => t.includes('別名義2 Quoted Title')));
+    assert.ok(seenTerms.some((t) => t.includes('アルバム名')));
+  });
+
+  it('covers remaining track-resolver standalone VM, MB/iTunes edge branches, and cover-resolver fallback branches', async () => {
+    const fastQueue = { schedule: (fn) => fn() };
+
+    // 1) Standalone track-resolver.js VM without cover-resolver.js loaded + window.CDHunt.config
+    const trPath = path.join(ROOT_DIR, 'js', 'track-resolver.js');
+    const trCode = fs.readFileSync(trPath, 'utf8');
+    const trWin = { CDHunt: { config: { mbTrackMinIntervalMs: 5 } }, setTimeout, clearTimeout, Date, Math, Array, Object, String, Number, Set, RegExp, encodeURIComponent };
+    trWin.window = trWin;
+    trWin.globalThis = trWin;
+    vm.runInNewContext(trCode, trWin, { filename: trPath });
+    const standaloneTr = trWin.DiskCrate.trackResolver;
+    const standaloneDigital = await standaloneTr.tryItunesTracks(
+      { artist: 'Art', title: 'Song', digitalOnly: true, requiredGroups: [] },
+      { fetchImpl: async () => ({ ok: true, async json() { return { results: [{ collectionId: 1, artistName: 'Art', collectionName: null, trackName: 'Song' }] }; } }) }
+    );
+    assert.equal(standaloneDigital.tracks.length, 1);
+    const standalonePhys = await standaloneTr.tryItunesTracks(
+      { artist: 'Art', title: 'Song', digitalOnly: false, requiredGroups: [] },
+      { fetchImpl: async () => ({ ok: true, async json() { return { results: [{ collectionId: 2, artistName: 'Art', collectionName: null, trackName: 'Song' }] }; } }) }
+    );
+    assert.equal(standalonePhys.tracks.length, 0);
+
+    // 2) normalizeTrackTitle / compareTrackLists / parseTracklistText / parseDurationToken edges
+    assert.equal(trackResolver.normalizeTrackTitle(null).base, '');
+    assert.equal(trackResolver.normalizeTrackTitle('Song [Instrumental]').base, 'song');
+    assert.equal(trackResolver.normalizeTrackTitle('Song （TV Size）').base, 'song');
+    assert.equal(trackResolver.normalizeTrackTitle('Song - Keep Me').base, 'song keep me');
+    assert.equal(trackResolver.parseTracklistText('---\n   ').length, 1);
+    const cmpEmpty = trackResolver.compareTrackLists([{ title: null }], [{ title: '' }]);
+    assert.equal(cmpEmpty.matches.length, 0);
+
+    // 3) tryMusicBrainzTracks: artist-credit [null, { artist: { name } }], item without artist, fullRel without format/label/title
+    const mbEdge = await trackResolver.tryMusicBrainzTracks(
+      { id: 'x', barcode: '4547366611397' },
+      {
+        queue: fastQueue,
+        fetchImpl: async (u) => {
+          if (String(u).includes('?query=')) {
+            return {
+              ok: true,
+              async json() {
+                return {
+                  releases: [{ id: '33333333-3333-4333-8333-333333333333' }]
+                };
+              }
+            };
+          }
+          return {
+            ok: true,
+            async json() {
+              return {
+                id: '33333333-3333-4333-8333-333333333333',
+                'label-info': [{}],
+                media: [{
+                  position: 1,
+                  tracks: [{ position: 1, title: 'NoFormat', length: 1000, 'artist-credit': [null, { artist: { name: 'Alt' } }] }]
+                }]
+              };
+            }
+          };
+        }
+      }
+    );
+    assert.equal(mbEdge.trackSource, 'musicbrainz');
+
+    // 4) tryItunesTracks: omitted opts (using globalThis.fetch), CJK requiredGroups compact match, lookup results non-array, digitalOnly track without trackNumber, US-only hit, lookup throws
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s.includes('/search?')) {
+          if (s.includes('country=jp')) return { ok: true, async json() { return { results: [] }; } };
+          return {
+            ok: true,
+            async json() {
+              return {
+                results: [
+                  { collectionId: 404, trackName: null, artistName: null, collectionName: '日本語コレクション' }
+                ]
+              };
+            }
+          };
+        }
+        return { ok: true, async json() { return { results: [{ wrapperType: 'track', discNumber: 1, trackName: '日本語ソング' }] }; } };
+      };
+      const omOpts = await trackResolver.tryItunesTracks({
+        artist: 'Artist',
+        artistJa: '日本語コレクション',
+        title: 'Title',
+        titleJa: '日本語',
+        requiredGroups: [['日本 語']],
+        digitalOnly: true
+      });
+      assert.equal(omOpts.trackSource, 'itunes');
+      assert.equal(omOpts.tracks[0].mediaType, 'Digital');
+      assert.equal(omOpts.tracks[0].number, 1);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    const badLookupRes = await trackResolver.tryItunesTracks(
+      { artist: 'yama', title: 'slash', requiredGroups: [] },
+      {
+        fetchImpl: async (u) => {
+          if (String(u).includes('/search?')) {
+            return { ok: true, async json() { return { results: [{ collectionId: 505, artistName: 'yama', collectionName: 'slash' }] }; } };
+          }
+          return { ok: true, async json() { return { results: 'not-array' }; } };
+        }
+      }
+    );
+    assert.equal(badLookupRes.tracks.length, 0);
+
+    const throwLookupRes = await trackResolver.tryItunesTracks(
+      { artist: 'yama', title: 'slash', requiredGroups: [] },
+      {
+        fetchImpl: async (u) => {
+          if (String(u).includes('/search?')) {
+            return { ok: true, async json() { return { results: [{ collectionId: 506, artistName: 'yama', collectionName: 'slash' }] }; } };
+          }
+          throw new Error('lookup err');
+        }
+      }
+    );
+    assert.equal(throwLookupRes.tracks.length, 0);
+
+    // 5) lookupReleaseCandidates(null) & CJK collectionName in iTunes
+    assert.deepEqual(await trackResolver.lookupReleaseCandidates(null), []);
+    const cjkLookup = await trackResolver.lookupReleaseCandidates('アーティスト アルバム', {
+      queue: fastQueue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org')) return { ok: true, async json() { return { releases: [] }; } };
+        if (s.includes('/search?')) {
+          return { ok: true, async json() { return { results: [{ collectionId: 606, artistName: 'アーティスト', collectionName: '日本語アルバム' }] }; } };
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              results: [
+                { wrapperType: 'collection', artistName: 'アーティスト', collectionName: '日本語アルバム' },
+                { wrapperType: 'track', discNumber: 1, trackNumber: 1, trackName: '曲1' }
+              ]
+            };
+          }
+        };
+      }
+    });
+    assert.equal(cjkLookup[0].titleJa, '日本語アルバム');
+
+    // 6) cover-resolver.js tryItunesCovers: requiredGroups: 'not-array', data.results: null, duplicate fallback terms, missing artist & title
+    const coverPath = path.join(ROOT_DIR, 'js', 'cover-resolver.js');
+    const coverCode = fs.readFileSync(coverPath, 'utf8');
+    const coverBox = {
+      setTimeout,
+      clearTimeout,
+      fetch: async () => ({ ok: true, async json() { return { results: null }; } })
+    };
+    coverBox.window = coverBox;
+    coverBox.self = coverBox;
+    coverBox.globalThis = coverBox;
+    vm.runInNewContext(coverCode, coverBox, { filename: coverPath });
+    const covRes = await coverBox.DiskCrate.coverResolver.tryItunesCovers({
+      itunesQuery: 'SameTerm',
+      artistJa: 'SameTerm',
+      titleJa: 'SameTerm',
+      requiredGroups: 'not-array'
+    });
+    assert.equal(covRes.length, 0);
+  });
 });

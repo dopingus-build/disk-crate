@@ -1827,4 +1827,438 @@ describe('Google Sheet URL normalization & sheet-adapter CSV parsing/merging (js
     assert.equal(mergedRes.duplicates.length, 1);
     assert.equal(mergedRes.duplicates[0].key, 'NEW-1111');
   });
+
+  it('covers sheet-adapter standalone VM fallback, parseCsv CRLF, parseOwnedSheetCsv, buildOwnedSheetRows, and normalizeCatalogUrl edge cases', () => {
+    // 1) Standalone VM load of sheet-adapter WITHOUT validate.js attached + CDHunt alias -> hits extractGoogleSheetId fallback (lines 18-27)
+    const sheetPath = path.join(__dirname, '..', 'js', 'sheet-adapter.js');
+    const sbSheet = { window: null, self: null, globalThis: null, CDHunt: {} };
+    sbSheet.window = sbSheet;
+    sbSheet.self = sbSheet;
+    sbSheet.globalThis = sbSheet;
+    vm.runInNewContext(fs.readFileSync(sheetPath, 'utf8'), sbSheet, { filename: sheetPath });
+    const sa = sbSheet.DiskCrate.sheetAdapter;
+    assert.equal(sa.isGoogleSheetCsvUrl(''), false);
+    assert.equal(sa.isGoogleSheetCsvUrl(null), false);
+    assert.equal(sa.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123/edit#gid=99'), true);
+    assert.equal(sa.isGoogleSheetCsvUrl('https://example.com/not-sheet'), false);
+
+    // 2) parseCsv empty / CRLF / trailing comma / quoted newlines
+    assert.equal(sa.parseCsv('').length, 0);
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(sa.parseCsv('"a,b","c""d"\r\n\r\n1,2\r1,3\n  ,  \n'))),
+      [['a,b', 'c"d'], ['1', '2'], ['1', '3']]
+    );
+
+    // 3) parseGoogleSheetCsv with CRLF, empty header col, Look under 「カ」, Digital section without code, TOTAL PHYSICAL footer, & missing required header throws
+    assert.throws(() => sa.parseGoogleSheetCsv('Col1,Col2\nval1,val2'), /Could not find/);
+    const sheetCsvText = [
+      'Got it?,,Artist / Franchise,Title / Release Details,Catalog Number,Filing Location,Target Price,Priority,Shops',
+      'TRUE,J-Rock,"TrackArtist / Guest",Theme: Title (OP1) - EP,ALT-100 (Limited); REG-100 (通常盤),"Look under 「カ」",¥1000,High,Tower',
+      'FALSE,Anime,Singer A,「タイトル」(OP),ZZZ-200,Shelf 「ア」,¥500,,',
+      'Digital-Only Releases,,,,,,,,',
+      'FALSE,,Artist NoCode,Untitled Release,,No hint,,,' ,
+      'TOTAL PHYSICAL: 2,,,,,,,,'
+    ].join('\r\n');
+    const parsedSheet = sa.parseGoogleSheetCsv(sheetCsvText);
+    assert.equal(parsedSheet.catalog.items[0].regCatNo, 'REG-100');
+    assert.ok(parsedSheet.catalog.items.some((x) => x.digitalOnly));
+
+    // 4) deduplicateCatalogItems, detectCatalogDuplicates, mergeCatalogWithSheet & buildChecklistByCatNo edge inputs
+    const mergedDup = sheetAdapterModule.mergeCatalogWithSheet(
+      {
+        schemaVersion: 1,
+        meta: { title: 'Base' },
+        items: [
+          { id: 'item-1', category: 'OST', artist: 'Art One', title: 'Song Alpha', regCatNo: 'CAT-1', catalog: 'CAT-1', mbEditions: [{ catNo: 'CAT-1' }], kana: 'ア', filing: 'S1', price: '¥500' }
+        ]
+      },
+      {
+        catalog: {
+          items: [
+            { id: 'item-1', category: 'OST', artist: 'Art One', title: 'Song Alpha', titleJa: 'アルファ', barcode: '4547366000011', mbid: '11111111-1111-4111-8111-111111111111', trackSource: 'catalog', tracks: [{ number: 1, title: 'T1' }], priority: 'High', recommendedShops: 'Shop', artistJa: 'アート', regCatNo: 'CAT-1', mbEditions: [{ catno: 'CAT-1-LTD', label: 'Ltd' }] },
+            { id: 'dup-at', category: 'OST', artist: 'Art One', title: 'Song Alpha (Bonus)', regCatNo: '', catalog: '', kana: 'ア', filing: 'S1', price: '¥500' },
+            { id: 'item-1', duplicateIgnore: true }
+          ]
+        }
+      }
+    );
+    assert.ok(mergedDup.catalog.items[0].tracks.length === 1);
+    assert.equal(mergedDup.catalog.items[0].mbEditions.length, 2);
+    assert.deepEqual(sheetAdapterModule.detectCatalogDuplicates([null]), []);
+    assert.deepEqual(sheetAdapterModule.buildChecklistByCatNo(null, null), {});
+    assert.deepEqual(
+      sheetAdapterModule.buildChecklistByCatNo([{ id: 'x', regCatNo: 'REG-1000', mbEditions: [{ catNo: 'REG-1001' }, {}] }], { x: true }),
+      { 'REG-1000': true, 'REG-1001': true }
+    );
+
+    // 5) parseOwnedSheetCsv headers/skip/error branches & buildOwnedSheetRows multi-field sorting
+    assert.throws(() => sheetAdapterModule.parseOwnedSheetCsv('Foo,Bar\n1,2'), /Could not find Owned Collection header/);
+    assert.throws(() => sheetAdapterModule.parseOwnedSheetCsv('Catalog Number,Artist\nC-1,x'), /must contain Catalog Number and Title/);
+    const parsedOwned = sheetAdapterModule.parseOwnedSheetCsv([
+      'Catalog Number,Edition,Category,Artist,Title,JAN,Price,Store,Date,Tracks,Note',
+      'Catalog Number,Edition,Category,Artist,Title,JAN,Price,Store,Date,Tracks,Note',
+      ',,,,Missing Cat,,,',
+      'CAT-001,Reg,,Artist A (アーティストA),Title A (タイトルA),4547366000011,¥1000,Shop,2026-01-01,1,Mint',
+      'CAT-002,,Game,,,4547366000022,,,,,'
+    ].join('\n'));
+    assert.equal(parsedOwned.items.length, 1);
+    assert.equal(parsedOwned.skippedRows, 2);
+    assert.equal(parsedOwned.items[0].titleJa, 'タイトルA');
+
+    const rowsOut = sheetAdapterModule.buildOwnedSheetRows([
+      null,
+      { id: 'del', catNo: 'Z-9', deletedAt: 100 },
+      { id: '4', category: 'Game', artist: 'Capcom', title: 'Z', catNo: 'CPCA-1' },
+      { id: '3', category: 'Anime', artist: 'zz', title: 'Alpha', catNo: 'ANM-9' },
+      { id: '2', category: 'Anime', artist: 'aa', title: 'zz', catNo: 'ANM-2' },
+      { id: '1', category: 'Anime', artist: 'aa (エイエイ)', artistJa: 'エイエイ', title: 'Alpha (アルファ)', titleJa: 'アルファ', catNo: 'ANM-1' },
+      { id: '0', category: 'Anime', artist: 'aa', title: 'Alpha', catNo: 'ANM-0', tracks: [{ number: 1, title: 'T' }] }
+    ]);
+    assert.equal(rowsOut.length, 6);
+    assert.equal(rowsOut[1][0], 'ANM-0');
+    assert.equal(rowsOut[2][0], 'ANM-2');
+    assert.equal(rowsOut[3][3], 'aa (エイエイ)');
+
+    // 6) validate.js & storage.js normalizeCatalogUrl edge branches
+    const normUrl = getNormalizer();
+    assert.equal(normUrl(null), '');
+    assert.equal(normUrl('   '), '');
+    assert.equal(getPrefixDeriver()(null), 'cd_hunt_catalog_933b5bde');
+  });
+
+  it('sweeps remaining sheet-adapter.js edge branches across parseGoogleSheetCsv, mergeCatalogWithSheet, parseOwnedSheetCsv, and buildOwnedSheetRows', () => {
+    const sa = require('../js/sheet-adapter.js');
+    const val = require('../js/validate.js');
+
+    // URL normalization edge cases
+    assert.equal(sa.isGoogleSheetCsvUrl(null), false);
+    assert.equal(sa.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123_X/edit#gid=9'), true);
+    assert.equal(sa.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123_X/export?format=csv&gid=9'), true);
+    assert.equal(sa.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123_X/edit'), true);
+    assert.equal(
+      val.normalizeCatalogUrl('https://docs.google.com/spreadsheets/d/abc123_X/edit#gid=9'),
+      'https://docs.google.com/spreadsheets/d/abc123_X/export?format=csv&gid=9'
+    );
+
+    // Header present without Artist/Title throws exact error
+    assert.throws(
+      () => sa.parseGoogleSheetCsv('Got it?,Catalog Number,Priority\nFALSE,C-1,High'),
+      /missing Artist or Title columns/
+    );
+
+    // Complex Dashboard rows covering subtitle, multiple editions, empty catalog/filing, long >42-char paren, JP paren, semicolon paren, spaced colon, generic notes, double-A-side, symbol-only digital slug, empty artist/title, blank rows
+    const csvRich = [
+      'My Custom Catalog,,,,,,,',
+      'Curated Subtitle Line,,,,,,,',
+      'Got it?,Category,Artist,Title,Catalog Number,Release,Filing,Notes',
+      ',,,,,,,',
+      'FALSE,Anime,Franchise : Artist Name (アーティスト),日本語タイトル (This English Translation Candidate Is Over Forty Two Characters Long),REGA-1000~1 (通常盤) / LIMA-1001 (初回生産限定盤) / OTHA-1002,,Look for "Shelf A",',
+      'FALSE,Anime,Yoko Kanno,主題歌 (日本語あり; Remix A),ABCD-2000 (限定盤) / ABCD-2001 (通常盤),,Look for "",',
+      'FALSE,Game,,First Side / Second Side (OST),,,,(Various)',
+      'TRUE,J-Rock,,Track X,,,,',
+      'Digital-Only Releases,,,,,,,',
+      'FALSE,Anime,Artist D,☆☆☆,,,,(OST)'
+    ].join('\n');
+
+    const parsedRich = sa.parseGoogleSheetCsv(csvRich, { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/abc123_X/edit#gid=9' });
+    assert.equal(parsedRich.catalog.meta.title, 'My Custom Catalog');
+    assert.equal(parsedRich.catalog.meta.subtitle, 'Curated Subtitle Line');
+    assert.ok(parsedRich.catalog.items.some((it) => it.title === 'Untitled Release' || it.artist === 'Unknown Artist'));
+    const digitalSym = parsedRich.catalog.items.find((it) => it.digitalOnly);
+    assert.ok(digitalSym && digitalSym.id.startsWith('sheet-dig-'));
+
+    // detectCatalogDuplicates edge cases
+    assert.deepEqual(sa.detectCatalogDuplicates(null), []);
+    assert.deepEqual(sa.detectCatalogDuplicates([null]), []);
+
+    // mergeCatalogWithSheet with null sheet items & camelCase catNo mbEditions without label
+    const mergedNull = sa.mergeCatalogWithSheet(
+      {
+        schemaVersion: 1,
+        categories: [{ key: 'All', label: 'All', dot: '#fff' }],
+        items: [
+          null,
+          { id: 'base-1', category: 'Game', artist: 'Capcom', title: 'Base', regCatNo: 'CPCA-1000', mbEditions: [{ catNo: 'CPCA-1000' }] }
+        ].filter(Boolean)
+      },
+      { catalog: {} }
+    );
+    assert.equal(mergedNull.addedCount, 0);
+
+    const mergedHit = sa.mergeCatalogWithSheet(
+      {
+        schemaVersion: 1,
+        categories: [{ key: 'All', label: 'All', dot: '#fff' }],
+        items: [
+          {
+            id: 'base-1',
+            category: 'Game',
+            artist: 'Capcom',
+            title: 'Base',
+            regCatNo: 'CPCA-1000',
+            itunesQuery: 'Capcom Base',
+            requiredGroups: [['Base']],
+            mbEditions: [{ catNo: 'CPCA-1000' }]
+          }
+        ]
+      },
+      {
+        catalog: {
+          items: [
+            {
+              id: 'sheet-base-copy',
+              category: 'NewCat',
+              artist: 'Capcom',
+              title: 'Base',
+              regCatNo: 'CPCA-1000',
+              itunesQuery: 'Capcom Base',
+              requiredGroups: [['Base']],
+              mbEditions: [{ catNo: 'CPCA-1001', label: 'Limited' }],
+              recommendedShops: ['Tower'],
+              priority: 'High'
+            }
+          ]
+        },
+        sheetChecklist: { 'sheet-base-copy': true }
+      }
+    );
+    assert.equal(mergedHit.matchedCount, 1);
+    assert.equal(mergedHit.catalog.items[0].mbEditions.length, 2);
+
+    // parseOwnedSheetCsv empty header, short rows, missing artist/title, & buildOwnedSheetRows tie-breakers
+    const ownedParsedEdge = sa.parseOwnedSheetCsv([
+      'Catalog Number,,Artist,Title,Category,Notes',
+      'OWN-1,skipCol,Artist 1,Title 1',
+      'OWN-2,skipCol,ArtistOnly,',
+      'OWN-3,skipCol,,TitleOnly'
+    ].join('\n'));
+    assert.equal(ownedParsedEdge.items.length, 3);
+    assert.equal(ownedParsedEdge.items[1].title, 'Untitled Release');
+    assert.equal(ownedParsedEdge.items[2].artist, 'Unknown Artist');
+
+    assert.equal(sa.buildOwnedSheetRows(null).length, 1);
+    const tiedRows = sa.buildOwnedSheetRows([
+      { id: 't1', category: '', artist: '', title: '', catNo: 'B-2' },
+      { id: 't2', category: '', artist: '', title: '', catNo: 'A-1' },
+      { id: 't3', category: 'Anime', artist: 'B', title: 'Z', catNo: 'Z-1' },
+      { id: 't4', category: 'Anime', artist: 'A', title: 'A', catNo: 'A-1' },
+      { id: 't5', category: 'Anime', artist: 'A', title: 'B', catNo: 'A-2' }
+    ]);
+    assert.equal(tiedRows.length, 6);
+    assert.equal(tiedRows[1][0], 'A-1');
+  });
+
+  it('covers remaining js/sheet-adapter.js titleAlt, filing, duplicate, and owned-row branches', () => {
+    const csv = [
+      'Category,Artist,Title,Catalog,Price,Filing',
+      'Anime,Band (OST),English Only Title (Sub),ABCD-0001,¥500,"Look under """""',
+      'Anime,,日本語タイトル (first; second),ABCD-0002,,',
+      'Anime,Solo,,ABCD-0003,,'
+    ].join('\n');
+    const parsed = sheetAdapterModule.parseGoogleSheetCsv(csv);
+    assert.equal(parsed.catalog.items[0].artist, 'Band (OST)');
+    assert.equal(parsed.catalog.items[0].kana, '—');
+    assert.equal(parsed.catalog.items[1].artist, 'Unknown Artist');
+    assert.equal(parsed.catalog.items[1].title, '日本語タイトル (first; second)');
+    assert.equal(parsed.catalog.items[2].title, 'Untitled Release');
+
+    const dups = sheetAdapterModule.detectCatalogDuplicates([
+      null,
+      { id: 'no-meta' },
+      { id: 'only-artist', artist: 'A' },
+      { id: 'only-title', title: 'T' },
+      { id: 'valid-1', regCatNo: 'X-001', artist: 'Art', title: 'Ttl' }
+    ]);
+    assert.deepEqual(dups, []);
+
+    const ownedRows = sheetAdapterModule.buildOwnedSheetRows([
+      null,
+      { id: 'o-del', catNo: 'DEL-1', deletedAt: 100 },
+      { id: 'o2', category: 'C', artist: 'Art (アート)', artistJa: 'アート', title: 'Ttl (タイトル)', titleJa: 'タイトル', catNo: 'Z-1', tracks: [{ number: 1, title: 't' }] },
+      { id: 'o1', category: 'C', artist: 'Art', artistJa: 'アート', title: 'Ttl', titleJa: 'タイトル', catNo: '' },
+      { id: 'o3' }
+    ]);
+    assert.equal(ownedRows.length, 4);
+    assert.equal(ownedRows[1][0], '');
+    assert.equal(ownedRows[2][3], 'Art (アート)');
+    assert.equal(ownedRows[2][9], '0');
+    assert.equal(ownedRows[3][3], 'Art (アート)');
+    assert.equal(ownedRows[3][9], '1');
+  });
+
+  it('covers remaining js/sheet-adapter.js CSV, merge, owned, and legacy alias branches', () => {
+    // isGoogleSheetCsvUrl with #gid=99, no gid, empty
+    assert.equal(sheetAdapterModule.isGoogleSheetCsvUrl(''), false);
+    assert.equal(sheetAdapterModule.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc/edit#gid=99'), true);
+    assert.equal(sheetAdapterModule.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc/edit'), true);
+
+    // CSV with blank row, mixed regular/limited/other codes, empty catalog, slash artist/title & punctuation fallback ('row-')
+    const csv2 = [
+      'Category,Artist,Title,Catalog,Price,Filing',
+      '   ,   ,   ,   ,   ,   ',
+      'Anime, / Main Artist,Side A / Side B,ABCD-0001 (Regular) EFGH-0002 (Limited) IJKL-0003 (Live),¥500,Look',
+      'Anime,ArtistOnly / ,TitleOnly (English Only),,,',
+      'Anime,!!!,???,,,'
+    ].join('\n');
+    const parsed2 = sheetAdapterModule.parseGoogleSheetCsv(csv2);
+    assert.equal(parsed2.catalog.items.length, 3);
+    assert.equal(parsed2.catalog.items[0].regCatNo, 'ABCD-0001');
+    assert.equal(parsed2.catalog.items[2].id.startsWith('sheet-row-'), true);
+
+    // mergeCatalogWithSheet with null items, camelCase mbEditions, edition without label, colliding IDs
+    const existingCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Test' },
+      items: [
+        {
+          id: 'dup-id',
+          category: 'Anime',
+          artist: 'Artist A',
+          title: 'Title A',
+          regCatNo: 'X-1',
+          catalog: 'X-1',
+          kana: 'ア',
+          filing: 'ア',
+          mbEditions: [{ catNo: 'X-1' }]
+        }
+      ]
+    };
+    const sheetResult = {
+      catalog: {
+        meta: {},
+        items: [
+          {
+            id: 'dup-id',
+            category: 'Anime',
+            artist: 'Artist A',
+            title: 'Title A',
+            regCatNo: 'X-1',
+            catalog: 'X-1',
+            kana: 'ア',
+            filing: 'ア',
+            mbEditions: [{ catNo: 'X-2' }]
+          },
+          {
+            id: 'new-1',
+            category: 'Anime',
+            artist: 'Brand New Artist',
+            title: 'Brand New Title',
+            regCatNo: 'NEW-99',
+            catalog: 'NEW-99',
+            kana: 'ブ',
+            filing: 'ブ'
+          },
+          {
+            id: 'new-2',
+            category: 'Anime',
+            artist: 'Second Brand New Artist',
+            title: 'Second Brand New Title',
+            regCatNo: 'NEW-100',
+            catalog: 'NEW-100',
+            kana: 'セ',
+            filing: 'セ'
+          }
+        ]
+      }
+    };
+    const merged = sheetAdapterModule.mergeCatalogWithSheet(existingCatalog, sheetResult);
+    assert.equal(merged.catalog.items.length >= 3, true);
+
+    // parseOwnedSheetCsv empty artist & title + buildOwnedSheetRows two empty-catNo & missing artist with artistJa
+    const parsedOwned = sheetAdapterModule.parseOwnedSheetCsv([
+      'Catalog Number,Edition,Category,Artist,Title,Barcode,Price,Shop,Date,Tracks,Notes',
+      'CAT-9,Regular,Anime,(アーティスト),,',
+      'CAT-10,Regular,Anime,,(タイトル),'
+    ].join('\n'));
+    assert.equal(parsedOwned.items.length, 2);
+    assert.equal(parsedOwned.items[0].artist, '(アーティスト)');
+    assert.equal(parsedOwned.items[0].title, 'Untitled Release');
+    assert.equal(parsedOwned.items[1].artist, 'Unknown Artist');
+    assert.equal(parsedOwned.items[1].title, '(タイトル)');
+
+    const tiedOwned = sheetAdapterModule.buildOwnedSheetRows([
+      { id: '1', category: 'A', artistJa: 'バンド', title: 'T', catNo: '' },
+      { id: '2', category: 'A', artist: 'A', title: 'T', catNo: '' }
+    ]);
+    assert.equal(tiedOwned.length, 3);
+    assert.ok(tiedOwned.some((r) => r[3].includes('バンド')));
+
+    // Browser VM load of sheet-adapter.js with existing window.CDHunt
+    const sheetCode = fs.readFileSync(path.join(__dirname, '..', 'js', 'sheet-adapter.js'), 'utf8');
+    const winCd = { CDHunt: {} };
+    winCd.window = winCd;
+    vm.runInNewContext(sheetCode, winCd, { filename: path.join(__dirname, '..', 'js', 'sheet-adapter.js') });
+    assert.ok(winCd.DiskCrate.sheetAdapter.parseCsv);
+  });
+
+  it('covers final js/sheet-adapter.js URL gid, paren/dup title, edition sort, and VM branches', () => {
+    assert.equal(
+      sheetAdapterModule.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc/edit?gid=5#gid=9'),
+      true
+    );
+    const csv3 = [
+      'Category,Artist,Title,Catalog,Price,Filing',
+      'Anime, / ,(English Only),LIMA-1000 (初回) / OTHA-2000 (Bonus) / REGA-3000 (通常),,',
+      'Anime,Artist A,Dup / Dup,REGA-9000 (通常),,'
+    ].join('\n');
+    const parsed3 = sheetAdapterModule.parseGoogleSheetCsv(csv3);
+    assert.equal(parsed3.catalog.items.length, 2);
+    assert.equal(parsed3.catalog.items[0].regCatNo, 'REGA-3000');
+
+    const rowsMixedCat = sheetAdapterModule.buildOwnedSheetRows([
+      { id: '1', category: 'Anime', artist: 'A', title: 'T', catNo: '' },
+      { id: '2', category: 'Anime', artist: 'A', title: 'T', catNo: 'A-1' },
+      { id: '3', category: 'Anime', artist: 'A', title: 'T', catNo: '' }
+    ]);
+    assert.equal(rowsMixedCat.length, 4);
+
+    // Browser VM with only CDHunt (no DiskCrate) & missing validate
+    const sheetPath = path.join(__dirname, '..', 'js', 'sheet-adapter.js');
+    const cdOnlyBox = { CDHunt: {} };
+    cdOnlyBox.window = cdOnlyBox;
+    vm.runInNewContext(fs.readFileSync(sheetPath, 'utf8'), cdOnlyBox, { filename: sheetPath });
+    assert.equal(cdOnlyBox.DiskCrate, cdOnlyBox.CDHunt);
+
+    assert.equal(cdOnlyBox.DiskCrate.sheetAdapter.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123/edit#gid=77'), true);
+    assert.equal(cdOnlyBox.DiskCrate.sheetAdapter.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123/edit?gid=88'), true);
+    assert.equal(cdOnlyBox.DiskCrate.sheetAdapter.isGoogleSheetCsvUrl('https://docs.google.com/spreadsheets/d/abc123/edit'), true);
+    assert.equal(cdOnlyBox.DiskCrate.sheetAdapter.isGoogleSheetCsvUrl('https://example.com/nope'), false);
+
+    const csvBlank = [
+      'Category,Artist,Title,Catalog,Price,Filing',
+      ',,,,,',
+      'Anime,English Artist,Plain Title,TEST-1000,,'
+    ].join('\n');
+    const parsedBlank = sheetAdapterModule.parseGoogleSheetCsv(csvBlank);
+    assert.equal(parsedBlank.catalog.items.length, 1);
+    assert.equal(parsedBlank.catalog.items[0].kana, '—');
+
+    const ownedFallback = sheetAdapterModule.parseOwnedSheetCsv([
+      'Catalog Number,Artist,Title',
+      'OWN-1001,,Only Title',
+      'OWN-1002,Only Artist,',
+      'OWN-1003,アイウエオ,カキクケコ'
+    ].join('\n'));
+    assert.equal(ownedFallback.items.length, 3);
+    assert.equal(ownedFallback.items[0].artist, 'Unknown Artist');
+    assert.equal(ownedFallback.items[1].title, 'Untitled Release');
+    assert.equal(ownedFallback.items[2].artist, 'アイウエオ');
+    assert.equal(ownedFallback.items[2].title, 'カキクケコ');
+
+    const mergedEd = sheetAdapterModule.mergeCatalogWithSheet(
+      {
+        schemaVersion: 1,
+        meta: { title: 'Base' },
+        categories: [{ id: 'OST', name: 'OST', color: '#fff' }],
+        items: [{ id: 'm1', category: 'OST', artist: 'A', title: 'T', regCatNo: 'EX-1000', mbEditions: [null, { catNo: 'EX-1000' }] }]
+      },
+      {
+        schemaVersion: 1,
+        meta: { title: 'Sheet' },
+        categories: [{ id: 'OST', name: 'OST', color: '#fff' }],
+        items: [{ id: 'm1', category: 'OST', artist: 'A', title: 'T', regCatNo: 'EX-1000', mbEditions: [null, { catNo: 'EX-2000', label: 'LE' }] }]
+      }
+    );
+    assert.ok(mergedEd.catalog.items[0].mbEditions.some((e) => e && e.catno === 'EX-2000'));
+  });
 });

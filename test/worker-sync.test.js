@@ -1248,4 +1248,873 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
     );
     assert.equal(badSheetUrl.status, 400);
   });
+
+  it('covers worker helpers, 405 routes, /api/share edge cases, non-batch D1 fallback, sheet-sync comparators, and Google API errors', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const {
+      validateCollectionBatchPayload,
+      extractSheetIdFromUrl,
+      extractSheetGidFromUrl,
+      parseGoogleServiceAccount
+    } = require('../worker/index.js');
+
+    // 1) Direct helper & default-argument branches
+    const defaultTok = await signToken(null, TEST_JWT_SECRET);
+    assert.ok(defaultTok.split('.').length === 3);
+    assert.match(getUtcDateString(), /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(getNextUtcMidnightIso(), /T00:00:00Z$/);
+    assert.ok(getHourWindow() > 0);
+    assert.equal(extractSheetIdFromUrl(null), null);
+    assert.equal(extractSheetGidFromUrl(null), null);
+
+    assert.equal(parseGoogleServiceAccount({ GOOGLE_SERVICE_ACCOUNT_JSON: '{bad' }), null);
+    assert.equal(parseGoogleServiceAccount({ GOOGLE_SERVICE_ACCOUNT_JSON: { client_email: 123 } }), null);
+    assert.deepEqual(
+      parseGoogleServiceAccount({
+        GOOGLE_SERVICE_ACCOUNT_JSON: { client_email: 'svc@test.iam.gserviceaccount.com', private_key: 'pem' }
+      }),
+      {
+        clientEmail: 'svc@test.iam.gserviceaccount.com',
+        privateKey: 'pem',
+        tokenUri: 'https://oauth2.googleapis.com/token'
+      }
+    );
+
+    const baseItem = { id: 'tr-1', artist: 'A', title: 'T', category: 'OST', catNo: 'C-1', clientUpdatedAt: 100 };
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [null] }] }).valid, false);
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [{ number: 0, title: 'T' }] }] }).valid, false);
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [{ number: 1, title: 'T', disc: 0 }] }] }).valid, false);
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [{ number: 1, title: 'T', mediaType: 'Tape' }] }] }).valid, false);
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [{ number: 1, title: 'T', durationMs: -1 }] }] }).valid, false);
+    assert.equal(validateCollectionBatchPayload({ items: [{ ...baseItem, tracks: [{ number: 1, title: 'T', titleJa: 42 }] }] }).valid, false);
+
+    // 2) Method Not Allowed (405), missing Origin allowed (!origin), invalid parsePositiveInt fallback
+    const baseEnv = makeEnv({ DAILY_REQ_LIMIT: 'not-a-number' });
+    const sessionJwt = await signToken({ purpose: 'session', sub: '555', login: 'bob' }, TEST_JWT_SECRET, 3600);
+    const shareJwt = await signToken({ purpose: 'read_share', sub: '555', login: 'bob' }, TEST_JWT_SECRET, 3600);
+
+    for (const [method, url] of [
+      ['POST', 'https://sync.example/auth/login'],
+      ['POST', 'https://sync.example/auth/callback'],
+      ['POST', 'https://sync.example/api/status'],
+      ['DELETE', 'https://sync.example/api/state'],
+      ['POST', 'https://sync.example/api/collection'],
+      ['GET', 'https://sync.example/api/collection/batch'],
+      ['GET', 'https://sync.example/api/collection/sheet-sync'],
+      ['POST', 'https://sync.example/api/share/tok']
+    ]) {
+      const res = await workerFetch(new Request(url, { method }), baseEnv);
+      assert.equal(res.status, 405, `Expected 405 for ${method} ${url}`);
+    }
+
+    // 3) SQLite-backed D1 WITHOUT .batch() + /api/share edge cases + comparator tie-breakers
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(fs.readFileSync(path.join(__dirname, '..', 'worker', 'schema.sql'), 'utf8'));
+    const noBatchDb = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...params) {
+            return {
+              async first() {
+                const row = stmt.get(...params);
+                return row === undefined ? null : row;
+              },
+              async all() {
+                return { results: stmt.all(...params), success: true };
+              },
+              async run() {
+                const info = stmt.run(...params);
+                return { success: true, meta: { changes: Number(info.changes) || 0 } };
+              }
+            };
+          }
+        };
+      }
+    };
+
+    try {
+      const dbEnv = makeEnv({ DB: noBatchDb });
+
+      // Invalid percent-encoded share token (L1856 catch -> 401) & missing token & missing DB (500)
+      assert.equal((await workerFetch(new Request('https://sync.example/api/share/%E0%A4%A'), dbEnv)).status, 401);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/share'), dbEnv)).status, 401);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/share/' + shareJwt), makeEnv({ DB: null }))).status, 500);
+
+      // Duplicate IDs within one batch (older overwrites skipped, newer kept) + non-batch sequential .run()
+      const batchRes1 = await workerFetch(
+        new Request('https://sync.example/api/collection/batch', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+          body: JSON.stringify({
+            items: [
+              { id: 'dup-id', artist: 'Artist', title: 'Alpha', category: 'Anime', catNo: 'ANM-1', clientUpdatedAt: 200 },
+              { id: 'dup-id', artist: 'Artist', title: 'Stale', category: 'Anime', catNo: 'ANM-1', clientUpdatedAt: 100 },
+              { id: 'dup-id', artist: 'Artist', title: 'Newest', category: 'Anime', catNo: 'ANM-1', clientUpdatedAt: 300 },
+              {
+                id: 'multi-1',
+                artist: 'Artist',
+                artistJa: 'アーティスト',
+                title: 'Alpha',
+                titleJa: 'アルファ',
+                editionLabel: 'Limited',
+                category: 'Anime',
+                catNo: 'ANM-0',
+                clientUpdatedAt: 350,
+                tracks: [
+                  { disc: 1, number: 1, title: 'Intro', durationMs: 1000, mediaType: 'CD' },
+                  { disc: 2, number: 1, title: 'Encore', titleJa: 'アンコール', durationMs: 2000, mediaType: 'CD' }
+                ]
+              },
+              {
+                id: 'cmp-2',
+                artist: 'Artist (アーティスト)',
+                artistJa: 'アーティスト',
+                title: 'Beta (ベータ)',
+                titleJa: 'ベータ',
+                category: 'Game',
+                catNo: 'GM-2',
+                clientUpdatedAt: 360
+              },
+              {
+                id: 'cmp-3',
+                artist: 'Artist',
+                title: 'Alpha',
+                category: 'Anime',
+                catNo: 'ANM-2',
+                clientUpdatedAt: 370
+              }
+            ]
+          })
+        }),
+        dbEnv
+      );
+      assert.equal(batchRes1.status, 200);
+      const batchJson1 = await batchRes1.json();
+      assert.equal(batchJson1.accepted.length, 4);
+
+      // Insert a user_state with invalid catalog prefix + acquired Hunt IDs, plus one corrupt JSON owned row for L537 catch
+      sqlite.prepare(
+        'INSERT INTO user_state (github_id, github_login, state_json, updated_at, hour_window, hour_writes) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(
+        '555',
+        'bob',
+        JSON.stringify({
+          schemaVersion: 1,
+          catalogs: {
+            'bad prefix!': { checklist: {} },
+            cd_hunt_catalog_12345678: { updatedAt: 500, checklist: { 'h-1': true, 'h-2': false } }
+          }
+        }),
+        500,
+        getHourWindow(),
+        1
+      );
+      sqlite.prepare(
+        'INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, NULL, ?)'
+      ).run('555', 'corrupt-json-row', '{not-json', 400, 99);
+
+      const shareMdRes = await workerFetch(
+        new Request('https://sync.example/api/share/' + shareJwt + '?format=markdown&include=all'),
+        dbEnv
+      );
+      assert.equal(shareMdRes.status, 200);
+      const mdText = await shareMdRes.text();
+      assert.match(mdText, /`h-1`/);
+      assert.match(mdText, /D2-1\. Encore/);
+      assert.match(mdText, /アーティスト/);
+
+      const shareJsonColRes = await workerFetch(
+        new Request('https://sync.example/api/share/' + shareJwt + '?include=collection'),
+        dbEnv
+      );
+      assert.equal(shareJsonColRes.status, 200);
+      assert.ok((await shareJsonColRes.json()).collection.count >= 4);
+
+      // 4) Google Service Account error paths (bad PEM, OAuth !ok, OAuth missing token, invalid sheet url, empty checklist, clear !ok / write !ok)
+      const prevFetch = globalThis.fetch;
+      try {
+        // Bad PEM (L663) & invalid sheet URL in PUT /api/state (L752) & empty checklist (L763)
+        const badPemEnv = makeEnv({
+          DB: noBatchDb,
+          GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+            client_email: 'bot@demo.iam.gserviceaccount.com',
+            private_key: '-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----',
+            token_uri: 'https://oauth.google.mock/token'
+          })
+        });
+        const badUrlSyncRes = await workerFetch(
+          new Request('https://sync.example/api/state', {
+            method: 'PUT',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({
+              schemaVersion: 1,
+              updatedAt: 1700000000000,
+              catalogs: {},
+              sheetSync: { googleSheetUrl: 'https://example.com/nope', checklistByCatNo: { 'C-1': true } }
+            })
+          }),
+          badPemEnv
+        );
+        assert.equal(badUrlSyncRes.status, 200);
+
+        const emptyListSyncRes = await workerFetch(
+          new Request('https://sync.example/api/state', {
+            method: 'PUT',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({
+              schemaVersion: 1,
+              updatedAt: 1700000000001,
+              catalogs: {},
+              sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit', checklistByCatNo: {} }
+            })
+          }),
+          badPemEnv
+        );
+        assert.equal(emptyListSyncRes.status, 200);
+
+        const keyPair = await crypto.subtle.generateKey(
+          { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+          true,
+          ['sign', 'verify']
+        );
+        const pkcs8B64 = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+        const realPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+        const validSaEnv = makeEnv({
+          DB: noBatchDb,
+          GOOGLE_SHEETS_API_BASE_URL: 'https://sheets.google.mock',
+          GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+            client_email: 'bot@demo.iam.gserviceaccount.com',
+            private_key: realPem,
+            token_uri: 'https://oauth.google.mock/token'
+          })
+        });
+
+        // badPem fails at importPkcs8PrivateKey (caught gracefully in syncChecklistToGoogleSheet)
+        globalThis.fetch = async () => new Response('unused', { status: 500 });
+        const badPemSheetRes = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit' })
+          }),
+          badPemEnv
+        );
+        assert.equal(badPemSheetRes.status, 502);
+        assert.equal((await badPemSheetRes.json()).ok, false);
+
+        // OAuth HTTP 500 (L707)
+        globalThis.fetch = async () => new Response('oauth down', { status: 500 });
+        const oauthFailRes = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit' })
+          }),
+          validSaEnv
+        );
+        assert.equal(oauthFailRes.status, 502);
+        const oauthFailBody = await oauthFailRes.json();
+        assert.equal(oauthFailBody.ok, false);
+        assert.match(String(oauthFailBody.reason || oauthFailBody.error || ''), /OAuth|500|failed/i);
+
+        // OAuth 200 missing access_token (L711)
+        globalThis.fetch = async () => new Response(JSON.stringify({ token_type: 'Bearer' }), { status: 200 });
+        const missingTokRes = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit' })
+          }),
+          validSaEnv
+        );
+        assert.equal(missingTokRes.status, 502);
+        assert.equal((await missingTokRes.json()).ok, false);
+
+        // Good OAuth + multi-tab gid + comparator sort + clear/batchUpdate write OK & !writeRes.ok (L845, L1534-1556, L1643-1675)
+        let sheetWriteShouldFail = true;
+        globalThis.fetch = async (u, init = {}) => {
+          const urlStr = String(u);
+          if (urlStr === 'https://oauth.google.mock/token') {
+            return new Response(JSON.stringify({ access_token: 'ya29.tok' }), { status: 200 });
+          }
+          if (urlStr.includes('fields=sheets.properties')) {
+            return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 77, title: 'OwnedTab' } }] }), { status: 200 });
+          }
+          if (urlStr.includes('/values/') && String(init.method || 'GET').toUpperCase() === 'GET') {
+            return new Response(
+              JSON.stringify({ values: [['Got it?', 'Cat', 'Art', 'Title', 'CatNo'], ['FALSE', 'Anime', 'Artist', 'T', 'ANM-1']] }),
+              { status: 200 }
+            );
+          }
+          if (urlStr.includes('values:batchUpdate')) {
+            return new Response('write err', { status: 500 });
+          }
+          if (urlStr.includes(':clear')) {
+            return new Response('{}', { status: 200 });
+          }
+          if (sheetWriteShouldFail) {
+            return new Response('put err', { status: 502 });
+          }
+          return new Response(JSON.stringify({ updatedRows: 5 }), { status: 200 });
+        };
+
+        // Hunt PUT /api/state where values:batchUpdate returns !writeRes.ok (L845)
+        const stateWriteFail = await workerFetch(
+          new Request('https://sync.example/api/state', {
+            method: 'PUT',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({
+              schemaVersion: 1,
+              updatedAt: 1700000000002,
+              catalogs: {},
+              sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit', checklistByCatNo: { 'ANM-1': true } }
+            })
+          }),
+          validSaEnv
+        );
+        assert.equal(stateWriteFail.status, 200);
+
+        // Collection sheet-sync with gid=77 (clear ok, PUT !ok -> error caught), then PUT ok (exercises full buildOwnedSheetRowsForWorker)
+        const colWriteFail = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit#gid=77' })
+          }),
+          validSaEnv
+        );
+        assert.equal(colWriteFail.status, 502);
+        assert.equal((await colWriteFail.json()).ok, false);
+
+        sheetWriteShouldFail = false;
+        const colWriteOk = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit#gid=77' })
+          }),
+          validSaEnv
+        );
+        assert.equal((await colWriteOk.json()).ok, true);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('sweeps remaining worker/index.js branch paths across queryAllRows, /api/share, /api/collection, and sheet-sync', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const { validateCollectionBatchPayload } = require('../worker/index.js');
+
+    assert.ok(getAllowedOrigins({ ALLOWED_ORIGINS: '' }).length > 0);
+    assert.equal(await verifyToken('', TEST_JWT_SECRET), null);
+    assert.equal(
+      validateCollectionBatchPayload({
+        items: [{ id: 'p-1', artist: 'A', title: 'T', category: 'OST', catNo: 'P-1', clientUpdatedAt: 100, tracks: [{ number: 1, title: 'https://vgmdb.net/album/1' }] }]
+      }).valid,
+      false
+    );
+
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(fs.readFileSync(path.join(__dirname, '..', 'worker', 'schema.sql'), 'utf8'));
+    const sqliteDb = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...params) {
+            return {
+              async first() {
+                const row = stmt.get(...params);
+                return row === undefined ? null : row;
+              },
+              async all() {
+                return { results: stmt.all(...params), success: true };
+              },
+              async run() {
+                const info = stmt.run(...params);
+                return { success: true, meta: { changes: Number(info.changes) || 0 } };
+              }
+            };
+          }
+        };
+      }
+    };
+
+    try {
+      const env = makeEnv({ DB: sqliteDb });
+      const freshJwt = await signToken({ purpose: 'session', sub: '999', login: 'fresh' }, TEST_JWT_SECRET, 3600);
+      const freshGetCol = await workerFetch(
+        new Request('https://sync.example/api/collection', { headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + freshJwt } }),
+        env
+      );
+      assert.equal(freshGetCol.status, 200);
+      assert.equal((await freshGetCol.json()).latestSeq, 0);
+
+      // Corrupt user_state.state_json + empty collection + empty login & missing updatedAt/checklist
+      sqlite.prepare(
+        'INSERT INTO user_state (github_id, github_login, state_json, updated_at, hour_window, hour_writes) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run('999', '', '{corrupt-state-json', 100, getHourWindow(), 1);
+
+      const corruptShareTok = await signToken({ purpose: 'read_share', sub: '999', login: '' }, TEST_JWT_SECRET, 3600);
+      const corruptShareMd = await workerFetch(
+        new Request('https://sync.example/api/share/' + corruptShareTok + '?format=markdown&include=all'),
+        env
+      );
+      assert.equal(corruptShareMd.status, 200);
+      const corruptMdText = await corruptShareMd.text();
+      assert.match(corruptMdText, /No synced owned releases yet/);
+
+      sqlite.prepare(
+        'INSERT INTO user_state (github_id, github_login, state_json, updated_at, hour_window, hour_writes) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run('888', '', JSON.stringify({ catalogs: { cd_hunt_empty_00001111: { checklist: 'bad' } } }), 0, getHourWindow(), 1);
+      const emptyChecklistTok = await signToken({ purpose: 'read_share', sub: '888', login: '' }, TEST_JWT_SECRET, 3600);
+      const emptyChecklistMd = await workerFetch(
+        new Request('https://sync.example/api/share/' + emptyChecklistTok + '?format=markdown'),
+        env
+      );
+      assert.equal(emptyChecklistMd.status, 200);
+      assert.match(await emptyChecklistMd.text(), /Acquired IDs.*_None_/);
+
+      // queryAllRows variants: raw array, object w/o .results, and stmt without .all() returning single / null
+      for (const variant of ['raw-array', 'empty-obj', 'first-row', 'first-null']) {
+        const mockQueryDb = {
+          prepare(sql) {
+            const norm = sql.replace(/\s+/g, ' ').trim();
+            return {
+              bind() {
+                if (norm.includes('FROM owned_releases')) {
+                  if (variant === 'raw-array') return { async all() { return []; } };
+                  if (variant === 'empty-obj') return { async all() { return {}; } };
+                  if (variant === 'first-row') {
+                    return {
+                      async first() {
+                        return { release_id: 'r-1', data_json: JSON.stringify({ id: 'r-1', artist: 'A', title: 'T', category: 'OST', catNo: 'C-1' }), client_updated_at: 10, deleted_at: null, sync_seq: 1 };
+                      }
+                    };
+                  }
+                  return { async first() { return null; } };
+                }
+                if (norm.startsWith('INSERT INTO daily_usage')) {
+                  return { async run() { return { success: true }; } };
+                }
+                return { async first() { return null; }, async run() { return { success: true }; } };
+              }
+            };
+          }
+        };
+        const qRes = await workerFetch(
+          new Request('https://sync.example/api/collection', { headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + freshJwt } }),
+          makeEnv({ DB: mockQueryDb })
+        );
+        assert.equal(qRes.status, 200);
+      }
+
+      // Sheet comparator with empty/tied fields + resolveSheetTabInfo { sheets: null } + Hunt sheetSync { values: [null, ['', '']] }
+      sqlite.prepare(
+        'INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, NULL, ?)'
+      ).run('777', 'cmp-empty-1', JSON.stringify({ id: 'cmp-empty-1', clientUpdatedAt: 10 }), 10, 1);
+      sqlite.prepare(
+        'INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, NULL, ?)'
+      ).run('777', 'cmp-tie-1', JSON.stringify({ id: 'cmp-tie-1', category: 'C', artist: 'AA', title: 'T', catNo: 'X-2', clientUpdatedAt: 15 }), 15, 2);
+      sqlite.prepare(
+        'INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, NULL, ?)'
+      ).run('777', 'cmp-tie-2', JSON.stringify({ id: 'cmp-tie-2', category: 'C', artist: 'AA', title: 'T', catNo: 'X-1', clientUpdatedAt: 20 }), 20, 3);
+      sqlite.prepare(
+        'INSERT INTO owned_releases (github_id, release_id, data_json, client_updated_at, deleted_at, sync_seq) VALUES (?, ?, ?, ?, NULL, ?)'
+      ).run('777', 'cmp-art', JSON.stringify({ id: 'cmp-art', category: 'C', artist: 'BB', title: 'T', catNo: 'B-1', clientUpdatedAt: 25 }), 25, 4);
+
+      const cmpJwt = await signToken({ purpose: 'session', sub: '777', login: 'cmpuser' }, TEST_JWT_SECRET, 3600);
+      const keyPair = await crypto.subtle.generateKey(
+        { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+        true,
+        ['sign', 'verify']
+      );
+      const pkcs8B64 = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+      const realPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+      const prevFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async (u) => {
+          const s = String(u);
+          if (s === 'https://oauth.google.mock/token') return new Response(JSON.stringify({ access_token: 'ya29.ok' }), { status: 200 });
+          if (s.includes('fields=sheets.properties')) return new Response(JSON.stringify({ sheets: null }), { status: 200 });
+          if (s.includes('/values/A1:I500')) return new Response(JSON.stringify({ values: [null, ['', '']] }), { status: 200 });
+          if (s.includes(':clear') || s.includes('/values/')) return new Response('{}', { status: 200 });
+          return new Response('{}', { status: 200 });
+        };
+        const saEnv = makeEnv({
+          DB: sqliteDb,
+          GOOGLE_SHEETS_API_BASE_URL: 'https://sheets.google.mock',
+          GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+            client_email: 'bot@demo.iam.gserviceaccount.com',
+            private_key: realPem,
+            token_uri: 'https://oauth.google.mock/token'
+          })
+        });
+
+        const colSyncNoTab = await workerFetch(
+          new Request('https://sync.example/api/collection/sheet-sync', {
+            method: 'POST',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + cmpJwt },
+            body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit#gid=77' })
+          }),
+          saEnv
+        );
+        assert.equal((await colSyncNoTab.json()).ok, true);
+
+        const stateEmptySheetVals = await workerFetch(
+          new Request('https://sync.example/api/state', {
+            method: 'PUT',
+            headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + cmpJwt },
+            body: JSON.stringify({
+              schemaVersion: 1,
+              updatedAt: 1700000000100,
+              catalogs: {},
+              sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit', checklistByCatNo: { 'C-1': true } }
+            })
+          }),
+          saEnv
+        );
+        assert.equal(stateEmptySheetVals.status, 200);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('covers remaining worker/index.js default-base, null-column, comparator, and method/origin branches', async () => {
+    const crypto = require('node:crypto');
+    const {
+      extractSheetIdFromUrl,
+      extractSheetGidFromUrl,
+      parseGoogleServiceAccount
+    } = require('../worker/index.js');
+
+    // Default arguments & invalid env limits
+    assert.ok(getUtcDateString().length === 10);
+    assert.ok(getNextUtcMidnightIso().endsWith('T00:00:00Z'));
+    assert.ok((await signToken({}, TEST_JWT_SECRET)).split('.').length === 3);
+    assert.ok(getAllowedOrigins({ ALLOWED_ORIGINS: ' , ' }).length > 0);
+    assert.equal(extractSheetIdFromUrl(''), null);
+    assert.equal(extractSheetGidFromUrl(''), null);
+    assert.equal(parseGoogleServiceAccount(null), null);
+
+    // /auth/login without redirect param + request without Origin and empty method
+    const env0 = makeEnv({ DAILY_REQ_LIMIT: '0' });
+    const loginNoRedirect = await workerFetch(new Request('https://sync.example/auth/login'), env0);
+    assert.equal(loginNoRedirect.status, 302);
+    const noMethodStatus = await workerFetch(
+      { method: '', url: 'https://sync.example/api/status', headers: new Headers() },
+      env0
+    );
+    assert.equal(noMethodStatus.status, 200);
+
+    // DB: null usage fallback & non-object state checklist / empty catalogs
+    const noDbStatus = await workerFetch(new Request('https://sync.example/api/status'), makeEnv({ DB: null }));
+    assert.equal(noDbStatus.status, 200);
+
+    const sessionJwt = await signToken({ purpose: 'session', sub: '888', login: 'zoe' }, TEST_JWT_SECRET, 3600);
+    // D1 stub returning null numeric fields (req_count: null, client_updated_at: null, sync_seq: null, next_seq: null)
+    const nullColDb = {
+      async batch(stmts) {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        return out;
+      },
+      prepare(sql) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('FROM daily_usage')) return { req_count: null, write_count: null };
+                if (sql.includes('FROM user_collection_sync')) return { next_seq: null };
+                return null;
+              },
+              async all() {
+                if (sql.includes('release_id')) {
+                  return {
+                    results: [{
+                      release_id: 'r1',
+                      data_json: JSON.stringify({ id: 'r1', artist: 'A', title: 'T', category: 'C', catNo: 'C-1' }),
+                      client_updated_at: null,
+                      deleted_at: null,
+                      sync_seq: null
+                    }],
+                    success: true
+                  };
+                }
+                return { results: [], success: true };
+              },
+              async run() { return { success: true, meta: { changes: 1 } }; }
+            };
+          }
+        };
+      }
+    };
+    const nullDbEnv = makeEnv({ DB: nullColDb });
+    assert.equal((await workerFetch(new Request('https://sync.example/api/status'), nullDbEnv)).status, 200);
+    const nullColGet = await workerFetch(
+      new Request('https://sync.example/api/collection?since=0', { headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt } }),
+      nullDbEnv
+    );
+    const nullColBody = await nullColGet.json();
+    assert.equal(nullColBody.items[0].syncSeq, 0);
+    assert.equal(nullColBody.items[0].clientUpdatedAt, 0);
+
+    const nullBatchPost = await workerFetch(
+      new Request('https://sync.example/api/collection/batch', {
+        method: 'POST',
+        headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+        body: JSON.stringify({ items: [{ id: 'b1', artist: 'A', title: 'T', category: 'C', catNo: 'B-1', clientUpdatedAt: 10 }] })
+      }),
+      nullDbEnv
+    );
+    assert.equal(nullBatchPost.status, 200);
+
+    // PUT /api/state with non-object checklist & empty catalogs
+    const nonObjCheckPut = await workerFetch(
+      new Request('https://sync.example/api/state', {
+        method: 'PUT',
+        headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: 100,
+          catalogs: { cd_hunt_x_11223344: { updatedAt: 100, checklist: 'bad' } }
+        })
+      }),
+      nullDbEnv
+    );
+    assert.equal(nonObjCheckPut.status, 400);
+
+    const badSheetUrlType = await workerFetch(
+      new Request('https://sync.example/api/collection/sheet-sync', {
+        method: 'POST',
+        headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+        body: JSON.stringify({ googleSheetUrl: 123 })
+      }),
+      nullDbEnv
+    );
+    assert.equal(badSheetUrlType.status, 400);
+
+    // OAuth callback with missing avatar_url and omitted APP_REDIRECT_URL + Sheets default API URL & write OK + comparator ties
+    const keyPair = await crypto.webcrypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const pkcs8B64 = Buffer.from(await crypto.webcrypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+    const pem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+    const prevFetch = globalThis.fetch;
+    try {
+      const stateTok = await signToken({ purpose: 'oauth_state' }, TEST_JWT_SECRET, 300);
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s.includes('github.com/login/oauth/access_token')) {
+          return new Response(JSON.stringify({ access_token: 'gh_tok' }), { status: 200 });
+        }
+        if (s.includes('api.github.com/user')) {
+          return new Response(JSON.stringify({ id: 99, login: 'noavatar' }), { status: 200 });
+        }
+        if (s.includes('oauth.google.mock/token')) {
+          return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        }
+        if (s.includes('values:batchUpdate')) {
+          return new Response(JSON.stringify({ totalUpdatedCells: 1 }), { status: 200 });
+        }
+        if (s.includes('/values/')) {
+          return new Response(JSON.stringify({ values: [['Got it?', 'Cat', 'Art', 'Title', 'Cat'], ['FALSE', 'OST', 'Art', 'Ttl', 'C-1']] }), { status: 200 });
+        }
+        if (s.includes(':clear')) {
+          return new Response('{}', { status: 200 });
+        }
+        return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'Tab0' } }], updatedRows: 2 }), { status: 200 });
+      };
+
+      const noRedirectEnv = makeEnv({
+        APP_REDIRECT_URL: undefined,
+        GOOGLE_SHEETS_API_BASE_URL: undefined,
+        GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+          client_email: 'bot@demo.iam.gserviceaccount.com',
+          private_key: pem,
+          token_uri: 'https://oauth.google.mock/token'
+        })
+      });
+      const cbRes = await workerFetch(
+        new Request(`https://sync.example/auth/callback?code=c1&state=${encodeURIComponent(stateTok)}`),
+        noRedirectEnv
+      );
+      assert.equal(cbRes.status, 302);
+
+      // PUT /api/state sheetSync with valid write OK (200) and empty catNo key ''
+      const okSheetState = await workerFetch(
+        new Request('https://sync.example/api/state', {
+          method: 'PUT',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: 200,
+            catalogs: {},
+            sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit', checklistByCatNo: { '': true, 'C-1': true } }
+          })
+        }),
+        noRedirectEnv
+      );
+      assert.equal(okSheetState.status, 200);
+
+      // Owned sheet sync with tie-breaking artist / title / catNo & artistJa already in artist
+      const tieDb = {
+        prepare() {
+          return {
+            bind() {
+              return {
+                async first() { return null; },
+                async all() {
+                  return {
+                    results: [
+                      { release_id: 't1', data_json: JSON.stringify({ id: 't1', category: 'OST', artist: 'Band (バンド)', artistJa: 'バンド', title: 'Same', catNo: 'Z-2' }), client_updated_at: 1, deleted_at: null, sync_seq: 1 },
+                      { release_id: 't2', data_json: JSON.stringify({ id: 't2', category: 'OST', artist: 'Band (バンド)', artistJa: 'バンド', title: 'Same', catNo: 'A-1' }), client_updated_at: 2, deleted_at: null, sync_seq: 2 },
+                      { release_id: 't3', data_json: JSON.stringify({ id: 't3', category: 'OST', artist: 'Alpha', title: 'Beta', catNo: 'B-1' }), client_updated_at: 3, deleted_at: null, sync_seq: 3 }
+                    ],
+                    success: true
+                  };
+                },
+                async run() { return { success: true, meta: { changes: 0 } }; }
+              };
+            }
+          };
+        }
+      };
+      const tieRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit' })
+        }),
+        Object.assign({}, noRedirectEnv, { DB: tieDb })
+      );
+      assert.equal(tieRes.status, 200);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('covers final worker/index.js empty Sheets values, batchUpdate errors, and sparse sort fields', async () => {
+    const crypto = require('node:crypto');
+    const noHdrRes = await workerFetch(new Request('https://sync.example/api/status'), makeEnv());
+    assert.equal(noHdrRes.status, 200);
+
+    const sparseJwt = await signToken({ purpose: 'session', sub: '901', login: 'sparse' }, TEST_JWT_SECRET, 3600);
+    const keyPair = await crypto.webcrypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const pkcs8B64 = Buffer.from(await crypto.webcrypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+    const pem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+
+    const sparseDb = {
+      prepare() {
+        return {
+          bind() {
+            return {
+              async first() { return null; },
+              async all() {
+                return {
+                  results: [
+                    { release_id: 's1', data_json: JSON.stringify({ id: 's1', category: 'OST' }), client_updated_at: 1, deleted_at: null, sync_seq: 1 },
+                    { release_id: 's2', data_json: JSON.stringify({ id: 's2', category: 'OST', artist: 'B', title: 'T', catNo: 'C-2' }), client_updated_at: 2, deleted_at: null, sync_seq: 2 },
+                    { release_id: 's3', data_json: JSON.stringify({ id: 's3', category: 'OST', artist: 'B', title: 'T', artistJa: 'ビー' }), client_updated_at: 3, deleted_at: null, sync_seq: 3 },
+                    { release_id: 's4', data_json: JSON.stringify({ id: 's4', category: 'OST', artist: 'B' }), client_updated_at: 4, deleted_at: null, sync_seq: 4 }
+                  ],
+                  success: true
+                };
+              },
+              async run() { return { success: true, meta: { changes: 0 } }; }
+            };
+          }
+        };
+      }
+    };
+
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s.includes('oauth.google.mock/token')) return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        if (s.includes('sheetFail') && s.includes('/values:batchUpdate')) return new Response('boom', { status: 500 });
+        if (s.includes('sheetFail') && s.includes('/values/')) {
+          return new Response(JSON.stringify({
+            values: [
+              ['Got it?', 'Cat', 'Artist', 'Title', 'Catalog Number'],
+              ['FALSE', 'OST', 'Art', 'Tit', 'YY-9999~3'],
+              ['FALSE', 'OST', 'Art', 'Tit', 'ZZ-9999 AB-1000~2']
+            ]
+          }), { status: 200 });
+        }
+        if (s.includes('/values/')) return new Response(JSON.stringify({}), { status: 200 }); // no .values -> L792
+        return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'T' } }], updatedRows: 1 }), { status: 200 });
+      };
+
+      const env = makeEnv({
+        DB: sparseDb,
+        GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+          client_email: 'bot@demo.iam.gserviceaccount.com',
+          private_key: pem,
+          token_uri: 'https://oauth.google.mock/token'
+        })
+      });
+
+      // PUT /api/state with empty catalog entry missing checklist (L928) and sheetSync hitting {} values (L792)
+      const putRes = await workerFetch(
+        new Request('https://sync.example/api/state', {
+          method: 'PUT',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sparseJwt },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: 100,
+            catalogs: { cd_hunt_a_11223344: { updatedAt: 100 } },
+            sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit', checklistByCatNo: { 'AB-1000': true } }
+          })
+        }),
+        env
+      );
+      assert.equal(putRes.status, 200);
+
+      // PUT /api/state triggering failing Google Sheets batchUpdate (L845)
+      const failPutRes = await workerFetch(
+        new Request('https://sync.example/api/state', {
+          method: 'PUT',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sparseJwt },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: 101,
+            catalogs: { cd_hunt_a_11223344: { updatedAt: 101 } },
+            sheetSync: { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetFail/edit', checklistByCatNo: { 'AB-1000': true } }
+          })
+        }),
+        env
+      );
+      assert.equal(failPutRes.status, 200);
+      const failPutBody = await failPutRes.json();
+      assert.equal(failPutBody.sheetSync.ok, false);
+      assert.match(failPutBody.sheetSync.error, /batchUpdate failed \(HTTP 500\)/i);
+
+      // Owned sheet sync sorting item missing artist/title/catNo vs item with artist/title/catNo (L1537, L1539, L1541, L1546)
+      const colSyncRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sparseJwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetAbc/edit' })
+        }),
+        env
+      );
+      assert.equal(colSyncRes.status, 200);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });

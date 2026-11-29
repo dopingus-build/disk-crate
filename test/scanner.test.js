@@ -609,4 +609,1347 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     assert.equal(await idbDb.clearScannerCoverIndex(), true);
     assert.equal(stores.get('scanner_cover_index').size, 0);
   });
+
+  it('covers config, scanner-worker, scanner-manager memory fallback, fetch-scanner-assets errors, and scanner-ui worker/camera/panel branches', async () => {
+    const CONFIG_PATH = path.join(__dirname, '..', 'js', 'config.js');
+    const WORKER_PATH = path.join(__dirname, '..', 'js', 'scanner-worker.js');
+    const configCode = fs.readFileSync(CONFIG_PATH, 'utf8');
+
+    // 1) js/config.js VM branch matrix (existing CDHunt, clean window, no global root)
+    const winWithCdHunt = { CDHunt: {} };
+    winWithCdHunt.window = winWithCdHunt;
+    winWithCdHunt.self = winWithCdHunt;
+    winWithCdHunt.globalThis = winWithCdHunt;
+    vm.runInNewContext(configCode, winWithCdHunt, { filename: CONFIG_PATH });
+    assert.equal(winWithCdHunt.DiskCrate, winWithCdHunt.CDHunt);
+    assert.ok(winWithCdHunt.DiskCrate.config.syncApiUrl);
+
+    const winFresh = {};
+    winFresh.window = winFresh;
+    vm.runInNewContext(configCode, winFresh, { filename: CONFIG_PATH });
+    assert.ok(winFresh.CDHunt.config.syncApiUrl);
+
+    vm.runInNewContext(configCode, {}, { filename: CONFIG_PATH });
+
+    // 2) js/scanner-worker.js getFramesProcessed & build-scanner-assets buildScannerManifest default arg
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const defaultManifest = buildScannerManifest();
+    assert.equal(defaultManifest.schemaVersion, 1);
+
+    const wasmBytes = buildEngineShellWasmBytes();
+    const core = scannerWorkerMod.createScannerWorkerCore();
+    await core.handleMessage({ type: 'init', wasmBytes });
+    await core.handleMessage({ type: 'frame', sampleLuma: 100 });
+    await core.handleMessage({ type: 'frame', sampleLuma: 120 });
+    assert.equal(core.getFramesProcessed(), 2);
+    await core.handleMessage({ type: 'shutdown' });
+    assert.equal(core.getFramesProcessed(), 0);
+    assert.ok(fs.existsSync(WORKER_PATH));
+
+    // 3) js/scanner-manager.js memory storage fallback (removeItem), formatBytes tiers, invalid manifest dup ID, caches w/o has()
+    const mgrMemCtx = {
+      console,
+      URL,
+      URLSearchParams,
+      TextDecoder,
+      TextEncoder,
+      setTimeout,
+      clearTimeout,
+      Uint8Array,
+      ArrayBuffer,
+      WebAssembly,
+      crypto: globalThis.crypto,
+      Response
+    };
+    mgrMemCtx.window = mgrMemCtx;
+    mgrMemCtx.self = mgrMemCtx;
+    mgrMemCtx.globalThis = mgrMemCtx;
+    vm.runInNewContext(fs.readFileSync(MANAGER_PATH, 'utf8'), mgrMemCtx, { filename: MANAGER_PATH });
+    const vmMgrMod = mgrMemCtx.DiskCrate.scannerManager;
+    assert.equal(vmMgrMod.formatBytes(0), '0 B');
+    assert.equal(vmMgrMod.formatBytes(512), '512 B');
+    assert.equal(vmMgrMod.formatBytes(2048), '2.0 KB');
+    assert.equal(vmMgrMod.formatBytes(2 * 1024 * 1024), '2.00 MB');
+    assert.equal(
+      vmMgrMod.validateManifest({
+        schemaVersion: 1,
+        packs: [
+          { id: 'dup-pack', totalBytes: 0, files: [] },
+          { id: 'dup-pack', totalBytes: 0, files: [] }
+        ]
+      }).valid,
+      false
+    );
+
+    const bucketMapNoHas = new Map();
+    const cachesNoHas = {
+      async open(name) {
+        if (!bucketMapNoHas.has(name)) bucketMapNoHas.set(name, new Map());
+        const b = bucketMapNoHas.get(name);
+        return {
+          async put(url, res) { b.set(String(url), await res.clone().arrayBuffer()); },
+          async match(url) {
+            const buf = b.get(String(url));
+            return buf ? new Response(buf, { status: 200 }) : undefined;
+          },
+          async delete(url) { return b.delete(String(url)); }
+        };
+      },
+      async delete(name) { return bucketMapNoHas.delete(name); }
+    };
+    const memFallbackMgr = vmMgrMod.createScannerManager({
+      baseUrl: './scanner-assets/v1/',
+      locationHref: 'https://example.test/app/',
+      cachesImpl: cachesNoHas,
+      cryptoImpl: globalThis.crypto,
+      ResponseCtor: Response,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('manifest.json')) return new Response(JSON.stringify(defaultManifest), { status: 200 });
+        return new Response(wasmBytes, { status: 200 });
+      }
+    });
+    assert.equal((await memFallbackMgr.downloadPack('engine-shell', defaultManifest)).ok, true);
+    assert.equal((await memFallbackMgr.wipeAll()).ok, true); // exercises in-memory storage.removeItem
+
+    const offlineNoBucketMgr = vmMgrMod.createScannerManager({
+      baseUrl: './scanner-assets/v1/',
+      locationHref: '://bad-href',
+      cachesImpl: cachesNoHas,
+      fetchImpl: async () => { throw new Error('network down'); }
+    });
+    await assert.rejects(() => offlineNoBucketMgr.fetchManifest(), /network down/);
+
+    // 4) scripts/fetch-scanner-assets.mjs negative validation branches
+    const {
+      verifyManifestFilesOnDisk,
+      fetchAndVerifyScannerAssets,
+      parseCliArgs,
+      runCli: runFetchCli
+    } = await import('../scripts/fetch-scanner-assets.mjs');
+    assert.deepEqual(parseCliArgs(['--out', 'a', '--sha256']), { outDir: 'a' });
+    const tmpFetchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'disk-crate-fetch-edge-'));
+    const origFetch = globalThis.fetch;
+    try {
+      await assert.rejects(() => runFetchCli(['--out', tmpFetchDir, '--file', path.join(tmpFetchDir, 'nonexistent.tar.gz')]));
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Missing manifest\.json/);
+      fs.writeFileSync(path.join(tmpFetchDir, 'manifest.json'), JSON.stringify({ schemaVersion: 2 }));
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Invalid scanner asset manifest schema/);
+      fs.writeFileSync(path.join(tmpFetchDir, 'manifest.json'), JSON.stringify({ schemaVersion: 1, packs: [null] }));
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Manifest pack missing valid id/);
+      fs.writeFileSync(
+        path.join(tmpFetchDir, 'manifest.json'),
+        JSON.stringify({ schemaVersion: 1, packs: [{ id: 'p0', available: false }, { id: 'p1', available: true, files: 'bad' }, { id: 'p2', available: true, files: [{ path: '../evil', sha256: 'a'.repeat(64) }] }] })
+      );
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Unsafe manifest file path/);
+      fs.writeFileSync(
+        path.join(tmpFetchDir, 'manifest.json'),
+        JSON.stringify({ schemaVersion: 1, packs: [{ id: 'p1', available: true, files: [{ path: 'a.wasm', sha256: 'bad' }] }] })
+      );
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Invalid sha256 in manifest/);
+      fs.writeFileSync(
+        path.join(tmpFetchDir, 'manifest.json'),
+        JSON.stringify({ schemaVersion: 1, packs: [{ id: 'p1', available: true, files: [{ path: 'missing.wasm', bytes: 1, sha256: 'a'.repeat(64) }] }] })
+      );
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Missing scanner pack file on disk/);
+      fs.writeFileSync(path.join(tmpFetchDir, 'badsize.wasm'), Buffer.from([1, 2]));
+      fs.writeFileSync(
+        path.join(tmpFetchDir, 'manifest.json'),
+        JSON.stringify({ schemaVersion: 1, packs: [{ id: 'p1', available: true, files: [{ path: 'badsize.wasm', bytes: 5, sha256: 'a'.repeat(64) }] }] })
+      );
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /Byte size mismatch/);
+      fs.writeFileSync(
+        path.join(tmpFetchDir, 'manifest.json'),
+        JSON.stringify({ schemaVersion: 1, packs: [{ id: 'p1', available: true, files: [{ path: 'badsize.wasm', bytes: 2, sha256: '0'.repeat(64) }] }] })
+      );
+      assert.throws(() => verifyManifestFilesOnDisk(tmpFetchDir), /SHA-256 mismatch/);
+
+      await assert.rejects(() => fetchAndVerifyScannerAssets({ outDir: '' }), /outDir is required/);
+      try {
+        globalThis.fetch = undefined;
+        await assert.rejects(() => fetchAndVerifyScannerAssets({ outDir: tmpFetchDir }), /No fetch implementation/);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      await assert.rejects(
+        () => fetchAndVerifyScannerAssets({
+          outDir: tmpFetchDir,
+          url: 'https://api.github.com/repos/a/b/releases/assets/1',
+          token: 'ghp_test',
+          fetchImpl: async () => ({ ok: false, status: 503 })
+        }),
+        /Failed to fetch scanner assets archive \(503\)/
+      );
+      await assert.rejects(
+        () => fetchAndVerifyScannerAssets({ outDir: tmpFetchDir, fetchImpl: async () => null }),
+        /network error/
+      );
+      await assert.rejects(
+        () => fetchAndVerifyScannerAssets({
+          outDir: tmpFetchDir,
+          expectedSha256: '0'.repeat(64),
+          fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer })
+        }),
+        /Archive SHA-256 mismatch/
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      fs.rmSync(tmpFetchDir, { recursive: true, force: true });
+    }
+
+    // 5) js/scanner-ui.js: fmt fallback, worker.onerror, enterViewfinderSafely catch, cancelled camera stream, panel toggles & getters
+    function makeMockDomHarness() {
+      const elementsById = new Map();
+      const docListeners = new Map();
+      const winListeners = new Map();
+
+      function makeEl(tag, id) {
+        const classes = new Set();
+        const listeners = new Map();
+        let _html = '';
+        const el = {
+          tagName: String(tag || 'DIV').toUpperCase(),
+          _id: id || '',
+          get id() { return this._id; },
+          set id(v) { this._id = String(v); elementsById.set(this._id, this); },
+          textContent: '',
+          value: '',
+          disabled: false,
+          srcObject: null,
+          videoWidth: 640,
+          videoHeight: 480,
+          style: {},
+          classList: {
+            add(...names) { names.forEach((n) => classes.add(n)); },
+            remove(...names) { names.forEach((n) => classes.delete(n)); },
+            toggle(n, force) {
+              if (force === undefined) {
+                if (classes.has(n)) classes.delete(n); else classes.add(n);
+              } else if (force) classes.add(n); else classes.delete(n);
+            },
+            contains(n) { return classes.has(n); }
+          },
+          setAttribute(k, v) { if (k === 'id') this.id = v; },
+          getAttribute() { return null; },
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+          },
+          dispatchEvent(ev) {
+            const list = listeners.get(ev.type) || [];
+            list.forEach((fn) => fn(ev));
+          },
+          click() { this.dispatchEvent({ type: 'click', target: this, preventDefault() {}, stopPropagation() {} }); },
+          focus() {},
+          play: async () => {},
+          appendChild(child) {
+            if (child && child.id) elementsById.set(child.id, child);
+            return child;
+          },
+          querySelector() { return null; },
+          querySelectorAll() { return []; },
+          closest() { return null; },
+          getContext() {
+            return {
+              drawImage() {},
+              getImageData() { return { data: new Uint8ClampedArray([120, 120, 120, 255]) }; }
+            };
+          },
+          get innerHTML() { return _html; },
+          set innerHTML(val) {
+            _html = String(val || '');
+            const re = /\bid="([^"]+)"/g;
+            let m;
+            while ((m = re.exec(_html)) !== null) {
+              if (!elementsById.has(m[1])) makeEl('div', m[1]);
+            }
+          }
+        };
+        if (id) elementsById.set(id, el);
+        return el;
+      }
+
+      const body = makeEl('body', '');
+      const document = {
+        hidden: false,
+        body,
+        createElement(tag) { return makeEl(tag, ''); },
+        getElementById(id) { return elementsById.get(id) || null; },
+        addEventListener(type, fn) {
+          if (!docListeners.has(type)) docListeners.set(type, []);
+          docListeners.get(type).push(fn);
+        },
+        removeEventListener() {}
+      };
+      return { elementsById, docListeners, winListeners, document };
+    }
+
+    const dom1 = makeMockDomHarness();
+    let resolveDelayedStream = null;
+    let stoppedCancelledTrack = false;
+    let workerBehavior = 'onerror';
+    const fakeWorkers = [];
+    class MockWorker {
+      constructor() {
+        this.onmessage = null;
+        this.onerror = null;
+        fakeWorkers.push(this);
+      }
+      postMessage(msg) {
+        if (msg && msg.type === 'init') {
+          setTimeout(() => {
+            if (workerBehavior === 'onerror' && this.onerror) {
+              this.onerror(new Error('worker init crashed'));
+            } else if (workerBehavior === 'worker-error' && this.onmessage) {
+              this.onmessage({ data: { type: 'error', error: 'bad wasm' } });
+            } else if (this.onmessage) {
+              this.onmessage({ data: { type: 'ready', stage: '3a', nativeEan13: false } });
+            }
+          }, 0);
+        }
+      }
+      terminate() {}
+    }
+
+    const uiCtx = {
+      console,
+      URL,
+      URLSearchParams,
+      Uint8Array,
+      Uint8ClampedArray,
+      Promise,
+      Object,
+      Array,
+      String,
+      Number,
+      Math,
+      Error,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      document: dom1.document,
+      navigator: {
+        mediaDevices: {
+          getUserMedia: () => new Promise((resolve) => { resolveDelayedStream = resolve; })
+        }
+      },
+      Worker: MockWorker,
+      addEventListener(type, fn) {
+        if (!dom1.winListeners.has(type)) dom1.winListeners.set(type, []);
+        dom1.winListeners.get(type).push(fn);
+      },
+      removeEventListener() {}
+    };
+    uiCtx.window = uiCtx;
+    uiCtx.self = uiCtx;
+    uiCtx.globalThis = uiCtx;
+    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiCtx, { filename: UI_PATH });
+    const uiMod = uiCtx.DiskCrate.scannerUI;
+    assert.equal(uiMod.isOpen(), false);
+    assert.equal(uiMod.getActiveWorker(), null);
+    assert.equal(uiMod.getManager(), null);
+
+    // Register minimal scannerManager helper during open(), then clear it briefly in manager view to exercise fmt() fallback line 116
+    let packStatusReady = true;
+    let emptyPacksMode = false;
+    let returnNullWasm = false;
+    const readyMgr = {
+      isReady: () => packStatusReady,
+      async fetchManifest() { return defaultManifest; },
+      async getPackStatus() {
+        return {
+          ready: packStatusReady,
+          installedBytes: packStatusReady ? wasmBytes.length : 0,
+          packs: emptyPacksMode ? [] : [{ id: 'engine-shell', title: 'Engine', description: 'd', stage: '3a', available: true, installed: packStatusReady, cachedBytes: wasmBytes.length, totalBytes: wasmBytes.length }]
+        };
+      },
+      async readCachedFileBytes() { return returnNullWasm ? null : wasmBytes; }
+    };
+    const stubScannerManagerMod = {
+      async detectCapabilities() {
+        return { getUserMedia: true, Worker: typeof uiCtx.Worker === 'function', WebAssembly: true, caches: true, nativeEan13: false };
+      },
+      createScannerManager() { return readyMgr; },
+      formatBytes: scannerManagerMod.formatBytes
+    };
+    uiCtx.DiskCrate.scannerManager = stubScannerManagerMod;
+
+    // Case A: worker.onerror triggers enterViewfinderSafely catch -> stops camera and renders error status
+    uiCtx.navigator.mediaDevices.getUserMedia = async () => ({
+      getTracks() { return [{ stop() {} }]; },
+      getVideoTracks() { return [{ stop() {} }]; }
+    });
+    await uiMod.open({ manager: readyMgr, manifest: defaultManifest });
+    assert.equal(uiMod.isOpen(), true);
+    assert.equal(uiMod.getManager(), readyMgr);
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Switch to ready worker & test camera stream cancelled because modal closed while getUserMedia pending
+    uiMod.close();
+    workerBehavior = 'ready';
+    uiCtx.navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => { resolveDelayedStream = resolve; });
+    const dom2 = makeMockDomHarness();
+    uiCtx.document = dom2.document;
+    const ui2 = uiMod.createScannerUI();
+    const pendingOpen = ui2.open({ manager: readyMgr, manifest: defaultManifest });
+    await new Promise((r) => setTimeout(r, 20)); // allow worker init + getUserMedia() to start
+    assert.equal(ui2.isOpen(), true);
+    ui2.close(); // closes BEFORE getUserMedia resolves!
+    assert.equal(ui2.isOpen(), false);
+    resolveDelayedStream({
+      getTracks() { return [{ stop() { stoppedCancelledTrack = true; } }]; },
+      getVideoTracks() { return [{ stop() { stoppedCancelledTrack = true; } }]; }
+    });
+    await pendingOpen;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(stoppedCancelledTrack, true);
+
+    // Case B: Full viewfinder + manager + controls + worker-error + missing Worker + null wasm + manual unknown lookup
+    const dom3 = makeMockDomHarness();
+    uiCtx.document = dom3.document;
+    const ui3 = uiMod.createScannerUI();
+    workerBehavior = 'worker-error';
+    uiCtx.navigator.mediaDevices = {
+      getUserMedia: async () => ({
+        getTracks() { return [{ stop() {} }]; },
+        getVideoTracks() {
+          return [{
+            stop() {},
+            getCapabilities() { return { torch: true }; },
+            async applyConstraints() {}
+          }];
+        }
+      })
+    };
+    await ui3.open({ manager: readyMgr, manifest: defaultManifest });
+    await new Promise((r) => setTimeout(r, 20));
+
+    workerBehavior = 'ready';
+    ui3.close();
+    await ui3.open({ manager: readyMgr, manifest: defaultManifest });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Torch on/off, Switch cam, Guide toggle
+    dom3.elementsById.get('scannerTorchBtn').click();
+    dom3.elementsById.get('scannerTorchBtn').click();
+    dom3.elementsById.get('scannerSwitchCamBtn').click();
+    dom3.elementsById.get('scannerSwitchCamBtn').click();
+    dom3.elementsById.get('scannerGuideToggleBtn').click();
+    dom3.elementsById.get('scannerGuideToggleBtn').click();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Manager view (temporarily remove DiskCrate.scannerManager -> exercises fmt() fallback & empty packs branch) + Back to Scan ready/not-ready
+    uiCtx.DiskCrate.scannerManager = null;
+    dom3.elementsById.get('scannerViewManagerBtn').click();
+    await new Promise((r) => setTimeout(r, 10));
+    uiCtx.DiskCrate.scannerManager = stubScannerManagerMod;
+    dom3.elementsById.get('scannerBackToScanBtn').click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    emptyPacksMode = true;
+    packStatusReady = false;
+    dom3.elementsById.get('scannerViewManagerBtn').click();
+    await new Promise((r) => setTimeout(r, 10));
+    dom3.elementsById.get('scannerBackToScanBtn').click();
+    await new Promise((r) => setTimeout(r, 10));
+    packStatusReady = true;
+    emptyPacksMode = false;
+
+    // Manual lookup without onManualLookup callback -> { status: 'unknown' }
+    dom3.elementsById.get('scannerManualInput').value = 'UNKNOWN-123';
+    dom3.elementsById.get('scannerManualSubmitBtn').click();
+
+    // Missing mediaDevices + null readCachedFileBytes + missing Worker constructor
+    const savedMd = uiCtx.navigator.mediaDevices;
+    uiCtx.navigator.mediaDevices = null;
+    dom3.elementsById.get('scannerStartCamBtn').click();
+    await new Promise((r) => setTimeout(r, 10));
+    uiCtx.navigator.mediaDevices = savedMd;
+
+    // Backdrop click closes modal
+    const modalBackdrop = dom3.elementsById.get('scannerModal');
+    modalBackdrop.dispatchEvent({ type: 'click', target: modalBackdrop });
+    assert.equal(ui3.isOpen(), false);
+
+    // Null wasmBytes & missing Worker constructor branches
+    returnNullWasm = true;
+    const ui4 = uiMod.createScannerUI();
+    uiCtx.document = makeMockDomHarness().document;
+    await ui4.open({ manager: readyMgr, manifest: defaultManifest });
+    assert.equal(ui4.getActiveWorker(), null);
+    ui4.close();
+    returnNullWasm = false;
+    uiCtx.Worker = undefined;
+    uiCtx.document = makeMockDomHarness().document;
+    await ui4.open({ manager: readyMgr, manifest: defaultManifest });
+    assert.equal(ui4.getActiveWorker(), null);
+    ui4.close();
+  });
+
+  it('sweeps remaining scanner-manager, scanner-worker, and scanner-ui branches cleanly without leaking timers', async () => {
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const wasmBytes = buildEngineShellWasmBytes();
+    const manifest = buildScannerManifest(wasmBytes);
+
+    // --- 1) js/scanner-manager.js remaining branches ---
+    assert.ok(scannerManagerMod.resolveScannerAssetsBaseUrl('?scannerAssets=./custom/v1').includes('custom/v1'));
+    assert.equal(scannerManagerMod.resolveScannerAssetsBaseUrl('', { scannerAssetsBaseUrl: '' }), scannerManagerMod.DEFAULT_BASE_URL);
+    assert.equal(
+      scannerManagerMod.validateManifest({ schemaVersion: 1, packs: [{ id: 'BAD ID!', totalBytes: 0, files: [] }] }).valid,
+      false
+    );
+
+    const h1 = await scannerManagerMod.sha256Hex(new DataView(wasmBytes.buffer), globalThis.crypto);
+    const h2 = await scannerManagerMod.sha256Hex(wasmBytes.buffer, globalThis.crypto);
+    assert.equal(h1, h2);
+    const throwingArrayLike = { get byteLength() { return 4; }, get 0() { throw new Error('bad view'); } };
+    assert.ok(await scannerManagerMod.sha256Hex(throwingArrayLike, globalThis.crypto));
+
+    const defaultArgsMgr = scannerManagerMod.createScannerManager();
+    assert.ok(defaultArgsMgr);
+
+    // Throwing localStorage + corrupt meta JSON + missing lastManifest + non-array pack.files + cache miss
+    const throwLsCtx = {
+      console,
+      URL,
+      URLSearchParams,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      ArrayBuffer,
+      WebAssembly,
+      crypto: globalThis.crypto,
+      Response,
+      localStorage: {
+        getItem() { throw new Error('blocked'); },
+        setItem() { throw new Error('blocked'); },
+        removeItem() { throw new Error('blocked'); }
+      }
+    };
+    throwLsCtx.window = throwLsCtx;
+    throwLsCtx.self = throwLsCtx;
+    throwLsCtx.globalThis = throwLsCtx;
+    vm.runInNewContext(fs.readFileSync(MANAGER_PATH, 'utf8'), throwLsCtx, { filename: MANAGER_PATH });
+    const throwLsMgr = throwLsCtx.DiskCrate.scannerManager.createScannerManager({
+      cachesImpl: makeMockCacheStorage(),
+      ResponseCtor: Response,
+      fetchImpl: async () => new Response('miss', { status: 404 })
+    });
+    assert.equal((await throwLsMgr.wipeAll()).ok, true);
+    assert.equal((await throwLsMgr.getPackStatus(null)).ready, false);
+
+    let storedRaw = '{corrupt-json';
+    const corruptStorageMgr = scannerManagerMod.createScannerManager({
+      baseUrl: 'https://example.test/scanner/',
+      cachesImpl: {
+        async has() { return true; },
+        async open() { return { async match() { return null; } }; }
+      },
+      storage: {
+        getItem() { return storedRaw; },
+        setItem() { throw new Error('quota'); },
+        removeItem() {}
+      }
+    });
+    const optSt1 = await corruptStorageMgr.getPackStatus({
+      schemaVersion: 1,
+      packs: [{ id: 'opt', available: true, required: false, files: 'bad' }]
+    });
+    assert.equal(optSt1.packs[0].title, 'opt');
+    storedRaw = '123';
+    assert.equal((await corruptStorageMgr.getPackStatus(manifest)).ready, false);
+    assert.equal(await corruptStorageMgr.readCachedFileBytes('missing.wasm'), null);
+
+    // --- 2) js/scanner-worker.js remaining branches ---
+    const wCore = scannerWorkerMod.createScannerWorkerCore();
+    assert.equal((await wCore.handleMessage(null)).type, 'error');
+    assert.equal((await wCore.handleMessage({ type: 'init', wasmBytes: new DataView(wasmBytes.buffer) })).type, 'ready');
+    assert.equal((await wCore.handleMessage({ type: 'init', wasmBytes: wasmBytes.buffer })).type, 'ready');
+    assert.equal((await wCore.handleMessage({ type: 'frame', pixels: new Uint8Array(2) })).luma, 128);
+
+    // --- 3) js/scanner-ui.js remaining branches (capturing intervalFn cleanly) ---
+    let canvasThrows = false;
+    const elementsById = new Map();
+    const docListeners = new Map();
+    const winListeners = new Map();
+    let throwVideoSrcObject = false;
+
+    function makeEl(tag, id) {
+      const classes = new Set();
+      const listeners = new Map();
+      let _html = '';
+      let _src = null;
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        _id: id || '',
+        get id() { return this._id; },
+        set id(v) { this._id = String(v); elementsById.set(this._id, this); },
+        textContent: '',
+        value: '',
+        disabled: false,
+        readyState: 0,
+        videoWidth: 640,
+        videoHeight: 480,
+        get srcObject() { return _src; },
+        set srcObject(v) {
+          if (throwVideoSrcObject && v === null) throw new Error('srcObject error');
+          _src = v;
+        },
+        style: {},
+        classList: {
+          add(...names) { names.forEach((n) => classes.add(n)); },
+          remove(...names) { names.forEach((n) => classes.delete(n)); },
+          toggle(n, f) { if (f === undefined) { if (classes.has(n)) classes.delete(n); else classes.add(n); } else if (f) classes.add(n); else classes.delete(n); },
+          contains(n) { return classes.has(n); }
+        },
+        setAttribute(k, v) { if (k === 'id') this.id = v; },
+        getAttribute() { return null; },
+        addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+        dispatchEvent(ev) { (listeners.get(ev.type) || []).forEach((fn) => fn(ev)); },
+        click() { this.dispatchEvent({ type: 'click', target: this, preventDefault() {} }); },
+        focus() {},
+        async play() { throw new Error('autoplay blocked'); },
+        appendChild(c) { if (c && c.id) elementsById.set(c.id, c); return c; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        closest() { return null; },
+        getContext() {
+          if (canvasThrows) throw new Error('canvas boom');
+          return { drawImage() {}, getImageData() { return { data: new Uint8ClampedArray([90, 90, 90, 255]) }; } };
+        },
+        get innerHTML() { return _html; },
+        set innerHTML(val) {
+          _html = String(val || '');
+          const re = /\bid="([^"]+)"/g;
+          let m;
+          while ((m = re.exec(_html)) !== null) {
+            if (!elementsById.has(m[1])) makeEl('div', m[1]);
+          }
+        }
+      };
+      if (id) elementsById.set(id, el);
+      return el;
+    }
+
+    const docMock = {
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeEl('body', ''),
+      createElement(tag) { return makeEl(tag, ''); },
+      getElementById(id) { return elementsById.get(id) || null; },
+      addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+      dispatchDocEvent(type, ev) { (docListeners.get(type) || []).forEach((fn) => fn(ev)); }
+    };
+
+    let intervalFn = null;
+    let workerPostThrows = false;
+    let workerTermThrows = false;
+    let workerMode = 'double-reply';
+    let lastMockWorker = null;
+    class SweepMockWorker {
+      constructor() {
+        this.onmessage = null;
+        this.onerror = null;
+        lastMockWorker = this;
+      }
+      postMessage(msg) {
+        if (workerPostThrows) throw new Error('post fail');
+        if (msg && msg.type === 'init') {
+          setTimeout(() => {
+            if (workerMode === 'empty-onerror' && this.onerror) {
+              this.onerror({});
+            } else if (this.onmessage) {
+              if (workerMode === 'double-reply') {
+                this.onmessage({ data: null });
+                this.onmessage({ data: { type: 'ready', stage: '3a', nativeEan13: false } });
+                this.onmessage({ data: { type: 'ready', stage: '3a', nativeEan13: false } }); // settled guard
+              }
+            }
+          }, 0);
+        }
+      }
+      terminate() {
+        if (workerTermThrows) throw new Error('term fail');
+      }
+    }
+
+    const sweepCtx = {
+      console,
+      URL,
+      URLSearchParams,
+      Uint8Array,
+      Uint8ClampedArray,
+      Promise,
+      Object,
+      Array,
+      String,
+      Number,
+      Math,
+      Error,
+      setTimeout,
+      clearTimeout,
+      setInterval(fn) { intervalFn = fn; return 42; },
+      clearInterval() { intervalFn = null; },
+      document: docMock,
+      navigator: {
+        mediaDevices: {
+          async getUserMedia() {
+            return {
+              getTracks() { return [{ stop() { throw new Error('track stop'); } }]; }
+              // deliberately omit getVideoTracks to exercise L331-332
+            };
+          }
+        }
+      },
+      Worker: SweepMockWorker,
+      addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, []); winListeners.get(type).push(fn); },
+      removeEventListener() {}
+    };
+    sweepCtx.window = sweepCtx;
+    sweepCtx.self = sweepCtx;
+    sweepCtx.globalThis = sweepCtx;
+    sweepCtx.DiskCrate = {
+      scannerManager: {
+        detectCapabilities: scannerManagerMod.detectCapabilities,
+        createScannerManager: scannerManagerMod.createScannerManager,
+        formatBytes: scannerManagerMod.formatBytes
+      }
+    };
+    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), sweepCtx, { filename: UI_PATH });
+    const uiSweep = sweepCtx.DiskCrate.scannerUI;
+
+    let dlAllOk = false;
+    let dlPackOk = false;
+    let rejectWasm = false;
+    let mfThrows = true;
+    let readyFlag = false;
+    let activeMf = manifest;
+    const toasts = [];
+    const jumps = [];
+    const addedCodes = [];
+
+    const mockMgrSweep = {
+      async fetchManifest() { if (mfThrows) throw new Error('offline'); return activeMf; },
+      async getPackStatus() {
+        return {
+          ready: readyFlag,
+          requiredBytes: 54,
+          installedBytes: readyFlag ? 54 : 0,
+          packs: [{ id: 'engine-shell', title: 'Engine', description: 'd', stage: '3a', available: true, required: true, installed: readyFlag, cachedBytes: 54, totalBytes: 54 }]
+        };
+      },
+      async downloadAllAvailablePacks() { return dlAllOk ? { ok: true } : { ok: false, error: 'dl fail' }; },
+      async downloadPack() { return dlPackOk ? { ok: true } : { ok: false }; },
+      async deletePack() {},
+      async wipeAll({ onBeforeWipe }) { if (onBeforeWipe) onBeforeWipe(); },
+      async readCachedFileBytes() { if (rejectWasm) throw new Error('idb err'); return wasmBytes; }
+    };
+
+    try {
+      // A) fetchManifest rejects -> activeManifest=null -> Gate panel -> confirm recovers manifest when mfThrows cleared
+      await uiSweep.open({
+        manager: mockMgrSweep,
+        showToast: (m) => toasts.push(m),
+        onJumpToItem: (mode, id) => jumps.push([mode, id]),
+        openAddReleaseWithCode: (code) => addedCodes.push(code)
+      });
+      mfThrows = false;
+      elementsById.get('scannerConfirmDownloadBtn').click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Manager panel: PreDownload fail + ok, delegated pack click (dl fail, del engine-shell, bad target), Wipe
+      elementsById.get('scannerOpenManagerBtn').click();
+      elementsById.get('scannerPreDownloadAllBtn').click();
+      await new Promise((r) => setTimeout(r, 10));
+      dlAllOk = true;
+      elementsById.get('scannerPreDownloadAllBtn').click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      const pList = elementsById.get('scannerManagerPacksList');
+      pList.dispatchEvent({ type: 'click', target: { getAttribute: () => null } });
+      pList.dispatchEvent({ type: 'click', target: { getAttribute: (k) => (k === 'data-scanner-dl' ? 'engine-shell' : null) } });
+      await new Promise((r) => setTimeout(r, 10));
+      pList.dispatchEvent({ type: 'click', target: { getAttribute: (k) => (k === 'data-scanner-del' ? 'engine-shell' : null) } });
+      await new Promise((r) => setTimeout(r, 10));
+      elementsById.get('scannerWipeBtn').click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(toasts.some((t) => t.includes('dl fail') || t.includes('Pack download failed') || t.includes('Wiped')));
+
+      // ManualResult delegation: jump, add, and non-button target
+      const manRes = elementsById.get('scannerManualResult');
+      manRes.dispatchEvent({ type: 'click', target: {} });
+      manRes.dispatchEvent({
+        type: 'click',
+        target: {
+          getAttribute: (k) => (k === 'data-scanner-jump' ? 'hunt' : k === 'data-target-id' ? 'item-1' : null)
+        }
+      });
+      manRes.dispatchEvent({
+        type: 'click',
+        target: {
+          getAttribute: (k) => (k === 'data-scanner-add' ? '4547366000011' : null)
+        }
+      });
+      assert.equal(jumps.length, 1);
+      assert.equal(addedCodes.length, 1);
+
+      // B) Re-open into Viewfinder -> interval sampler (readyState=0, readyState=4, canvas throw) + lifecycle events
+      mfThrows = false;
+      readyFlag = true;
+      await uiSweep.open({ manager: mockMgrSweep, manifest });
+      await new Promise((r) => setTimeout(r, 20));
+      const vEl = elementsById.get('scannerVideo');
+      if (intervalFn) {
+        vEl.readyState = 0;
+        intervalFn();
+        vEl.readyState = 4;
+        intervalFn();
+        canvasThrows = true;
+        intervalFn();
+        canvasThrows = false;
+      }
+
+      // Trigger track.getCapabilities() throw & toggleTorch w/o applyConstraints
+      sweepCtx.navigator.mediaDevices.getUserMedia = async () => ({
+        getTracks() { return [{ stop() { throw new Error('track stop'); } }]; },
+        getVideoTracks() {
+          return [{
+            stop() { throw new Error('track stop'); },
+            getCapabilities() { throw new Error('caps fail'); }
+          }];
+        }
+      });
+      await elementsById.get('scannerStartCamBtn').click();
+      elementsById.get('scannerTorchBtn').click();
+
+      // Trigger Escape, visibilitychange=hidden, pagehide + teardown throw branches
+      docMock.dispatchDocEvent('keydown', { key: 'Escape' });
+      await uiSweep.open({ manager: mockMgrSweep, manifest });
+      docMock.visibilityState = 'hidden';
+      docMock.dispatchDocEvent('visibilitychange', {});
+      await uiSweep.open({ manager: mockMgrSweep, manifest });
+      throwVideoSrcObject = true;
+      workerPostThrows = true;
+      workerTermThrows = true;
+      (winListeners.get('pagehide') || []).forEach((fn) => fn());
+      throwVideoSrcObject = false;
+      workerPostThrows = false;
+      workerTermThrows = false;
+
+      // C) worker.onerror({}) ('Load error'), missing required pack, readCachedFileBytes reject (L244)
+      workerMode = 'empty-onerror';
+      await uiSweep.open({ manager: mockMgrSweep, manifest });
+      await new Promise((r) => setTimeout(r, 15));
+      uiSweep.close();
+
+      activeMf = { schemaVersion: 1, packs: [] };
+      await uiSweep.open({ manager: mockMgrSweep, manifest: activeMf });
+      uiSweep.close();
+
+      rejectWasm = true;
+      activeMf = manifest;
+      await uiSweep.open({ manager: mockMgrSweep, manifest });
+      rejectWasm = false;
+      assert.ok(lastMockWorker);
+    } finally {
+      uiSweep.close();
+      docMock.visibilityState = 'visible';
+    }
+  });
+
+  it('covers scanner-manager storage catch/null guards, detectCapabilities defaults, and scanner-ui download failure/caps branches', async () => {
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const wasmBytes = buildEngineShellWasmBytes();
+    const manifest = buildScannerManifest(wasmBytes);
+
+    assert.equal(scannerManagerMod.resolveScannerAssetsBaseUrl(''), './scanner-assets/v1/');
+    assert.equal(scannerManagerMod.resolveScannerAssetsBaseUrl(), './scanner-assets/v1/');
+
+    const emptyPathRes = scannerManagerMod.validateManifest({
+      schemaVersion: 1,
+      packs: [{ id: 'p', totalBytes: 10, files: [{ path: '', bytes: 10, sha256: 'a'.repeat(64) }] }]
+    });
+    assert.equal(emptyPathRes.valid, false);
+
+    const noArgCaps = await scannerManagerMod.detectCapabilities();
+    assert.equal(noArgCaps.getUserMedia, false);
+    const partialCaps = await scannerManagerMod.detectCapabilities({
+      navigator: {},
+      BarcodeDetector: { async getSupportedFormats() { return ['ean_13']; } }
+    });
+    assert.deepEqual(partialCaps, {
+      getUserMedia: false,
+      Worker: false,
+      WebAssembly: false,
+      caches: false,
+      nativeEan13: true
+    });
+
+    // cachesImpl null & missing .open + null fetch response + missing fetchImpl
+    const nullCacheMgr = scannerManagerMod.createScannerManager({
+      cachesImpl: null,
+      fetchImpl: null,
+      storage: makeMemoryStorage(),
+      cryptoImpl: crypto.webcrypto
+    });
+    const noOpenStatus = await nullCacheMgr.getPackStatus(manifest);
+    assert.equal(noOpenStatus.ready, false);
+    await assert.rejects(() => nullCacheMgr.fetchManifest(), /unavailable offline|Fetch/i);
+
+    const badCacheMgr = scannerManagerMod.createScannerManager({
+      cachesImpl: {},
+      fetchImpl: async () => null,
+      storage: makeMemoryStorage(),
+      cryptoImpl: crypto.webcrypto
+    });
+    const badCacheStatus = await badCacheMgr.getPackStatus(manifest);
+    assert.equal(badCacheStatus.ready, false);
+    await assert.rejects(() => badCacheMgr.fetchManifest(), /HTTP error|Manifest/i);
+
+    // Default createScannerManager() + sha256Hex() + resolveAssetUrl('') + validateManifest URL catch
+    const defaultMgr = scannerManagerMod.createScannerManager();
+    assert.equal(defaultMgr.resolveAssetUrl(''), './scanner-assets/v1/');
+    assert.equal((await scannerManagerMod.sha256Hex(new Uint8Array([1, 2, 3]).buffer)).length, 64);
+    assert.equal(scannerManagerMod.resolveScannerAssetsBaseUrl('?scannerAssets=http://[bad'), './scanner-assets/v1/');
+    scannerManagerMod.validateManifest({
+      schemaVersion: 1,
+      packs: [{ id: 'p', totalBytes: 1, url: 'http://[bad', files: [{ path: 'a.wasm', bytes: 1, sha256: 'a'.repeat(64) }] }]
+    });
+
+    // Download/pack edge forms: 2-arg downloadPack, 1-arg/0-arg downloadAllAvailablePacks, lastManifest deletePack, zero-byte pack without version/contentType, caches without .has, missing ResponseCtor
+    const zeroBytesBuf = new ArrayBuffer(0);
+    const zeroSha = await scannerManagerMod.sha256Hex(zeroBytesBuf, crypto.webcrypto);
+    const minManifest = {
+      schemaVersion: 1,
+      packs: [
+        { id: 'min-pack', totalBytes: 0, files: [{ path: 'empty.bin', bytes: 0, sha256: zeroSha }] },
+        { id: 'req-0', required: true, available: true, totalBytes: 0, files: [{ path: 'req.bin', bytes: 0, sha256: zeroSha }] }
+      ]
+    };
+    const noHasBuckets = makeMockCacheStorage();
+    const cachesWithoutHas = { open: noHasBuckets.open.bind(noHasBuckets) };
+    const minStorage = makeMemoryStorage();
+    const minMgr = scannerManagerMod.createScannerManager({
+      cachesImpl: cachesWithoutHas,
+      storage: minStorage,
+      cryptoImpl: crypto.webcrypto,
+      fetchImpl: async (u) => {
+        if (String(u).endsWith('manifest.json')) {
+          return { ok: true, status: 200, async json() { return minManifest; } };
+        }
+        return { ok: true, status: 200, async arrayBuffer() { return zeroBytesBuf.slice(0); } };
+      }
+    });
+    assert.equal((await minMgr.downloadPack('missing')).ok, false);
+    assert.equal((await minMgr.getPackStatus(minManifest)).ready, false);
+    await minMgr.fetchManifest();
+    assert.equal((await minMgr.downloadAllAvailablePacks()).ok, true);
+    assert.equal((await minMgr.downloadAllAvailablePacks(() => {})).ok, true);
+    assert.equal((await minMgr.downloadPack('min-pack', () => {})).ok, true);
+    assert.equal((await minMgr.getPackStatus(minManifest)).ready, true);
+    assert.equal((await minMgr.deletePack('min-pack')).ok, true);
+
+    // ResponseCtor unavailable in VM
+    const mgrCode = fs.readFileSync(MANAGER_PATH, 'utf8');
+    const noRespWin = { caches: makeMockCacheStorage(), crypto: crypto.webcrypto };
+    noRespWin.window = noRespWin;
+    noRespWin.self = noRespWin;
+    noRespWin.globalThis = noRespWin;
+    noRespWin.URL = URL;
+    noRespWin.URLSearchParams = URLSearchParams;
+    vm.runInNewContext(mgrCode, noRespWin, { filename: MANAGER_PATH });
+    const noRespMgr = noRespWin.DiskCrate.scannerManager.createScannerManager({
+      ResponseCtor: undefined,
+      cachesImpl: makeMockCacheStorage(),
+      cryptoImpl: crypto.webcrypto,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() { return wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength); }
+      })
+    });
+    const noRespDl = await noRespMgr.downloadPack('engine-shell', manifest);
+    assert.equal(noRespDl.ok, false);
+    assert.match(noRespDl.error, /Response/);
+
+    // Throwing root.localStorage (L226 catch) + throwing opts.storage (writeMetaState L297 catch)
+    const throwingLs = {
+      getItem() { return '{corrupt'; },
+      setItem() { throw new Error('quota exceeded'); },
+      removeItem() { throw new Error('remove err'); }
+    };
+    const throwWin = { localStorage: throwingLs, caches: makeMockCacheStorage(), crypto: crypto.webcrypto };
+    throwWin.window = throwWin;
+    throwWin.self = throwWin;
+    throwWin.globalThis = throwWin;
+    throwWin.Response = Response;
+    throwWin.URL = URL;
+    throwWin.URLSearchParams = URLSearchParams;
+    vm.runInNewContext(mgrCode, throwWin, { filename: MANAGER_PATH });
+    const fetchGoodWasm = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      async arrayBuffer() {
+        return wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength);
+      }
+    });
+    const rootLsMgr = throwWin.DiskCrate.scannerManager.createScannerManager({
+      cachesImpl: makeMockCacheStorage(),
+      cryptoImpl: crypto.webcrypto,
+      fetchImpl: fetchGoodWasm
+    });
+    assert.equal((await rootLsMgr.downloadAllAvailablePacks(manifest)).ok, true);
+    assert.equal((await rootLsMgr.wipeAll()).ok, true);
+
+    const optStorageMgr = throwWin.DiskCrate.scannerManager.createScannerManager({
+      storage: throwingLs,
+      cachesImpl: makeMockCacheStorage(),
+      cryptoImpl: crypto.webcrypto,
+      fetchImpl: fetchGoodWasm
+    });
+    assert.equal((await optStorageMgr.downloadAllAvailablePacks(manifest)).ok, true);
+
+    // scanner-ui.js: downloadAllAvailablePacks { ok: false } w/o .error, capsText, missing manager, no reqPack, torch toggle, empty escHtml, closest(null)
+    const uiCode = fs.readFileSync(UI_PATH, 'utf8');
+    const elements = new Map();
+    function makeEl(id) {
+      const classes = new Set();
+      const listeners = new Map();
+      return {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        style: {},
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          toggle(c, force) {
+            if (force === undefined) {
+              if (classes.has(c)) classes.delete(c); else classes.add(c);
+            } else if (force) classes.add(c); else classes.delete(c);
+          },
+          contains(c) { return classes.has(c); }
+        },
+        setAttribute() {},
+        focus() {},
+        querySelectorAll() { return []; },
+        closest() { return null; },
+        addEventListener(ev, fn) { listeners.set(ev, fn); },
+        async trigger(ev, evObj) {
+          const fn = listeners.get(ev);
+          if (fn) return await fn(Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, evObj || {}));
+        }
+      };
+    }
+    [
+      'scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+      'scannerGateSizeText', 'scannerGateError', 'scannerConfirmDownloadBtn', 'scannerOpenManagerBtn',
+      'scannerCancelGateBtn', 'scannerViewManagerBtn', 'closeScannerModalBtn', 'scannerPackList',
+      'scannerStorageFooter', 'scannerCapsText', 'scannerVideo', 'scannerCanvas', 'scannerHudStatus',
+      'scannerFrameCounter', 'scannerCamError', 'scannerManualInput', 'scannerManualResult',
+      'scannerManualGoBtn', 'scannerTorchBtn', 'scannerCancelCameraBtn', 'scannerWipeBtn'
+    ].forEach((id) => elements.set(id, makeEl(id)));
+
+    const emptyMgrBox = {
+      DiskCrate: {},
+      document: {
+        visibilityState: 'visible',
+        body: { appendChild() {} },
+        createElement(tag) { return makeEl(tag); },
+        getElementById(id) { return elements.get(id) || null; },
+        addEventListener() {}
+      },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    };
+    emptyMgrBox.window = emptyMgrBox;
+    emptyMgrBox.self = emptyMgrBox;
+    emptyMgrBox.globalThis = emptyMgrBox;
+    vm.runInNewContext(uiCode, emptyMgrBox, { filename: UI_PATH });
+    const uiNoMgr = emptyMgrBox.DiskCrate.scannerUI;
+    await assert.rejects(() => uiNoMgr.open(), /scanner-manager\.js must load/);
+
+    const uiSandbox = {
+      DiskCrate: { scannerManager: scannerManagerMod },
+      document: {
+        visibilityState: 'visible',
+        body: { appendChild() {} },
+        createElement(tag) { return makeEl(tag); },
+        getElementById(id) { return elements.get(id) || null; },
+        addEventListener() {}
+      },
+      setInterval: () => 1,
+      clearInterval: () => {}
+    };
+    uiSandbox.window = uiSandbox;
+    uiSandbox.self = uiSandbox;
+    uiSandbox.globalThis = uiSandbox;
+    vm.runInNewContext(uiCode, uiSandbox, { filename: UI_PATH });
+    const ui = uiSandbox.DiskCrate.scannerUI;
+    try {
+      await ui.open({
+        globalObj: {
+          navigator: {},
+          BarcodeDetector: { async getSupportedFormats() { return ['ean_13']; } }
+        },
+        navigatorImpl: {
+          mediaDevices: {
+            async getUserMedia() {
+              const track = {
+                getCapabilities: () => ({ torch: true }),
+                applyConstraints: async () => {},
+                stop() {}
+              };
+              return {
+                getTracks: () => [track],
+                getVideoTracks: () => [track]
+              };
+            }
+          }
+        },
+        lookupCodeLocally: () => ({
+          status: 'owned',
+          owned: { id: '', artist: '', title: '', catNo: '' }
+        }),
+        manager: {
+          async fetchManifest() { return { schemaVersion: 1, packs: [] }; },
+          async getPackStatus() {
+            return {
+              ready: true,
+              hasRequired: false,
+              installedBytes: 0,
+              packs: [{ id: manifest.packs[0].id, label: 'Core', required: true, available: true, installed: false, totalBytes: 100 }]
+            };
+          },
+          async downloadAllAvailablePacks() { return { ok: false }; }
+        }
+      });
+      await elements.get('scannerTorchBtn').trigger('click');
+      assert.equal(elements.get('scannerTorchBtn').textContent, 'Torch: On');
+      await elements.get('scannerTorchBtn').trigger('click');
+      assert.equal(elements.get('scannerTorchBtn').textContent, 'Torch: Off');
+
+      elements.get('scannerManualInput').value = 'CAT-1';
+      await elements.get('scannerManualGoBtn').trigger('click');
+      await elements.get('scannerPackList').trigger('click', { target: { closest: () => null } });
+
+      await elements.get('scannerConfirmDownloadBtn').trigger('click');
+      assert.equal(elements.get('scannerGateError').textContent, 'Download failed');
+
+      await elements.get('scannerViewManagerBtn').trigger('click');
+      await new Promise((r) => setTimeout(r, 5));
+      assert.ok(elements.get('scannerCapsText').textContent.includes('Unavailable'));
+      assert.ok(elements.get('scannerCapsText').textContent.includes('Yes (0 MB)'));
+      assert.ok(elements.get('scannerCapsText').textContent.includes('Unsupported'));
+    } finally {
+      ui.close();
+    }
+
+    // js/scanner-worker.js: bare WebAssembly instance, string throw in onmessage, empty luma buffer
+    assert.equal(scannerWorkerMod.computeMeanLuma(new Uint8Array(0)), 128);
+    const workerReplies2 = [];
+    let throwStringInInit = false;
+    const bareWasmScope = {
+      postMessage(msg) { workerReplies2.push(msg); },
+      Uint8Array,
+      ArrayBuffer,
+      Date,
+      Math,
+      Number,
+      Promise,
+      WebAssembly: {
+        async instantiate() {
+          if (throwStringInInit) throw 'plain-string-error';
+          return { exports: { ping: () => 301, version: () => 1 } };
+        }
+      }
+    };
+    bareWasmScope.self = bareWasmScope;
+    const workerFilePath2 = path.join(__dirname, '..', 'js', 'scanner-worker.js');
+    vm.runInNewContext(fs.readFileSync(workerFilePath2, 'utf8'), bareWasmScope, { filename: workerFilePath2 });
+    bareWasmScope.onmessage({ data: { type: 'init', wasmBytes: wasmBytes } });
+    await new Promise((r) => setTimeout(r, 15));
+    throwStringInInit = true;
+    bareWasmScope.onmessage({ data: { type: 'init', wasmBytes: wasmBytes } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(workerReplies2.some((r) => r.type === 'ready' && r.ping === 301));
+    assert.ok(workerReplies2.some((r) => r.type === 'error' && r.error === 'plain-string-error'));
+
+    // scripts/fetch-scanner-assets.mjs: outDir required, unsafe tar entries (/abs.wasm, ../bad), and isSafeRelativeAssetPath via manifest paths
+    const zlib = require('node:zlib');
+    const {
+      runCli: runFetchCliUnsafe,
+      verifyManifestFilesOnDisk,
+      fetchAndVerifyScannerAssets
+    } = await import('../scripts/fetch-scanner-assets.mjs');
+    await assert.rejects(() => fetchAndVerifyScannerAssets(), /outDir is required/);
+    function makeTarGzWithEntry(entryName) {
+      const hdr = Buffer.alloc(512, 0);
+      hdr.write(entryName, 0, Math.min(entryName.length, 100), 'utf8');
+      hdr.write('0000644\0', 100, 'ascii');
+      hdr.write('0000000\0', 108, 'ascii');
+      hdr.write('0000000\0', 116, 'ascii');
+      hdr.write('00000000000\0', 124, 'ascii');
+      hdr.write('00000000000\0', 136, 'ascii');
+      hdr.fill(0x20, 148, 156);
+      hdr.write('0', 156, 'ascii');
+      hdr.write('ustar\0', 257, 'ascii');
+      hdr.write('00', 263, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += hdr[i];
+      hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+      return zlib.gzipSync(Buffer.concat([hdr, Buffer.alloc(1024, 0)]));
+    }
+    const unsafeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'disk-crate-unsafe-tar-'));
+    try {
+      for (const badName of ['/abs.wasm', '../bad']) {
+        const tarPath = path.join(unsafeTmp, 'bad.tar.gz');
+        const outDir = path.join(unsafeTmp, 'out');
+        fs.writeFileSync(tarPath, makeTarGzWithEntry(badName));
+        const sha = crypto.createHash('sha256').update(fs.readFileSync(tarPath)).digest('hex');
+        await assert.rejects(
+          () => runFetchCliUnsafe(['--file', tarPath, '--out', outDir, '--sha256', sha]),
+          /Unsafe archive member path/
+        );
+      }
+      for (const badManifestPath of ['', '/abs.wasm', 'http://x/y']) {
+        fs.writeFileSync(path.join(unsafeTmp, 'manifest.json'), JSON.stringify({
+          schemaVersion: 1,
+          packs: [{ id: 'p', available: true, files: [{ path: badManifestPath, sha256: 'a'.repeat(64), bytes: 1 }] }]
+        }));
+        assert.throws(() => verifyManifestFilesOnDisk(unsafeTmp), /Unsafe manifest file path/);
+      }
+    } finally {
+      fs.rmSync(unsafeTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('covers remaining js/scanner-manager.js and js/scanner-ui.js fallback branches cleanly', async () => {
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const wasmBytes = buildEngineShellWasmBytes();
+    const manifest = buildScannerManifest(wasmBytes);
+
+    // scanner-manager: blank baseUrl -> DEFAULT_BASE_URL (L17-18), empty packId (L436), pack without files (L466), downloadAllAvailablePacks w/o prior fetchManifest (L568), storage meta w/o .packs (L539), cachesImpl: null deletePack (L301), VM mem storage missing key (L235)
+    const blankBaseMgr = scannerManagerMod.createScannerManager({
+      baseUrl: '   ',
+      cachesImpl: null,
+      storage: { getItem: () => '{"schemaVersion":1}', setItem() {}, removeItem() {} },
+      fetchImpl: async (u) => {
+        if (String(u).endsWith('manifest.json')) return { ok: true, status: 200, async json() { return manifest; } };
+        return { ok: true, status: 200, async arrayBuffer() { return wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength); } };
+      },
+      cryptoImpl: crypto.webcrypto
+    });
+    assert.equal(blankBaseMgr.resolveAssetUrl('a.wasm'), './scanner-assets/v1/a.wasm');
+    assert.equal((await blankBaseMgr.downloadPack('', manifest)).ok, false);
+    assert.equal((await blankBaseMgr.downloadPack({ id: 'nofiles', available: true }, manifest)).ok, false);
+    assert.equal((await blankBaseMgr.deletePack('engine-shell', manifest)).ok, true);
+
+    const noPriorCacheMgr = scannerManagerMod.createScannerManager({
+      cachesImpl: makeMockCacheStorage(),
+      storage: { getItem: () => '{"schemaVersion":1}', setItem() {}, removeItem() {} },
+      fetchImpl: async (u) => {
+        if (String(u).endsWith('manifest.json')) return { ok: true, status: 200, async json() { return manifest; } };
+        return { ok: true, status: 200, headers: { get: () => null }, async arrayBuffer() { return wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength); } };
+      },
+      cryptoImpl: crypto.webcrypto
+    });
+    assert.equal((await noPriorCacheMgr.downloadAllAvailablePacks()).ok, true);
+
+    // VM mem storage missing key (no root.localStorage)
+    const mgrCode = fs.readFileSync(MANAGER_PATH, 'utf8');
+    const memBox = { caches: makeMockCacheStorage(), crypto: crypto.webcrypto, URL, URLSearchParams, Response };
+    memBox.window = memBox;
+    vm.runInNewContext(mgrCode, memBox, { filename: MANAGER_PATH });
+    const memMgr = memBox.DiskCrate.scannerManager.createScannerManager({
+      cachesImpl: memBox.caches,
+      cryptoImpl: crypto.webcrypto
+    });
+    assert.equal((await memMgr.getPackStatus(manifest)).ready, false);
+
+    // scanner-ui: CommonJS require (L810), closed interval callback (L260), track.getCapabilities()->null (L345), stop() throwing (L325), null scannerManualInput (L413), target w/o getAttribute (L651)
+    const uiCommon = require('../js/scanner-ui.js');
+    assert.equal(typeof uiCommon.open, 'function');
+
+    let capturedTick = null;
+    const uiCode = fs.readFileSync(UI_PATH, 'utf8');
+    const els = new Map();
+    function mkEl(id) {
+      const classes = new Set();
+      const listeners = new Map();
+      return {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        style: {},
+        classList: {
+          add(c) { classes.add(c); },
+          remove(c) { classes.delete(c); },
+          toggle(c, f) { if (f === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+          contains(c) { return classes.has(c); }
+        },
+        setAttribute() {},
+        focus() {},
+        querySelectorAll() { return []; },
+        closest() { return this; },
+        addEventListener(ev, fn) { listeners.set(ev, fn); },
+        async trigger(ev, evObj) {
+          const fn = listeners.get(ev);
+          if (fn) return await fn(Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, evObj || {}));
+        }
+      };
+    }
+    [
+      'scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+      'scannerGateSizeText', 'scannerGateError', 'scannerConfirmDownloadBtn', 'scannerOpenManagerBtn',
+      'scannerCancelGateBtn', 'scannerViewManagerBtn', 'closeScannerModalBtn', 'scannerPackList',
+      'scannerStorageFooter', 'scannerCapsText', 'scannerVideo', 'scannerCanvas', 'scannerHudStatus',
+      'scannerFrameCounter', 'scannerCamError', 'scannerManualResult',
+      'scannerManualGoBtn', 'scannerTorchBtn', 'scannerCancelCameraBtn', 'scannerWipeBtn'
+    ].forEach((id) => els.set(id, mkEl(id))); // notice scannerManualInput intentionally omitted -> L413!
+
+    const box = {
+      DiskCrate: { scannerManager: scannerManagerMod },
+      document: {
+        visibilityState: 'visible',
+        body: { appendChild() {} },
+        createElement(t) { return mkEl(t); },
+        getElementById(id) { return els.get(id) || null; },
+        addEventListener() {}
+      },
+      setInterval: (fn) => { capturedTick = fn; return 1; },
+      clearInterval: () => {}
+    };
+    box.window = box;
+    box.self = box;
+    box.globalThis = box;
+    vm.runInNewContext(uiCode, box, { filename: UI_PATH });
+    const ui2 = box.DiskCrate.scannerUI;
+    try {
+      await ui2.open({
+        navigatorImpl: {
+          mediaDevices: {
+            async getUserMedia() {
+              const t = { getCapabilities: () => null, stop() { throw new Error('stop err'); } };
+              return { getTracks: () => [t], getVideoTracks: () => [t] };
+            }
+          }
+        },
+        manager: {
+          async fetchManifest() { return { schemaVersion: 1, packs: [] }; },
+          async getPackStatus() { return { ready: true, installedBytes: 0, packs: [] }; }
+        }
+      });
+      await els.get('scannerManualGoBtn').trigger('click'); // scannerManualInput is null -> L413
+      await els.get('scannerPackList').trigger('click', { target: { closest: () => ({}) } }); // target w/o getAttribute -> L651
+    } finally {
+      ui2.close(); // track.stop() throws -> L325
+    }
+    if (capturedTick) capturedTick(); // invokes tick when !isOpen -> L260
+  });
 });

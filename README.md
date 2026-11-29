@@ -100,11 +100,11 @@ Optional per-user cloud sync is deployed live using the architecture in [`docs/C
 
 ## Running Tests
 
-Requires Node.js `22.5+` (uses built-in `node:test` and `node:sqlite`, zero npm dependencies):
+Requires Node.js `22.8+` (uses built-in `node:test` and `node:sqlite`, zero npm dependencies):
 
 ```sh
 # Core unit, integration, and full-stack system tests
-node --test --experimental-test-coverage --test-coverage-lines=95 test/*.test.js
+node --test --experimental-test-coverage --test-coverage-exclude="test/**" --test-coverage-lines=95 --test-coverage-branches=95 --test-coverage-functions=95 test/*.test.js
 
 # Live deployment HTTP/CORS/OAuth smoke checks (Pages + Worker)
 node --test scripts/smoke-live.mjs
