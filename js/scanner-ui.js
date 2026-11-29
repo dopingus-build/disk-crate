@@ -45,6 +45,7 @@
     let lastHudLookupToken = 0;
     let lastHudLookupState = 'idle';
     let lastResolvedCandidates = [];
+    let lastHudMatchSnapshot = null;
     let reticleFlashTimer = null;
     let batchDefaultsOpen = false;
     const onlineLookupCache = new Map();
@@ -832,40 +833,63 @@
       return { status: 'unknown', code: String(rawCode || '') };
     }
 
-    function resolveThumbUrl(targetMode, itemId, cand) {
+    function resolveThumbInfo(targetMode, itemId, cand, itemRecord, opts) {
+      if (opts && opts.skipCoverHydrate) {
+        return { url: opts.resolvedCoverUrl ? String(opts.resolvedCoverUrl) : '', isGuessedMbid: false };
+      }
       if (targetMode && itemId && typeof currentContext.getLocalCoverUrl === 'function') {
         const localUrl = currentContext.getLocalCoverUrl(targetMode, itemId);
-        if (localUrl) return localUrl;
+        if (localUrl) return { url: localUrl, isGuessedMbid: false };
       }
-      if (cand && cand.coverUrl) return String(cand.coverUrl);
+      if (cand && cand.coverUrl) {
+        return { url: String(cand.coverUrl), isGuessedMbid: false };
+      }
       if (cand && cand.mbid) {
-        return 'https://coverartarchive.org/release/' + encodeURIComponent(String(cand.mbid)) + '/front-500';
+        return {
+          url: 'https://coverartarchive.org/release/' + encodeURIComponent(String(cand.mbid)) + '/front-500',
+          isGuessedMbid: Boolean(targetMode && itemId)
+        };
       }
-      return '';
+      if (itemRecord && itemRecord.mbid) {
+        return {
+          url: 'https://coverartarchive.org/release/' + encodeURIComponent(String(itemRecord.mbid)) + '/front-500',
+          isGuessedMbid: Boolean(targetMode && itemId)
+        };
+      }
+      return { url: '', isGuessedMbid: false };
     }
 
-    function buildThumbHtml(thumbUrl, altText) {
+    function buildLoadingThumbInnerHtml() {
+      return (
+        '<span class="scanner-spin-ring"></span>' +
+        '<svg class="scanner-spin-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">' +
+          '<circle cx="12" cy="12" r="9" />' +
+          '<circle cx="12" cy="12" r="2.6" />' +
+          '<path d="M12 3a9 9 0 0 1 6.36 2.64" stroke-linecap="round" />' +
+        '</svg>'
+      );
+    }
+
+    function buildThumbHtml(thumbUrl, altText, thumbOpts) {
+      const opts = thumbOpts || {};
       if (thumbUrl) {
+        const fbAttrs = opts.fallbackMode && opts.fallbackId
+          ? ' data-cover-fallback-mode="' + escHtml(opts.fallbackMode) + '" data-cover-fallback-id="' + escHtml(opts.fallbackId) + '"'
+          : '';
         return (
-          '<div class="scanner-thumb">' +
-            '<img src="' + escHtml(thumbUrl) + '" alt="' + escHtml(altText || 'Cover art') + '" loading="lazy" />' +
+          '<div class="scanner-thumb" data-scanner-thumb="1">' +
+            '<img src="' + escHtml(thumbUrl) + '" alt="' + escHtml(altText || 'Cover art') + '" loading="lazy"' + fbAttrs + ' />' +
           '</div>'
         );
       }
-      return '<div class="scanner-thumb" aria-hidden="true"><span>💿</span></div>';
+      if (opts.pendingCover) {
+        return '<div class="scanner-thumb scanner-thumb--loading" data-scanner-thumb="1" aria-hidden="true">' + buildLoadingThumbInnerHtml() + '</div>';
+      }
+      return '<div class="scanner-thumb" data-scanner-thumb="1" aria-hidden="true"><span>💿</span></div>';
     }
 
     function buildLoadingThumbHtml() {
-      return (
-        '<div class="scanner-thumb scanner-thumb--loading" aria-hidden="true">' +
-          '<span class="scanner-spin-ring"></span>' +
-          '<svg class="scanner-spin-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">' +
-            '<circle cx="12" cy="12" r="9" />' +
-            '<circle cx="12" cy="12" r="2.6" />' +
-            '<path d="M12 3a9 9 0 0 1 6.36 2.64" stroke-linecap="round" />' +
-          '</svg>' +
-        '</div>'
-      );
+      return '<div class="scanner-thumb scanner-thumb--loading" aria-hidden="true">' + buildLoadingThumbInnerHtml() + '</div>';
     }
 
     function clearHudResult() {
@@ -873,6 +897,7 @@
       lastHudCode = '';
       lastHudLookupState = 'idle';
       lastResolvedCandidates = [];
+      lastHudMatchSnapshot = null;
       setCodePill('');
       setReticleState('idle');
       if (scanCooldown && typeof scanCooldown.clear === 'function') {
@@ -898,9 +923,15 @@
         : '';
 
       if (match.status === 'owned' && match.owned) {
+        const ownedThumbInfo = resolveThumbInfo('owned', match.owned.id, cand, match.owned, options);
         const ownedThumb = buildThumbHtml(
-          resolveThumbUrl('owned', match.owned.id, cand),
-          match.owned.artist + ' — ' + match.owned.title
+          ownedThumbInfo.url,
+          match.owned.artist + ' — ' + match.owned.title,
+          {
+            pendingCover: !ownedThumbInfo.url && Boolean(options.canHydrateCover),
+            fallbackMode: ownedThumbInfo.isGuessedMbid ? 'owned' : '',
+            fallbackId: ownedThumbInfo.isGuessedMbid ? match.owned.id : ''
+          }
         );
         return (
           '<div class="scanner-hero-card scanner-hero-card--owned">' +
@@ -923,9 +954,15 @@
       }
 
       if (match.status === 'hunt' && match.hunt) {
+        const huntThumbInfo = resolveThumbInfo('hunt', match.hunt.id, cand, match.hunt, options);
         const huntThumb = buildThumbHtml(
-          resolveThumbUrl('hunt', match.hunt.id, cand),
-          match.hunt.artist + ' — ' + match.hunt.title
+          huntThumbInfo.url,
+          match.hunt.artist + ' — ' + match.hunt.title,
+          {
+            pendingCover: !huntThumbInfo.url && Boolean(options.canHydrateCover),
+            fallbackMode: huntThumbInfo.isGuessedMbid ? 'hunt' : '',
+            fallbackId: huntThumbInfo.isGuessedMbid ? match.hunt.id : ''
+          }
         );
         const acquireBtn = match.acquired
           ? ''
@@ -981,8 +1018,9 @@
 
       if (cand) {
         const idx = options.candIdx || 0;
+        const candThumbInfo = resolveThumbInfo('', '', cand, null, options);
         const candThumb = buildThumbHtml(
-          resolveThumbUrl('', '', cand),
+          candThumbInfo.url,
           (cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)
         );
         const trCount = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
@@ -1041,6 +1079,42 @@
       );
     }
 
+    function hydrateMatchedCoverAsync(targetMode, itemId, token, codeSnapshot) {
+      if (!targetMode || !itemId || typeof currentContext.resolveLocalCover !== 'function' || !isNavigatorOnline()) return;
+      function applyResolvedCover(resolvedUrl) {
+        if (token !== lastHudLookupToken || lastHudCode !== codeSnapshot) return;
+        const primaryEl = getEl('scannerHudPrimaryCard');
+        const resultEl = getEl('scannerManualResult');
+        const thumbEl =
+          (primaryEl && typeof primaryEl.querySelector === 'function' ? primaryEl.querySelector('[data-scanner-thumb]') : null) ||
+          (resultEl && typeof resultEl.querySelector === 'function' ? resultEl.querySelector('[data-scanner-thumb]') : null);
+        if (thumbEl) {
+          thumbEl.className = 'scanner-thumb';
+          thumbEl.innerHTML = resolvedUrl
+            ? '<img src="' + escHtml(resolvedUrl) + '" alt="Cover art" loading="lazy" />'
+            : '<span>💿</span>';
+          return;
+        }
+        if (lastHudMatchSnapshot && primaryEl) {
+          const snap = lastHudMatchSnapshot;
+          const updatedHtml = buildMatchCardHtml(snap.norm, snap.match, snap.viaLabel, snap.cand, {
+            candIdx: snap.candIdx,
+            skipCoverHydrate: true,
+            resolvedCoverUrl: resolvedUrl || ''
+          });
+          primaryEl.innerHTML = updatedHtml;
+        }
+      }
+      Promise.resolve()
+        .then(function () { return currentContext.resolveLocalCover(targetMode, itemId); })
+        .then(function (resolvedUrl) {
+          applyResolvedCover(resolvedUrl ? String(resolvedUrl) : '');
+        })
+        .catch(function () {
+          applyResolvedCover('');
+        });
+    }
+
     function renderOnlineCandidatesIntoHud(code, candidates, token) {
       if (token !== lastHudLookupToken || lastHudCode !== code) return;
       lastHudLookupState = 'resolved';
@@ -1055,20 +1129,29 @@
 
       const norm = normalizeCode(code);
       const primaryEl = getEl('scannerHudPrimaryCard');
+      const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
       if (firstLocalIdx >= 0) {
         const hit = candMatches[firstLocalIdx];
-        setReticleState(hit.localCheck.status, 1200);
+        const viaLabel = hit.localCheck.matchedVia || hit.cand.catNo || '';
+        const mode = hit.localCheck.status;
+        const rec = hit.localCheck.owned || hit.localCheck.hunt;
+        setReticleState(mode, 1200);
+        lastHudMatchSnapshot = { norm: norm, match: hit.localCheck, viaLabel: viaLabel, cand: hit.cand, candIdx: firstLocalIdx };
         if (primaryEl) {
           primaryEl.innerHTML = buildMatchCardHtml(
             norm,
             hit.localCheck,
-            hit.localCheck.matchedVia || hit.cand.catNo || '',
+            viaLabel,
             hit.cand,
-            { candIdx: firstLocalIdx }
+            { candIdx: firstLocalIdx, canHydrateCover: canHydrateCover }
           );
+        }
+        if (rec && rec.id && canHydrateCover && !resolveThumbInfo(mode, rec.id, hit.cand, rec).url) {
+          hydrateMatchedCoverAsync(mode, rec.id, token, code);
         }
       } else if (candMatches.length > 0) {
         setReticleState('new', 1200);
+        lastHudMatchSnapshot = { norm: norm, match: { status: 'unknown', code: norm.code }, viaLabel: '', cand: candMatches[0].cand, candIdx: 0 };
         if (primaryEl) {
           primaryEl.innerHTML = buildMatchCardHtml(
             norm,
@@ -1080,6 +1163,7 @@
         }
       } else {
         setReticleState('new', 1200);
+        lastHudMatchSnapshot = { norm: norm, match: { status: 'unknown', code: norm.code }, viaLabel: '', cand: null, candIdx: null };
         if (primaryEl) {
           primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, {});
         }
@@ -1164,7 +1248,12 @@
         setReticleState(loadingOnline ? 'loading' : 'new', loadingOnline ? 0 : 1200);
       }
 
-      const primaryHtml = buildMatchCardHtml(norm, match, match.matchedVia, null, { loadingOnline: !!loadingOnline });
+      const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
+      lastHudMatchSnapshot = { norm: norm, match: match, viaLabel: match.matchedVia || '', cand: null, candIdx: null };
+      const primaryHtml = buildMatchCardHtml(norm, match, match.matchedVia, null, {
+        loadingOnline: !!loadingOnline,
+        canHydrateCover: canHydrateCover
+      });
       resultEl.innerHTML =
         '<div id="scannerHudPrimaryCard">' +
           primaryHtml +
@@ -1176,6 +1265,12 @@
       const primaryEl = getEl('scannerHudPrimaryCard');
       if (primaryEl && !(typeof resultEl.contains === 'function' && resultEl.contains(primaryEl))) {
         primaryEl.innerHTML = primaryHtml;
+      }
+      if ((match.status === 'owned' && match.owned) || (match.status === 'hunt' && match.hunt)) {
+        const matchedRec = match.owned || match.hunt;
+        if (matchedRec && matchedRec.id && canHydrateCover && !resolveThumbInfo(match.status, matchedRec.id, null, matchedRec).url) {
+          hydrateMatchedCoverAsync(match.status, matchedRec.id, lastHudLookupToken, norm.code);
+        }
       }
     }
 
@@ -1191,9 +1286,18 @@
         if (match.status === 'owned' || match.status === 'hunt') {
           const primaryEl = getEl('scannerHudPrimaryCard');
           const firstCand = lastResolvedCandidates[0];
+          const rec = match.owned || match.hunt;
+          const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
+          lastHudMatchSnapshot = { norm: norm, match: match, viaLabel: match.matchedVia || '', cand: firstCand, candIdx: 0 };
           if (primaryEl) {
             setReticleState(match.status, 1200);
-            primaryEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia, firstCand, { candIdx: 0 });
+            primaryEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia, firstCand, {
+              candIdx: 0,
+              canHydrateCover: canHydrateCover
+            });
+          }
+          if (rec && rec.id && canHydrateCover && !resolveThumbInfo(match.status, rec.id, firstCand, rec).url) {
+            hydrateMatchedCoverAsync(match.status, rec.id, lastHudLookupToken, code);
           }
         }
         return;
@@ -1667,9 +1771,16 @@
       if (manualResult) {
         manualResult.addEventListener('error', function (e) {
           const img = e && e.target;
-          if (img && img.tagName === 'IMG' && img.parentNode) {
-            img.parentNode.innerHTML = '<span>💿</span>';
+          if (!img || img.tagName !== 'IMG' || !img.parentNode) return;
+          const fbMode = typeof img.getAttribute === 'function' ? img.getAttribute('data-cover-fallback-mode') : '';
+          const fbId = typeof img.getAttribute === 'function' ? img.getAttribute('data-cover-fallback-id') : '';
+          if (fbMode && fbId && typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline()) {
+            img.parentNode.className = 'scanner-thumb scanner-thumb--loading';
+            img.parentNode.innerHTML = buildLoadingThumbInnerHtml();
+            hydrateMatchedCoverAsync(fbMode, fbId, lastHudLookupToken, lastHudCode);
+            return;
           }
+          img.parentNode.innerHTML = '<span>💿</span>';
         }, true);
 
         manualResult.addEventListener('click', async function (e) {

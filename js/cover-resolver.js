@@ -95,6 +95,21 @@
 
     const variants = [];
     const seen = new Set();
+    const directMbid = item && typeof item.mbid === 'string' ? item.mbid.trim() : '';
+    if (directMbid) {
+      const directCaaUrl = 'https://coverartarchive.org/release/' + encodeURIComponent(directMbid) + '/front-500';
+      const directOk = await verifyImageLoad(directCaaUrl);
+      if (directOk) {
+        seen.add(directCaaUrl);
+        variants.push({
+          url: directCaaUrl,
+          label: (item && item.editionLabel) || '通常盤 Regular',
+          catNo: (item && (item.regCatNo || item.catNo)) || '',
+          source: 'musicbrainz',
+          isRegular: true
+        });
+      }
+    }
     const editions = Array.isArray(item.mbEditions) ? item.mbEditions : [];
 
     for (let i = 0; i < editions.length; i++) {

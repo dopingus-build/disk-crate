@@ -3729,6 +3729,92 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         shopEls.set('scannerBatchCategory', bCat);
         workerRef.current.onmessage({ data: { type: 'error' } });
         workerRef.current.onerror({});
+
+        // Owned cover hydration: owned.mbid -> CAA 404 fallback -> resolveLocalCover w/ querySelector & w/o querySelector -> stale/error paths
+        const thumbStub = { className: '', innerHTML: '' };
+        shopEls.get('scannerHudPrimaryCard').querySelector = (sel) => (sel === '[data-scanner-thumb]' ? thumbStub : null);
+        let hydrateResolve = null;
+        await uiShop.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: (code) => {
+            if (code === '4988002111001') {
+              return { status: 'owned', owned: { id: 'own-mbid', artist: 'MbArt', title: 'MbTit', catNo: 'MB-1', mbid: '99999999-9999-4999-8999-999999999999' } };
+            }
+            if (code === '4988002111002') {
+              return { status: 'owned', owned: { id: 'own-nom', artist: 'NoMArt', title: 'NoMTit', catNo: 'NM-1' } };
+            }
+            if (code === '4988002111003') {
+              return { status: 'owned', owned: { id: 'own-rej', artist: 'RejArt', title: 'RejTit', catNo: 'RJ-1' } };
+            }
+            return { status: 'unknown', code };
+          },
+          resolveLocalCover: async (mode, id) => {
+            if (id === 'own-rej') throw new Error('cover net err');
+            if (id === 'own-nom') return new Promise((r) => { hydrateResolve = r; });
+            return 'https://covers.example/resolved-owned.jpg';
+          }
+        });
+        await uiShop.handleDetectedCode('4988002111001', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('99999999-9999-4999-8999-999999999999'));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('data-cover-fallback-id="own-mbid"'));
+        const caaParent = { className: '', innerHTML: '' };
+        await shopEls.get('scannerManualResult').trigger('error', {
+          target: {
+            tagName: 'IMG',
+            getAttribute: (k) => (k === 'data-cover-fallback-mode' ? 'owned' : k === 'data-cover-fallback-id' ? 'own-mbid' : null),
+            parentNode: caaParent
+          }
+        });
+        assert.ok(caaParent.innerHTML.includes('scanner-spin-disc'));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(thumbStub.innerHTML.includes('https://covers.example/resolved-owned.jpg'));
+
+        // Missing mbid shows pending spinner, hydrates via fallback (without querySelector), and ignores stale lookups
+        delete shopEls.get('scannerHudPrimaryCard').querySelector;
+        shopEls.get('scannerManualResult').querySelector = () => null;
+        uiShop.handleDetectedCode('4988002111002', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('scanner-thumb--loading'));
+        await new Promise((r) => setTimeout(r, 10));
+        hydrateResolve('https://covers.example/no-qs.jpg');
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('https://covers.example/no-qs.jpg'));
+
+        // Rejected resolveLocalCover falls back to static CD icon; stale token doesn't overwrite newer scan
+        await uiShop.handleDetectedCode('4988002111003', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('💿'));
+
+        shopEls.get('scannerManualResult').querySelector = () => thumbStub;
+        let staleCb = null;
+        await uiShop.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: () => ({ status: 'unknown', code: '' }),
+          lookupCandidateLocally: () => ({ status: 'owned', owned: { id: 'own-onl', artist: 'OnlArt', title: 'OnlTit', catNo: 'OL-1' } }),
+          lookupReleaseOnline: async () => [{ artist: 'OnlArt', title: 'OnlTit', catNo: 'OL-1' }],
+          resolveLocalCover: () => new Promise((r) => { staleCb = r; })
+        });
+        uiShop.handleDetectedCode('4988002111004', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-clear' ? '1' : null) }) }
+        });
+        staleCb('https://covers.example/stale.jpg');
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('stale.jpg'), false);
       } finally {
         uiShop.close();
       }

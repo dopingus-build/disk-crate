@@ -7330,4 +7330,131 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(device2.elements.get('ownedSheetUrlInput').value, 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88');
     assert.equal(device2.elements.get('ownedSheetAutoSyncCheckbox').checked, false);
   });
+
+  it('resolves Already Owned and Hunt barcode covers via mbid CAA, Hunt<->Owned cross-cache, online fallback, and scanner add seeding', async () => {
+    const crMod = require('../js/cover-resolver.js');
+    const OrigImg = global.Image;
+    const prevFetch = global.fetch;
+    try {
+      // 1) cover-resolver direct mbid CAA lookup + failure fallback
+      let acceptDirectMbid = true;
+      global.Image = function MockImg() {
+        this.onload = null;
+        this.onerror = null;
+        Object.defineProperty(this, 'src', {
+          set(v) {
+            queueMicrotask(() => {
+              if (String(v).includes('mbid-hit') && acceptDirectMbid && this.onload) {
+                this.naturalWidth = 500;
+                this.naturalHeight = 500;
+                this.onload();
+              } else if (this.onerror) {
+                this.onerror();
+              }
+            });
+          }
+        });
+      };
+      const directVars = await crMod.tryMusicBrainzCovers({ mbid: 'mbid-hit', regCatNo: 'DIR-1' });
+      assert.equal(directVars.length, 1);
+      assert.ok(directVars[0].url.includes('mbid-hit/front-500'));
+      acceptDirectMbid = false;
+      const missDirectVars = await crMod.tryMusicBrainzCovers({ mbid: 'mbid-hit', regCatNo: 'DIR-1' });
+      assert.equal(missDirectVars.length, 0);
+    } finally {
+      global.Image = OrigImg;
+      global.fetch = prevFetch;
+    }
+
+    // 2) app.js getLocalCoverUrl cross-cache (selectedVariant, customCovers, Hunt->Owned, Owned->Hunt), resolveLocalCover, & seedOwnedCoverFromScanner
+    const catalogObj = {
+      schemaVersion: 1,
+      meta: { title: 'OwnedCoverTest' },
+      items: [
+        { id: 'h-x', category: 'Game', artist: 'CrossArt', title: 'CrossTit', regCatNo: 'CRS-1', catalog: 'CRS-1', barcode: '4988003000001', kana: 'あ', filing: 'F', price: '¥1', mbid: '11111111-1111-4111-8111-111111111111' },
+        { id: 'h-y', category: 'Game', artist: 'HunY', title: 'HunYT', regCatNo: 'HY-1', catalog: 'HY-1', barcode: '4988003000002', kana: 'い', filing: 'F', price: '¥1' },
+        { id: 'h-q', category: 'Game', artist: 'QArt', title: 'QTit', regCatNo: 'Q-COV-1', catalog: 'Q-COV-1', kana: 'く', filing: 'F', price: '¥1' }
+      ]
+    };
+    const dbBacking = {
+      stores: new Map([
+        ['owned_releases', {
+          keyPath: 'id',
+          rows: new Map([
+            ['own-selvar', { id: 'own-selvar', artist: 'SA', title: 'ST', catNo: 'SV-1', selectedVariant: { url: 'https://cov.ex/sel.jpg' }, clientUpdatedAt: 10, deletedAt: null }],
+            ['own-cust', { id: 'own-cust', artist: 'CA', title: 'CT', catNo: 'CU-1', customCovers: { variants: [{ url: 'https://cov.ex/cust.jpg', source: 'custom' }], selectedIndex: 0 }, clientUpdatedAt: 10, deletedAt: null }],
+            ['own-cross', { id: 'own-cross', artist: 'CrossArt', title: 'CrossTit', catNo: 'CRS-1', barcode: '4988003000001', mbid: '11111111-1111-4111-8111-111111111111', clientUpdatedAt: 10, deletedAt: null }],
+            ['own-online', { id: 'own-online', artist: 'OnlArt', title: 'OnlTit', catNo: 'ONL-9', barcode: '4988003000003', clientUpdatedAt: 10, deletedAt: null }]
+          ])
+        }]
+      ])
+    };
+    const idb = makeLocalIdb(dbBacking);
+
+    let capturedOpts = null;
+    const prefixKeys = require('../js/storage.js').getStorageKeys(catalogObj);
+    const app = await bootApp({
+      catalogObject: catalogObj,
+      indexedDBImpl: idb,
+      initialStorage: {
+        [prefixKeys.coverCacheKey]: JSON.stringify({
+          'h-x': { variants: [{ url: 'https://cov.ex/hunt-cross.jpg', source: 'itunes', isRegular: true }], selectedIndex: 0 },
+          'h-y': { variants: [{ url: 'https://cov.ex/hunt-seed.jpg', source: 'musicbrainz', isRegular: true }], selectedIndex: 0 }
+        })
+      },
+      imageImpl: function MockCoverImg() {
+        this.onload = null;
+        this.onerror = null;
+        Object.defineProperty(this, 'src', {
+          set(v) {
+            queueMicrotask(() => {
+              if (String(v).includes('resolved-itunes') && this.onload) {
+                this.naturalWidth = 300;
+                this.naturalHeight = 300;
+                this.onload();
+              } else if (this.onerror) {
+                this.onerror();
+              }
+            });
+          }
+        });
+      },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('itunes.apple.com') && u.includes('OnlArt')) {
+          return new Response(JSON.stringify({
+            results: [{ collectionName: 'OnlTit', artistName: 'OnlArt', artworkUrl100: 'https://cov.ex/resolved-itunes-100x100bb.jpg' }]
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    app.window.DiskCrate.scannerManager = {};
+    app.window.DiskCrate.scannerDecoders = {};
+    app.window.DiskCrate.scannerUI = { async open(o) { capturedOpts = o; } };
+    await app.clickElement('openScannerBtn');
+
+    // selectedVariant, customCovers, and Hunt->Owned cross-cache
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', 'missing-own'), '');
+    assert.equal(capturedOpts.getLocalCoverUrl('hunt', 'missing-hunt'), '');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', 'own-selvar'), 'https://cov.ex/sel.jpg');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', 'own-cust'), 'https://cov.ex/cust.jpg');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', 'own-cross'), 'https://cov.ex/hunt-cross.jpg');
+
+    // Online resolveLocalCover for Already Owned resolves from iTunes and caches into collectionCoverCache
+    const resolvedOwnedUrl = await capturedOpts.resolveLocalCover('owned', 'own-online');
+    assert.ok(resolvedOwnedUrl.includes('resolved-itunes'));
+    assert.equal(await capturedOpts.resolveLocalCover('owned', 'own-online'), resolvedOwnedUrl);
+    assert.equal(await capturedOpts.resolveLocalCover('owned', 'nope'), '');
+
+    // quickAddReleaseFromScanner & foundAndAddHuntItem seed collectionCoverCache + Owned->Hunt cross-cache lookup
+    const qRes = await capturedOpts.quickAddReleaseFromScanner({ artist: 'QArt', title: 'QTit', catNo: 'Q-COV-1', coverUrl: 'https://cov.ex/quick-seeded.jpg' }, '');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', qRes.owned.id), 'https://cov.ex/quick-seeded.jpg');
+
+    const fRes = await capturedOpts.foundAndAddHuntItem('h-y', { catNo: 'HY-1' }, '');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', fRes.owned.id), 'https://cov.ex/hunt-seed.jpg');
+    assert.equal(await capturedOpts.resolveLocalCover('hunt', 'h-y'), 'https://cov.ex/hunt-seed.jpg');
+    assert.equal(capturedOpts.getLocalCoverUrl('hunt', 'h-q'), 'https://cov.ex/quick-seeded.jpg');
+  });
 });

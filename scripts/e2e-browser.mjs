@@ -204,7 +204,15 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
                   artworkUrl100: 'https://custom.e2e.example/itunes-100x100bb.svg'
                 }
               ]
-            : [];
+            : country === 'jp' && term.includes('Scanner E2E Artist')
+              ? [
+                  {
+                    collectionName: 'Scanner E2E Release (通常盤)',
+                    artistName: 'Scanner E2E Artist',
+                    artworkUrl100: 'https://custom.e2e.example/scanner-e2e-100x100bb.svg'
+                  }
+                ]
+              : [];
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -424,6 +432,7 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
 
       if (
         reqUrl.href === 'https://custom.e2e.example/itunes-600x600bb.svg' ||
+        reqUrl.href === 'https://custom.e2e.example/scanner-e2e-600x600bb.svg' ||
         reqUrl.href === 'https://custom.e2e.example/owned-cover.svg'
       ) {
         await route.fulfill({
@@ -1721,10 +1730,14 @@ async function main() {
       scannerOfflineFlag = false;
       deviceDStateFlags.mbOffline = false;
 
-      // Manual barcode lookup matches seeded Owned release locally
+      // Manual barcode lookup matches seeded Owned release locally and resolves its cover art thumbnail
       await pageD.fill('#scannerManualInput', '4547366611397');
       await pageD.click('#scannerManualSubmitBtn');
       await pageD.waitForFunction(() => (document.getElementById('scannerManualResult')?.innerHTML || '').includes('Already Owned'));
+      await pageD.waitForFunction(() => {
+        const img = document.querySelector('.scanner-hero-card--owned .scanner-thumb img');
+        return Boolean(img && img.getAttribute('src')?.includes('scanner-e2e'));
+      });
 
       // Close modal -> stops camera stream tracks cleanly
       await pageD.click('#closeScannerModalBtn');

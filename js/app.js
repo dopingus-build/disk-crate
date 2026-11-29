@@ -1840,8 +1840,9 @@
     return null;
   }
 
-  async function resolveCoverForAlbum(item) {
-    const cache = getActiveCoverCache();
+  async function resolveCoverForAlbum(item, targetMode) {
+    const useOwnedCache = targetMode ? targetMode === 'owned' : isCollectionMode();
+    const cache = useOwnedCache ? collectionCoverCache : state.coverCache;
     const mbVariants = await tryMusicBrainzCovers(item);
     const itunesVariants = await tryItunesCovers(item);
     const existingCustom = ((cache[item.id] && cache[item.id].variants) || []).filter(function (v) {
@@ -1865,8 +1866,12 @@
       variants: merged,
       selectedIndex: 0
     };
-    saveCoverCache();
-    refreshCardDOM(item.id);
+    if (!useOwnedCache) {
+      saveCoverCache();
+    }
+    if (useOwnedCache === isCollectionMode()) {
+      refreshCardDOM(item.id);
+    }
     return merged;
   }
 
@@ -4191,13 +4196,96 @@
       return { ok: true, count: resolvedList.length, records: resolvedList };
     }
 
-    function getLocalCoverUrl(targetMode, itemId) {
-      if (!itemId) return '';
-      const cache = targetMode === 'owned' ? collectionCoverCache : state.coverCache;
-      const entry = cache && cache[itemId];
+    function getSelectedCacheVariantUrl(entry) {
       if (!entry || !Array.isArray(entry.variants) || entry.variants.length === 0) return '';
       const idx = Math.max(0, Math.min(entry.selectedIndex || 0, entry.variants.length - 1));
       return (entry.variants[idx] && entry.variants[idx].url) || '';
+    }
+
+    function recordsMatchByMeta(a, b) {
+      if (!a || !b) return false;
+      const normCatFn = collectionMod && typeof collectionMod.normalizeCatNo === 'function'
+        ? collectionMod.normalizeCatNo
+        : function (s) { return String(s || '').trim().replace(/[～〜]/g, '~').toUpperCase(); };
+      const mbidA = String(a.mbid || '').trim().toLowerCase();
+      const mbidB = String(b.mbid || '').trim().toLowerCase();
+      if (mbidA && mbidB && mbidA === mbidB) return true;
+      const bcA = String(a.barcode || '').replace(/[\s-]+/g, '').trim();
+      const bcB = String(b.barcode || '').replace(/[\s-]+/g, '').trim();
+      if (bcA && bcB && bcA === bcB) return true;
+      const catA = normCatFn(a.catNo || a.regCatNo);
+      const catB = normCatFn(b.catNo || b.regCatNo);
+      return Boolean(catA && catB && catA === catB);
+    }
+
+    function getLocalCoverUrl(targetMode, itemId) {
+      if (!itemId) return '';
+      const primaryCache = targetMode === 'owned' ? collectionCoverCache : state.coverCache;
+      const primaryUrl = getSelectedCacheVariantUrl(primaryCache && primaryCache[itemId]);
+      if (primaryUrl) return primaryUrl;
+
+      if (targetMode === 'owned') {
+        const owned = findOwnedById(itemId);
+        if (!owned) return '';
+        if (owned.selectedVariant && owned.selectedVariant.url) {
+          return String(owned.selectedVariant.url);
+        }
+        const customUrl = getSelectedCacheVariantUrl(owned.customCovers);
+        if (customUrl) return customUrl;
+        const huntHit = ALBUMS.find(function (h) {
+          return h && state.coverCache[h.id] && recordsMatchByMeta(owned, h);
+        });
+        if (huntHit) {
+          collectionCoverCache[itemId] = {
+            variants: state.coverCache[huntHit.id].variants.map(function (v) { return Object.assign({}, v); }),
+            selectedIndex: state.coverCache[huntHit.id].selectedIndex || 0
+          };
+          return getSelectedCacheVariantUrl(collectionCoverCache[itemId]);
+        }
+        return '';
+      }
+
+      const hunt = ALBUMS.find(function (h) { return h && h.id === itemId; });
+      if (!hunt) return '';
+      const ownedHit = ownedReleases.find(function (o) {
+        return o && collectionCoverCache[o.id] && recordsMatchByMeta(hunt, o);
+      });
+      return ownedHit ? getSelectedCacheVariantUrl(collectionCoverCache[ownedHit.id]) : '';
+    }
+
+    function seedOwnedCoverFromScanner(owned, huntId, cand) {
+      if (!owned || !owned.id) return;
+      if (huntId && state.coverCache[huntId] && Array.isArray(state.coverCache[huntId].variants) && state.coverCache[huntId].variants.length > 0) {
+        collectionCoverCache[owned.id] = {
+          variants: state.coverCache[huntId].variants.map(function (v) { return Object.assign({}, v); }),
+          selectedIndex: state.coverCache[huntId].selectedIndex || 0
+        };
+        return;
+      }
+      if (cand && cand.coverUrl) {
+        collectionCoverCache[owned.id] = {
+          variants: [{ url: String(cand.coverUrl), label: 'Online Cover', catNo: owned.catNo || '', source: 'itunes', isRegular: true }],
+          selectedIndex: 0
+        };
+      }
+    }
+
+    async function resolveCoverForScanner(targetMode, itemId) {
+      const cached = getLocalCoverUrl(targetMode, itemId);
+      if (cached) return cached;
+      let item = null;
+      if (targetMode === 'owned') {
+        item = ownedDisplayItems.find(function (r) { return r && r.id === itemId; }) || null;
+        if (!item && collectionMod) {
+          const ownedRaw = findOwnedById(itemId);
+          if (ownedRaw) item = collectionMod.ownedToDisplayItem(ownedRaw);
+        }
+      } else if (targetMode === 'hunt') {
+        item = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
+      }
+      if (!item) return '';
+      const variants = await resolveCoverForAlbum(item, targetMode);
+      return (variants && variants[0] && variants[0].url) || getLocalCoverUrl(targetMode, itemId) || '';
     }
 
     function buildDraftFromScanCandidate(cand, fallbackCode) {
@@ -4223,9 +4311,13 @@
     async function quickAddReleaseFromScanner(cand, fallbackCode) {
       const draft = buildDraftFromScanCandidate(cand, fallbackCode);
       const res = await commitScannedBatch([{ draft: draft }]);
+      const savedRecord = res && Array.isArray(res.records) ? res.records[0] || null : null;
+      if (savedRecord) {
+        seedOwnedCoverFromScanner(savedRecord, null, cand);
+      }
       return {
         ok: !!(res && res.ok),
-        owned: res && Array.isArray(res.records) ? res.records[0] || null : null
+        owned: savedRecord
       };
     }
 
@@ -4253,10 +4345,14 @@
         trackSource: candHasTracks ? c.trackSource : effTracks.trackSource
       };
       const res = await commitScannedBatch([{ draft: draft }]);
+      const savedRecord = res && Array.isArray(res.records) ? res.records[0] || null : null;
+      if (savedRecord) {
+        seedOwnedCoverFromScanner(savedRecord, hunt.id, c);
+      }
       return {
         ok: !!(res && res.ok),
         hunt: hunt,
-        owned: res && Array.isArray(res.records) ? res.records[0] || null : null
+        owned: savedRecord
       };
     }
 
@@ -4346,6 +4442,7 @@
             db: db,
             showToast: showToast,
             getLocalCoverUrl: getLocalCoverUrl,
+            resolveLocalCover: resolveCoverForScanner,
             lookupCodeLocally: lookupCodeLocally,
             lookupCandidateLocally: lookupCandidateLocally,
             lookupReleaseOnline: async function (code) {
