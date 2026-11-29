@@ -45,6 +45,8 @@
     let lastHudLookupToken = 0;
     let lastHudLookupState = 'idle';
     let lastResolvedCandidates = [];
+    let reticleFlashTimer = null;
+    let batchDefaultsOpen = false;
     const onlineLookupCache = new Map();
 
     function getEl(id) {
@@ -129,6 +131,8 @@
 
     function stopCameraOnly() {
       frameInFlight = false;
+      setReticleState('idle');
+      setLightHint('');
       if (sampleTimer !== null) {
         clearInterval(sampleTimer);
         sampleTimer = null;
@@ -149,8 +153,11 @@
       const torchBtn = getEl('scannerTorchBtn');
       if (torchBtn) {
         torchBtn.classList.add('hidden');
-        torchBtn.textContent = 'Torch: Off';
+        torchBtn.classList.remove('btn-active-filter');
+        torchBtn.textContent = '⚡';
       }
+      const online = isNavigatorOnline();
+      setLivePill(online ? 'idle' : 'offline', online ? 'Idle' : 'Offline');
     }
 
     function teardownWorkerAndCamera() {
@@ -190,27 +197,100 @@
       if (el) el.textContent = text;
     }
 
+    function setLivePill(state, label) {
+      const pill = getEl('scannerLivePill');
+      if (!pill) return;
+      if (pill.classList) {
+        pill.classList.remove('offline', 'idle');
+        if (state === 'offline') pill.classList.add('offline');
+        else if (state !== 'live') pill.classList.add('idle');
+      }
+      pill.textContent = label || (state === 'live' ? 'Live' : state === 'offline' ? 'Offline' : 'Idle');
+    }
+
+    function setLightHint(hint) {
+      const el = getEl('scannerLightHint');
+      if (!el) return;
+      const msg = hint === 'low-light'
+        ? 'Low light — try ⚡'
+        : hint === 'glare'
+          ? 'Glare — tilt disc'
+          : '';
+      el.textContent = msg;
+      if (el.classList) el.classList.toggle('hidden', !msg);
+    }
+
+    function setCodePill(code) {
+      const el = getEl('scannerCodePill');
+      if (!el) return;
+      const text = String(code || '').trim();
+      el.textContent = text;
+      if (el.classList) el.classList.toggle('hidden', !text);
+    }
+
+    function setReticleState(kind, autoClearMs) {
+      if (reticleFlashTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(reticleFlashTimer);
+        reticleFlashTimer = null;
+      }
+      const ret = getEl('scannerReticle');
+      if (!ret || !ret.classList) return;
+      ret.classList.remove(
+        'scanner-reticle--loading',
+        'scanner-reticle--hunt',
+        'scanner-reticle--owned',
+        'scanner-reticle--new'
+      );
+      if (kind && kind !== 'idle') {
+        ret.classList.add('scanner-reticle--' + kind);
+        if (autoClearMs > 0 && typeof setTimeout === 'function') {
+          reticleFlashTimer = setTimeout(function () {
+            reticleFlashTimer = null;
+            const cur = getEl('scannerReticle');
+            if (cur && cur.classList) {
+              cur.classList.remove(
+                'scanner-reticle--loading',
+                'scanner-reticle--hunt',
+                'scanner-reticle--owned',
+                'scanner-reticle--new'
+              );
+            }
+          }, autoClearMs);
+          if (reticleFlashTimer && typeof reticleFlashTimer.unref === 'function') {
+            reticleFlashTimer.unref();
+          }
+        }
+      }
+    }
+
     function setCamError(msg) {
       const el = getEl('scannerCamError');
-      if (!el) return;
-      if (msg) {
-        el.textContent = msg;
-        el.classList.remove('hidden');
-      } else {
-        el.textContent = '';
-        el.classList.add('hidden');
+      const row = getEl('scannerCamErrorRow');
+      if (el) {
+        if (msg) {
+          el.textContent = msg;
+          el.classList.remove('hidden');
+        } else {
+          el.textContent = '';
+          el.classList.add('hidden');
+        }
       }
+      if (row && row.classList) row.classList.toggle('hidden', !msg);
     }
 
     function updateModeToggleButtons() {
       const batchBtn = getEl('scannerBatchToggleBtn');
       if (batchBtn) {
-        batchBtn.textContent = batchMode ? 'Batch Queue: On' : 'Batch Queue: Off';
+        batchBtn.textContent = batchMode ? 'Batch: On' : 'Batch: Off';
         batchBtn.classList.toggle('btn-active-filter', batchMode);
       }
       const soundBtn = getEl('scannerSoundToggleBtn');
       if (soundBtn) {
-        soundBtn.textContent = soundEnabled ? 'Sound: On' : 'Sound: Off';
+        soundBtn.textContent = soundEnabled ? '🔊' : '🔇';
+        if (typeof soundBtn.setAttribute === 'function') {
+          soundBtn.setAttribute('aria-label', soundEnabled ? 'Sound On' : 'Sound Off');
+          soundBtn.setAttribute('title', soundEnabled ? 'Sound On' : 'Sound Off');
+        }
         soundBtn.classList.toggle('btn-active-filter', soundEnabled);
       }
     }
@@ -227,6 +307,15 @@
       const shouldShow = entries.length > 0 || (batchMode && activePanel === 'viewfinder');
       trayEl.classList.toggle('hidden', !shouldShow);
 
+      const defaultsRow = getEl('scannerBatchDefaultsRow');
+      if (defaultsRow && defaultsRow.classList) {
+        defaultsRow.classList.toggle('hidden', !batchDefaultsOpen);
+      }
+      const defaultsBtn = getEl('scannerBatchDefaultsToggleBtn');
+      if (defaultsBtn) {
+        defaultsBtn.textContent = batchDefaultsOpen ? 'Options ▴' : 'Options ▾';
+      }
+
       const summaryEl = getEl('scannerBatchSummary');
       if (summaryEl) {
         const parts = [summary.total + ' queued'];
@@ -239,7 +328,7 @@
       const commitBtn = getEl('scannerCommitBatchBtn');
       if (commitBtn) {
         commitBtn.disabled = summary.readyToAdd === 0;
-        commitBtn.textContent = 'Add All to Collection (' + summary.readyToAdd + ')';
+        commitBtn.textContent = 'Add All (' + summary.readyToAdd + ')';
       }
 
       const listEl = getEl('scannerBatchList');
@@ -430,6 +519,7 @@
                 ? ' · Native Barcode Ready'
                 : '';
             setHudStatus('WASM Shell v' + (msg.engineVersion || 1) + ' Ready (ping ' + (msg.ping || 301) + ')' + engineNote);
+            setLivePill(isNavigatorOnline() ? 'live' : 'offline');
             finish(true);
           } else if (msg.type === 'frame-result') {
             frameInFlight = false;
@@ -443,6 +533,8 @@
             setHudStatus(
               'WASM Live (' + decoderTag + ') · ' + (msg.hint || 'ready') + ' (luma ' + (msg.luma !== undefined ? msg.luma : 0) + ')'
             );
+            setLightHint(msg.hint);
+            setLivePill(isNavigatorOnline() ? 'live' : 'offline');
             const matches = Array.isArray(msg.matches) ? msg.matches : [];
             matches.forEach(function (m) {
               if (m && m.code) {
@@ -603,6 +695,8 @@
       const nav = currentContext.navigatorImpl || (root && root.navigator) || null;
       const md = nav && nav.mediaDevices;
       if (!md || typeof md.getUserMedia !== 'function') {
+        setLightHint('');
+        setLivePill(isNavigatorOnline() ? 'idle' : 'offline', isNavigatorOnline() ? 'No Cam' : 'Offline');
         setCamError('Camera API unavailable here — enter barcode or catalog # below.');
         return false;
       }
@@ -646,9 +740,12 @@
           }
         }
 
+        setLivePill(isNavigatorOnline() ? 'live' : 'offline');
         startFrameSamplingLoop();
         return true;
       } catch (err) {
+        setLightHint('');
+        setLivePill(isNavigatorOnline() ? 'idle' : 'offline', isNavigatorOnline() ? 'No Cam' : 'Offline');
         const errName = (err && err.name) || '';
         const errMsg = errName === 'NotAllowedError'
           ? 'Camera permission denied. Allow camera access or use manual lookup below.'
@@ -665,7 +762,13 @@
         await activeVideoTrack.applyConstraints({ advanced: [{ torch: next }] });
         torchEnabled = next;
         const torchBtn = getEl('scannerTorchBtn');
-        if (torchBtn) torchBtn.textContent = torchEnabled ? 'Torch: On' : 'Torch: Off';
+        if (torchBtn) {
+          torchBtn.textContent = torchEnabled ? '⚡ On' : '⚡';
+          torchBtn.classList.toggle('btn-active-filter', torchEnabled);
+          if (typeof torchBtn.setAttribute === 'function') {
+            torchBtn.setAttribute('aria-pressed', torchEnabled ? 'true' : 'false');
+          }
+        }
       } catch (e) {
         if (typeof currentContext.showToast === 'function') {
           currentContext.showToast('Torch unavailable on this camera');
@@ -729,7 +832,51 @@
       return { status: 'unknown', code: String(rawCode || '') };
     }
 
-    function buildMatchCardHtml(norm, match, viaLabel) {
+    function resolveThumbUrl(targetMode, itemId, cand) {
+      if (targetMode && itemId && typeof currentContext.getLocalCoverUrl === 'function') {
+        const localUrl = currentContext.getLocalCoverUrl(targetMode, itemId);
+        if (localUrl) return localUrl;
+      }
+      if (cand && cand.coverUrl) return String(cand.coverUrl);
+      if (cand && cand.mbid) {
+        return 'https://coverartarchive.org/release/' + encodeURIComponent(String(cand.mbid)) + '/front-500';
+      }
+      return '';
+    }
+
+    function buildThumbHtml(thumbUrl, altText) {
+      if (thumbUrl) {
+        return (
+          '<div class="scanner-thumb">' +
+            '<img src="' + escHtml(thumbUrl) + '" alt="' + escHtml(altText || 'Cover art') + '" loading="lazy" />' +
+          '</div>'
+        );
+      }
+      return '<div class="scanner-thumb" aria-hidden="true"><span>💿</span></div>';
+    }
+
+    function clearHudResult() {
+      lastHudLookupToken++;
+      lastHudCode = '';
+      lastHudLookupState = 'idle';
+      lastResolvedCandidates = [];
+      setCodePill('');
+      setReticleState('idle');
+      if (scanCooldown && typeof scanCooldown.clear === 'function') {
+        scanCooldown.clear();
+      }
+      const inputEl = getEl('scannerManualInput');
+      if (inputEl) inputEl.value = '';
+      const resultEl = getEl('scannerManualResult');
+      if (resultEl) {
+        resultEl.innerHTML = '';
+        resultEl.classList.add('hidden');
+      }
+    }
+
+    function buildMatchCardHtml(norm, match, viaLabel, cand, opts) {
+      const options = opts || {};
+      const clearBtnHtml = '<button type="button" class="btn scanner-clear-btn" data-scanner-clear="1" aria-label="Scan next">Scan Next</button>';
       const queueBtnHtml = batchQueue
         ? '<button type="button" class="btn" data-scanner-queue="' + escHtml(norm.code) + '">+ Queue</button>'
         : '';
@@ -738,49 +885,144 @@
         : '';
 
       if (match.status === 'owned' && match.owned) {
+        const ownedThumb = buildThumbHtml(
+          resolveThumbUrl('owned', match.owned.id, cand),
+          match.owned.artist + ' — ' + match.owned.title
+        );
         return (
-          '<div class="scanner-match-card">' +
-            '<div>' +
-              '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">Already Owned</span> ' +
-              '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong> ' +
-              '<span class="preset-sub">(' + escHtml(match.owned.catNo) + viaNote + ')</span>' +
+          '<div class="scanner-hero-card scanner-hero-card--owned">' +
+            '<div class="scanner-hero-top">' +
+              ownedThumb +
+              '<div class="scanner-hero-body">' +
+                '<div class="scanner-hero-head">' +
+                  '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned</span>' +
+                '</div>' +
+                '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong>' +
+                '<div class="preset-sub">' + escHtml(match.owned.catNo) + viaNote + '</div>' +
+              '</div>' +
+              clearBtnHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
-              '<button type="button" class="btn" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
+              '<button type="button" class="btn btn-primary" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
             '</div>' +
           '</div>'
         );
       }
 
       if (match.status === 'hunt' && match.hunt) {
+        const huntThumb = buildThumbHtml(
+          resolveThumbUrl('hunt', match.hunt.id, cand),
+          match.hunt.artist + ' — ' + match.hunt.title
+        );
         const acquireBtn = match.acquired
           ? ''
-          : '<button type="button" class="btn" data-scanner-acquire="' + escHtml(match.hunt.id) + '">Mark Acquired</button>';
+          : '<button type="button" class="btn" data-scanner-acquire="' + escHtml(match.hunt.id) + '">✓ Mark Acquired</button>';
+        const candAttr = options.candIdx !== null && options.candIdx !== undefined
+          ? ' data-cand-idx="' + escHtml(options.candIdx) + '"'
+          : '';
+        const foundAddBtn = '<button type="button" class="btn btn-primary" data-scanner-found-add="' + escHtml(match.hunt.id) + '"' + candAttr + '>Found &amp; Add</button>';
         return (
-          '<div class="scanner-match-card">' +
-            '<div>' +
-              '<span class="tag-sky">On Hunt List</span> ' +
-              '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong> ' +
-              '<span class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + viaNote + '</span>' +
+          '<div class="scanner-hero-card scanner-hero-card--hunt">' +
+            '<div class="scanner-hero-top">' +
+              huntThumb +
+              '<div class="scanner-hero-body">' +
+                '<div class="scanner-hero-head">' +
+                  '<span class="tag-sky">' + (match.acquired ? 'On Hunt List · Acquired ✓' : 'On Hunt List') + '</span>' +
+                '</div>' +
+                '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong>' +
+                '<div class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + viaNote + '</div>' +
+              '</div>' +
+              clearBtnHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
               acquireBtn +
+              foundAddBtn +
               queueBtnHtml +
-              '<button type="button" class="btn btn-primary" data-scanner-jump="hunt" data-target-id="' + escHtml(match.hunt.id) + '">Open in Hunt</button>' +
+              '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(match.hunt.id) + '">Open ↗</button>' +
             '</div>' +
           '</div>'
         );
       }
 
+      if (options.loadingOnline) {
+        return (
+          '<div class="scanner-hero-card scanner-hero-card--loading">' +
+            '<div class="scanner-hero-top">' +
+              buildThumbHtml('', norm.code) +
+              '<div class="scanner-hero-body">' +
+                '<div class="scanner-hero-head">' +
+                  '<span class="scanner-stage-badge">Looking up…</span>' +
+                '</div>' +
+                '<strong>Checking <code>' + escHtml(norm.code) + '</code></strong>' +
+                '<div class="preset-sub">Searching MusicBrainz &amp; iTunes…</div>' +
+              '</div>' +
+              clearBtnHtml +
+            '</div>' +
+            '<div class="scanner-match-actions">' +
+              queueBtnHtml +
+              '<button type="button" class="btn" data-scanner-add="' + escHtml(norm.code) + '">Manual Add</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      if (cand) {
+        const idx = options.candIdx || 0;
+        const candThumb = buildThumbHtml(
+          resolveThumbUrl('', '', cand),
+          (cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)
+        );
+        const trCount = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
+        const trackBadge = trCount > 0
+          ? '<span class="scanner-stage-badge">' + escHtml(trCount + ' tracks') + '</span>'
+          : '';
+        const queueCandBtn = batchQueue
+          ? '<button type="button" class="btn" data-scanner-queue-cand="' + idx + '">+ Queue</button>'
+          : '';
+        return (
+          '<div class="scanner-hero-card scanner-hero-card--new">' +
+            '<div class="scanner-hero-top">' +
+              candThumb +
+              '<div class="scanner-hero-body">' +
+                '<div class="scanner-hero-head">' +
+                  '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">New Release</span>' +
+                  trackBadge +
+                '</div>' +
+                '<strong>' + escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)) + '</strong>' +
+                '<div class="preset-sub">' + escHtml([cand.catNo, cand.editionLabel, cand.barcode || norm.code].filter(Boolean).join(' · ')) + '</div>' +
+              '</div>' +
+              clearBtnHtml +
+            '</div>' +
+            '<div class="scanner-match-actions">' +
+              '<button type="button" class="btn btn-primary" data-scanner-quick-add="' + idx + '">+ Collection</button>' +
+              '<button type="button" class="btn" data-scanner-edit-cand="' + idx + '">Edit &amp; Add</button>' +
+              '<button type="button" class="btn" data-scanner-add-hunt="' + idx + '">+ Hunt</button>' +
+              queueCandBtn +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      const offlineNote = options.offline
+        ? 'Offline — enter metadata manually or save code to Hunt.'
+        : 'No local or online match for ' + escHtml(norm.code) + '.';
       return (
-        '<div class="scanner-match-card">' +
-          '<div>' +
-            '<span class="scanner-stage-badge planned">Not in Local DB</span> ' +
-            '<span>No Hunt or Owned match for <code>' + escHtml(norm.code) + '</code></span>' +
+        '<div class="scanner-hero-card scanner-hero-card--new">' +
+          '<div class="scanner-hero-top">' +
+            buildThumbHtml('', norm.code) +
+            '<div class="scanner-hero-body">' +
+              '<div class="scanner-hero-head">' +
+                '<span class="scanner-stage-badge planned">' + (options.offline ? 'Offline' : 'Not Found') + '</span>' +
+              '</div>' +
+              '<strong>Code <code>' + escHtml(norm.code) + '</code></strong>' +
+              '<div class="preset-sub">' + offlineNote + '</div>' +
+            '</div>' +
+            clearBtnHtml +
           '</div>' +
           '<div class="scanner-match-actions">' +
             queueBtnHtml +
-            '<button type="button" class="btn btn-primary" data-scanner-add="' + escHtml(norm.code) + '">+ Add to Collection</button>' +
+            '<button type="button" class="btn" data-scanner-add-hunt-code="' + escHtml(norm.code) + '">+ Hunt</button>' +
+            '<button type="button" class="btn btn-primary" data-scanner-add="' + escHtml(norm.code) + '">+ Collection</button>' +
           '</div>' +
         '</div>'
       );
@@ -794,18 +1036,49 @@
       const candMatches = lastResolvedCandidates.slice(0, 3).map(function (c) {
         return { cand: c, localCheck: matchCandidateLocally(c, code) };
       });
-      const firstLocalHit = candMatches.find(function (m) {
+      const firstLocalIdx = candMatches.findIndex(function (m) {
         return m.localCheck && (m.localCheck.status === 'owned' || m.localCheck.status === 'hunt');
       });
-      if (firstLocalHit) {
-        const primaryEl = getEl('scannerHudPrimaryCard');
+
+      const norm = normalizeCode(code);
+      const primaryEl = getEl('scannerHudPrimaryCard');
+      if (firstLocalIdx >= 0) {
+        const hit = candMatches[firstLocalIdx];
+        setReticleState(hit.localCheck.status, 1200);
         if (primaryEl) {
           primaryEl.innerHTML = buildMatchCardHtml(
-            normalizeCode(code),
-            firstLocalHit.localCheck,
-            firstLocalHit.localCheck.matchedVia || firstLocalHit.cand.catNo || ''
+            norm,
+            hit.localCheck,
+            hit.localCheck.matchedVia || hit.cand.catNo || '',
+            hit.cand,
+            { candIdx: firstLocalIdx }
           );
         }
+      } else if (candMatches.length > 0) {
+        setReticleState('new', 1200);
+        if (primaryEl) {
+          primaryEl.innerHTML = buildMatchCardHtml(
+            norm,
+            { status: 'unknown', code: norm.code },
+            '',
+            candMatches[0].cand,
+            { candIdx: 0 }
+          );
+        }
+      } else {
+        setReticleState('new', 1200);
+        if (primaryEl) {
+          primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, {});
+        }
+      }
+
+      const drawer = getEl('scannerDetailsDrawer');
+      const summaryEl = getEl('scannerDetailsSummary');
+      if (drawer && drawer.classList) {
+        drawer.classList.toggle('hidden', candMatches.length === 0);
+      }
+      if (summaryEl) {
+        summaryEl.textContent = 'MusicBrainz details & editions (' + candMatches.length + ')';
       }
 
       const onlineBox = getEl('scannerHudOnlineStatus');
@@ -827,9 +1100,13 @@
         } else if (localCheck && localCheck.status === 'hunt' && localCheck.hunt) {
           statusBadge = '<span class="tag-sky">On Hunt List (' + escHtml(localCheck.hunt.regCatNo || localCheck.hunt.id) + ')</span> ';
           if (!localCheck.acquired) {
-            extraBtns += '<button type="button" class="btn" data-scanner-acquire="' + escHtml(localCheck.hunt.id) + '">Mark Acquired</button>';
+            extraBtns += '<button type="button" class="btn" data-scanner-acquire="' + escHtml(localCheck.hunt.id) + '">✓ Mark Acquired</button>';
           }
-          extraBtns += '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(localCheck.hunt.id) + '">Open in Hunt</button>';
+          extraBtns += '<button type="button" class="btn btn-primary" data-scanner-found-add="' + escHtml(localCheck.hunt.id) + '" data-cand-idx="' + idx + '">Found &amp; Add</button>';
+          extraBtns += '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(localCheck.hunt.id) + '">Open ↗</button>';
+        } else {
+          extraBtns += '<button type="button" class="btn" data-scanner-quick-add="' + idx + '">+ Collection</button>';
+          extraBtns += '<button type="button" class="btn" data-scanner-add-hunt="' + idx + '">+ Hunt</button>';
         }
 
         const trList = Array.isArray(c.tracks) ? c.tracks : [];
@@ -859,22 +1136,56 @@
       }).join('');
     }
 
-    function renderHudMatchCard(norm, match) {
+    function renderHudMatchCard(norm, match, loadingOnline) {
       const resultEl = getEl('scannerManualResult');
       if (!resultEl) return;
 
       lastHudCode = norm.code;
       lastResolvedCandidates = [];
+      setCodePill(norm.code);
       resultEl.classList.remove('hidden');
 
       if (match.status === 'owned' || match.status === 'hunt') {
-        resultEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia);
-        return;
+        setReticleState(match.status, 1200);
+      } else {
+        setReticleState(loadingOnline ? 'loading' : 'new', loadingOnline ? 0 : 1200);
       }
 
+      const primaryHtml = buildMatchCardHtml(norm, match, match.matchedVia, null, { loadingOnline: !!loadingOnline });
       resultEl.innerHTML =
-        '<div id="scannerHudPrimaryCard">' + buildMatchCardHtml(norm, match) + '</div>' +
-        '<div id="scannerHudOnlineStatus" class="scanner-cand-list"></div>';
+        '<div id="scannerHudPrimaryCard">' +
+          primaryHtml +
+        '</div>' +
+        '<details id="scannerDetailsDrawer" class="scanner-more-details hidden">' +
+          '<summary id="scannerDetailsSummary">MusicBrainz details &amp; editions</summary>' +
+          '<div id="scannerHudOnlineStatus" class="scanner-cand-list"></div>' +
+        '</details>';
+      const primaryEl = getEl('scannerHudPrimaryCard');
+      if (primaryEl && !(typeof resultEl.contains === 'function' && resultEl.contains(primaryEl))) {
+        primaryEl.innerHTML = primaryHtml;
+      }
+    }
+
+    function refreshCurrentHud() {
+      if (!lastHudCode) return;
+      const code = lastHudCode;
+      const norm = normalizeCode(code);
+      const match = typeof currentContext.lookupCodeLocally === 'function'
+        ? currentContext.lookupCodeLocally(norm.code)
+        : { status: 'unknown', code: norm.code };
+      if (lastResolvedCandidates.length > 0) {
+        renderOnlineCandidatesIntoHud(code, lastResolvedCandidates, lastHudLookupToken);
+        if (match.status === 'owned' || match.status === 'hunt') {
+          const primaryEl = getEl('scannerHudPrimaryCard');
+          const firstCand = lastResolvedCandidates[0];
+          if (primaryEl) {
+            setReticleState(match.status, 1200);
+            primaryEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia, firstCand, { candIdx: 0 });
+          }
+        }
+        return;
+      }
+      renderHudMatchCard(norm, match, false);
     }
 
     function enrichUnknownScan(norm, token, queuedEntryKey) {
@@ -891,6 +1202,12 @@
 
       if (typeof currentContext.lookupReleaseOnline !== 'function' || !isNavigatorOnline()) {
         lastHudLookupState = 'resolved';
+        const isOffline = !isNavigatorOnline();
+        const primaryEl = getEl('scannerHudPrimaryCard');
+        if (primaryEl) {
+          primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, { offline: isOffline });
+        }
+        setReticleState('new', 1200);
         if (onlineBox) {
           onlineBox.innerHTML = '<div class="preset-sub">Offline — enter metadata manually or queue code for later enrichment.</div>';
         }
@@ -923,6 +1240,11 @@
           }
           if (token === lastHudLookupToken && lastHudCode === norm.code) {
             lastHudLookupState = 'error';
+            const primaryEl = getEl('scannerHudPrimaryCard');
+            if (primaryEl) {
+              primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, {});
+            }
+            setReticleState('new', 1200);
             const box = getEl('scannerHudOnlineStatus');
             if (box) box.innerHTML = '<div class="preset-sub">Online lookup unavailable — add or queue manually.</div>';
           }
@@ -954,8 +1276,9 @@
 
       lastHudLookupToken++;
       const token = lastHudLookupToken;
-      lastHudLookupState = match.status === 'unknown' ? 'loading' : 'resolved';
-      renderHudMatchCard(norm, match);
+      const isUnknown = match.status === 'unknown';
+      lastHudLookupState = isUnknown ? 'loading' : 'resolved';
+      renderHudMatchCard(norm, match, isUnknown);
 
       let queuedKey = null;
       if (options.fromLiveCamera && batchMode && batchQueue) {
@@ -971,7 +1294,7 @@
         renderBatchTray();
       }
 
-      if (match.status === 'unknown') {
+      if (isUnknown) {
         enrichUnknownScan(norm, token, queuedKey);
       }
       return true;
@@ -983,8 +1306,7 @@
       if (!inputEl || !resultEl) return;
       const code = inputEl.value.trim();
       if (!code) {
-        resultEl.innerHTML = '';
-        resultEl.classList.add('hidden');
+        clearHudResult();
         return;
       }
       handleDetectedCode(code, 'manual', { fromLiveCamera: false });
@@ -1031,12 +1353,13 @@
           '<div class="scanner-dialog">' +
             '<div class="scanner-header">' +
               '<div class="scanner-title-group">' +
-                '<h2 class="scanner-title">Disk Crate Scanner</h2>' +
-                '<span class="scanner-stage-badge">Stage 3b · Barcode</span>' +
+                '<h2 class="scanner-title">Disk Crate</h2>' +
+                '<span id="scannerLivePill" class="scanner-live-pill idle">Idle</span>' +
               '</div>' +
               '<div class="scanner-btn-group">' +
-                '<button id="scannerViewManagerBtn" type="button" class="btn">Engine Manager</button>' +
-                '<button id="closeScannerModalBtn" type="button" class="btn">Close ✕</button>' +
+                '<button id="scannerBatchToggleBtn" type="button" class="btn">Batch: Off</button>' +
+                '<button id="scannerViewManagerBtn" type="button" class="btn">⚙ Engine</button>' +
+                '<button id="closeScannerModalBtn" type="button" class="btn" aria-label="Close scanner">✕</button>' +
               '</div>' +
             '</div>' +
 
@@ -1067,31 +1390,37 @@
                 '<div id="scannerReticle" class="scanner-reticle">' +
                   '<span id="scannerReticleLabel" class="scanner-reticle-label">Align Barcode / Spine CatNo</span>' +
                 '</div>' +
+                '<div id="scannerLightHint" class="scanner-vf-pill scanner-vf-pill--top-left hidden"></div>' +
+                '<div class="scanner-vf-controls">' +
+                  '<button id="scannerTorchBtn" type="button" class="scanner-vf-btn hidden" title="Toggle Flashlight" aria-label="Toggle flashlight">⚡</button>' +
+                  '<button id="scannerSwitchCamBtn" type="button" class="scanner-vf-btn" title="Switch Camera" aria-label="Switch camera">🔄</button>' +
+                  '<button id="scannerSoundToggleBtn" type="button" class="scanner-vf-btn" title="Sound Off" aria-label="Sound Off">🔇</button>' +
+                '</div>' +
+                '<div id="scannerCodePill" class="scanner-vf-pill scanner-vf-pill--code hidden"></div>' +
                 '<canvas id="scannerCanvas" style="display:none;"></canvas>' +
               '</div>' +
-              '<div class="scanner-hud-bar">' +
-                '<span id="scannerHudStatus" class="scanner-hud-status">Initializing WASM Worker...</span>' +
-                '<span id="scannerFrameCounter" class="count-mono">0 frames</span>' +
-              '</div>' +
-              '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
-              '<div class="scanner-controls-row">' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerStartCamBtn" type="button" class="btn btn-primary">Restart Camera</button>' +
-                  '<button id="scannerSwitchCamBtn" type="button" class="btn">Switch Camera</button>' +
-                  '<button id="scannerTorchBtn" type="button" class="btn hidden">Torch: Off</button>' +
-                '</div>' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerBatchToggleBtn" type="button" class="btn">Batch Queue: Off</button>' +
-                  '<button id="scannerSoundToggleBtn" type="button" class="btn">Sound: Off</button>' +
-                  '<button id="scannerGuideToggleBtn" type="button" class="btn">Guide: Barcode / Spine</button>' +
-                '</div>' +
+              '<div id="scannerCamErrorRow" class="scanner-cam-error-row hidden">' +
+                '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
+                '<button id="scannerStartCamBtn" type="button" class="btn">Retry Cam</button>' +
               '</div>' +
             '</section>' +
+
+            '<!-- Immediate Shop-First Result Spotlight -->' +
+            '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
 
             '<!-- Engine Manager -->' +
             '<section id="scannerManagerPanel" class="scanner-panel hidden">' +
               '<div id="scannerCapsText" class="preset-sub"></div>' +
               '<div id="scannerCacheFootprint" class="count-mono" style="font-size:12px;">Offline Scanner Cache: 0 B</div>' +
+              '<div class="scanner-diag-box">' +
+                '<div class="scanner-hud-bar">' +
+                  '<span id="scannerHudStatus" class="scanner-hud-status">Initializing WASM Worker...</span>' +
+                  '<span id="scannerFrameCounter" class="count-mono">0 frames</span>' +
+                '</div>' +
+                '<div class="scanner-btn-group">' +
+                  '<button id="scannerGuideToggleBtn" type="button" class="btn">Guide: Barcode / Spine</button>' +
+                '</div>' +
+              '</div>' +
               '<div id="scannerManagerPacksList" class="scanner-pack-list"></div>' +
               '<div class="scanner-controls-row">' +
                 '<div class="scanner-btn-group">' +
@@ -1107,11 +1436,12 @@
               '<div class="scanner-batch-header">' +
                 '<strong id="scannerBatchSummary" style="font-size:12.5px;">0 queued</strong>' +
                 '<div class="scanner-btn-group">' +
+                  '<button id="scannerBatchDefaultsToggleBtn" type="button" class="btn">Options ▾</button>' +
                   '<button id="scannerClearBatchBtn" type="button" class="btn">Clear</button>' +
-                  '<button id="scannerCommitBatchBtn" type="button" class="btn btn-primary" disabled>Add All to Collection (0)</button>' +
+                  '<button id="scannerCommitBatchBtn" type="button" class="btn btn-primary" disabled>Add All (0)</button>' +
                 '</div>' +
               '</div>' +
-              '<div class="scanner-batch-defaults">' +
+              '<div id="scannerBatchDefaultsRow" class="scanner-batch-defaults hidden">' +
                 '<input id="scannerBatchShop" class="drawer-input" type="text" placeholder="Shop (optional)" />' +
                 '<input id="scannerBatchDate" class="drawer-input" type="text" placeholder="Date YYYY-MM-DD" />' +
                 '<input id="scannerBatchCategory" class="drawer-input" type="text" placeholder="Category (optional)" />' +
@@ -1119,16 +1449,12 @@
               '<div id="scannerBatchList" class="scanner-batch-list"></div>' +
             '</section>' +
 
-            '<!-- Always-Available Manual Fallback / Offline Lookup -->' +
+            '<!-- Compact Manual Lookup Footer -->' +
             '<div class="scanner-manual-box">' +
-              '<label for="scannerManualInput" style="font-size:11.5px; font-weight:700; color:var(--text-muted);">' +
-                'Manual / Keyboard Barcode or Catalog # Lookup (Hunt + Owned DB)' +
-              '</label>' +
               '<div class="scanner-manual-row">' +
-                '<input id="scannerManualInput" class="drawer-input" type="text" placeholder="e.g. 4547366611397 or CPCA-1004" />' +
-                '<button id="scannerManualSubmitBtn" type="button" class="btn">Lookup Code</button>' +
+                '<input id="scannerManualInput" class="drawer-input" type="text" placeholder="Manual barcode or catalog # (e.g. KSCL-737)" aria-label="Manual barcode or catalog number" />' +
+                '<button id="scannerManualSubmitBtn" type="button" class="btn">Lookup</button>' +
               '</div>' +
-              '<div id="scannerManualResult" class="hidden"></div>' +
             '</div>' +
           '</div>';
         document.body.appendChild(backdrop);
@@ -1211,6 +1537,14 @@
           if (ret) ret.classList.toggle('scanner-reticle--square', squareReticle);
           if (lbl) lbl.textContent = squareReticle ? 'Align Front Cover (Square Guide)' : 'Align Barcode / Spine CatNo';
           guideBtn.textContent = squareReticle ? 'Guide: Square Cover' : 'Guide: Barcode / Spine';
+        });
+      }
+
+      const batchDefaultsToggleBtn = getEl('scannerBatchDefaultsToggleBtn');
+      if (batchDefaultsToggleBtn) {
+        batchDefaultsToggleBtn.addEventListener('click', function () {
+          batchDefaultsOpen = !batchDefaultsOpen;
+          renderBatchTray();
         });
       }
 
@@ -1318,25 +1652,68 @@
 
       const manualResult = getEl('scannerManualResult');
       if (manualResult) {
-        manualResult.addEventListener('click', function (e) {
+        manualResult.addEventListener('error', function (e) {
+          const img = e && e.target;
+          if (img && img.tagName === 'IMG' && img.parentNode) {
+            img.parentNode.innerHTML = '<span>💿</span>';
+          }
+        }, true);
+
+        manualResult.addEventListener('click', async function (e) {
           const btn = e && e.target && (typeof e.target.closest === 'function'
-            ? e.target.closest('[data-scanner-jump], [data-scanner-add], [data-scanner-acquire], [data-scanner-queue], [data-scanner-queue-cand], [data-scanner-edit-cand]')
+            ? e.target.closest('[data-scanner-clear], [data-scanner-jump], [data-scanner-add], [data-scanner-acquire], [data-scanner-found-add], [data-scanner-quick-add], [data-scanner-add-hunt], [data-scanner-add-hunt-code], [data-scanner-queue], [data-scanner-queue-cand], [data-scanner-edit-cand]')
             : e.target);
           if (!btn || typeof btn.getAttribute !== 'function') return;
+
+          if (btn.getAttribute('data-scanner-clear')) {
+            clearHudResult();
+            return;
+          }
+
           const jumpMode = btn.getAttribute('data-scanner-jump');
           const targetId = btn.getAttribute('data-target-id');
           const addCode = btn.getAttribute('data-scanner-add');
           const acquireId = btn.getAttribute('data-scanner-acquire');
+          const foundAddHuntId = btn.getAttribute('data-scanner-found-add');
+          const quickAddIdx = btn.getAttribute('data-scanner-quick-add');
+          const addHuntIdx = btn.getAttribute('data-scanner-add-hunt');
+          const addHuntCode = btn.getAttribute('data-scanner-add-hunt-code');
           const queueCode = btn.getAttribute('data-scanner-queue');
           const queueCandIdx = btn.getAttribute('data-scanner-queue-cand');
           const editCandIdx = btn.getAttribute('data-scanner-edit-cand');
 
+          async function runAndRefresh(fn) {
+            btn.disabled = true;
+            try {
+              await fn();
+              refreshCurrentHud();
+              renderBatchTray();
+            } finally {
+              btn.disabled = false;
+            }
+          }
+
           if (jumpMode && targetId && typeof currentContext.onJumpToItem === 'function') {
             close();
             currentContext.onJumpToItem(jumpMode, targetId);
+          } else if (foundAddHuntId && typeof currentContext.foundAndAddHuntItem === 'function') {
+            const candIdxAttr = btn.getAttribute('data-cand-idx');
+            const cand = candIdxAttr !== null
+              ? (lastResolvedCandidates[parseInt(candIdxAttr, 10)] || null)
+              : (lastResolvedCandidates[0] || null);
+            await runAndRefresh(function () { return currentContext.foundAndAddHuntItem(foundAddHuntId, cand, lastHudCode); });
+          } else if (quickAddIdx !== null && typeof currentContext.quickAddReleaseFromScanner === 'function') {
+            const cand = lastResolvedCandidates[parseInt(quickAddIdx, 10)] || null;
+            await runAndRefresh(function () { return currentContext.quickAddReleaseFromScanner(cand, lastHudCode); });
+          } else if (addHuntIdx !== null && typeof currentContext.addScannedItemToHunt === 'function') {
+            const cand = lastResolvedCandidates[parseInt(addHuntIdx, 10)] || null;
+            await runAndRefresh(function () { return currentContext.addScannedItemToHunt(cand, lastHudCode); });
+          } else if (addHuntCode && typeof currentContext.addScannedItemToHunt === 'function') {
+            await runAndRefresh(function () { return currentContext.addScannedItemToHunt(null, addHuntCode); });
           } else if (acquireId && typeof currentContext.onMarkHuntAcquired === 'function') {
             currentContext.onMarkHuntAcquired(acquireId);
-            runManualLookup();
+            refreshCurrentHud();
+            renderBatchTray();
           } else if (queueCode && batchQueue) {
             const norm = normalizeCode(queueCode);
             const match = typeof currentContext.lookupCodeLocally === 'function'
@@ -1400,10 +1777,15 @@
       }
 
       batchMode = currentContext.appMode === 'collection';
+      batchDefaultsOpen = false;
       lastHudLookupState = 'idle';
       lastHudCode = '';
       lastResolvedCandidates = [];
       onlineLookupCache.clear();
+      setCodePill('');
+      setLightHint('');
+      setReticleState('idle');
+      setLivePill(isNavigatorOnline() ? 'idle' : 'offline', isNavigatorOnline() ? 'Idle' : 'Offline');
       updateModeToggleButtons();
 
       activeManager =
@@ -1462,6 +1844,10 @@
 
     function close() {
       isOpen = false;
+      setReticleState('idle');
+      setLightHint('');
+      setCodePill('');
+      setLivePill('idle', 'Idle');
       teardownWorkerAndCamera();
       const modal = getEl('scannerModal');
       if (modal) modal.classList.remove('open');

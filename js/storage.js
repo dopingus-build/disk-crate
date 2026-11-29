@@ -106,7 +106,8 @@
       checklistKey: prefix + '_checklist_v2',
       coverCacheKey: prefix + '_cover_cache_v6',
       viewModeKey: prefix + '_view_mode_v1',
-      noteDismissedKey: prefix + '_note_dismissed_v1'
+      noteDismissedKey: prefix + '_note_dismissed_v1',
+      huntAdditionsKey: prefix + '_hunt_additions_v1'
     };
   }
 

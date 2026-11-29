@@ -305,6 +305,62 @@
     return merged;
   }
 
+  function normalizeHuntAdditions(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seenKeys = new Set();
+    for (let i = 0; i < raw.length && out.length < 200; i++) {
+      const src = raw[i];
+      if (!src || typeof src !== 'object') continue;
+      const id = String(src.id || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+      const artist = String(src.artist || '').trim();
+      const title = String(src.title || '').trim();
+      if (!id || !artist || !title) continue;
+      const cat = String(src.regCatNo || '').trim().replace(/[～〜]/g, '~').toUpperCase();
+      const bc = String(src.barcode || '').replace(/[\s-]+/g, '').trim();
+      if (seenKeys.has('id:' + id) || (cat && seenKeys.has('cat:' + cat)) || (bc && seenKeys.has('bc:' + bc))) continue;
+      seenKeys.add('id:' + id);
+      if (cat) seenKeys.add('cat:' + cat);
+      if (bc) seenKeys.add('bc:' + bc);
+      const item = {
+        id: id,
+        category: String(src.category || 'Uncategorized').trim() || 'Uncategorized',
+        artist: artist,
+        title: title,
+        regCatNo: cat || bc || id.toUpperCase(),
+        catalog: String(src.catalog || cat || bc || '').trim()
+      };
+      ['artistJa', 'titleJa', 'barcode', 'mbid', 'filing', 'price', 'kana', 'priority', 'recommendedShops', 'trackSource'].forEach(function (f) {
+        if (typeof src[f] === 'string' && src[f].trim()) {
+          item[f] = f === 'barcode' ? bc : src[f].trim();
+        }
+      });
+      if (Number.isFinite(Number(src.addedAt)) && Number(src.addedAt) >= 0) {
+        item.addedAt = Math.floor(Number(src.addedAt));
+      }
+      if (Array.isArray(src.tracks) && src.tracks.length > 0) {
+        item.tracks = src.tracks;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  function mergeHuntAdditions(localList, cloudList) {
+    return normalizeHuntAdditions((Array.isArray(cloudList) ? cloudList : []).concat(Array.isArray(localList) ? localList : []));
+  }
+
+  function readHuntAdditionsFromStorage(storageApi, prefix) {
+    if (!storageApi || typeof storageApi.safeGetItem !== 'function' || !prefix) return [];
+    const raw = storageApi.safeGetItem(prefix + '_hunt_additions_v1');
+    if (!raw) return [];
+    try {
+      return normalizeHuntAdditions(JSON.parse(raw));
+    } catch (e) {
+      return [];
+    }
+  }
+
   function mergeCatalogState(localEntry, cloudEntry) {
     if (!cloudEntry) return localEntry;
     if (!localEntry) return cloudEntry;
@@ -344,7 +400,7 @@
     const mergedCovers = mergeCustomCovers(localCoversAsCache, cloudCoversAsCache, mergedSelectedVariants);
     const extracted = extractCustomCovers(mergedCovers);
 
-    return {
+    const out = {
       updatedAt: Math.max(localTs, cloudTs),
       checklist: mergedChecklist,
       customCovers: extracted.customCovers,
@@ -352,6 +408,11 @@
       viewMode: newer.viewMode === 'single' ? 'single' : 'grid',
       noteDismissed: !!newer.noteDismissed
     };
+    const mergedAdditions = mergeHuntAdditions(localEntry.huntAdditions, cloudEntry.huntAdditions);
+    if (mergedAdditions.length > 0) {
+      out.huntAdditions = mergedAdditions;
+    }
+    return out;
   }
 
   function readSyncMeta(storageApi) {
@@ -430,7 +491,8 @@
     const viewMode = storageApi.safeGetItem(prefix + '_view_mode_v1') === 'single' ? 'single' : 'grid';
     const noteDismissed = storageApi.safeGetItem(prefix + '_note_dismissed_v1') === '1';
 
-    return {
+    const huntAdditions = readHuntAdditionsFromStorage(storageApi, prefix);
+    const out = {
       updatedAt: Number(updatedAt) || 0,
       checklist: checklist,
       customCovers: extracted.customCovers,
@@ -438,6 +500,8 @@
       viewMode: viewMode,
       noteDismissed: noteDismissed
     };
+    if (huntAdditions.length > 0) out.huntAdditions = huntAdditions;
+    return out;
   }
 
   function buildLocalSyncPayload(storageApi, activeCatalogUrl, activePrefix, activeState, nowMs) {
@@ -449,7 +513,8 @@
     prefixes.forEach(function (prefix) {
       if (prefix === activePrefix && activeState) {
         const extracted = extractCustomCovers(activeState.coverCache);
-        catalogs[prefix] = {
+        const huntAdditions = readHuntAdditionsFromStorage(storageApi, prefix);
+        const entry = {
           updatedAt: Number(meta.catalogs[prefix]) || ts,
           checklist: normalizeChecklistMap(activeState.acquiredMap),
           customCovers: extracted.customCovers,
@@ -457,6 +522,8 @@
           viewMode: activeState.viewMode === 'single' ? 'single' : 'grid',
           noteDismissed: storageApi && storageApi.safeGetItem(prefix + '_note_dismissed_v1') === '1'
         };
+        if (huntAdditions.length > 0) entry.huntAdditions = huntAdditions;
+        catalogs[prefix] = entry;
       } else {
         const entry = readCatalogEntryFromStorage(storageApi, prefix, meta.catalogs[prefix] || 0);
         if (entry) catalogs[prefix] = entry;
@@ -502,6 +569,12 @@
           storageApi.safeSetItem(prefix + '_note_dismissed_v1', '1');
         } else if (typeof storageApi.safeRemoveItem === 'function') {
           storageApi.safeRemoveItem(prefix + '_note_dismissed_v1');
+        }
+        const mergedAdditions = normalizeHuntAdditions(mergedEntry.huntAdditions);
+        if (mergedAdditions.length > 0) {
+          storageApi.safeSetItem(prefix + '_hunt_additions_v1', JSON.stringify(mergedAdditions));
+        } else if (typeof storageApi.safeRemoveItem === 'function') {
+          storageApi.safeRemoveItem(prefix + '_hunt_additions_v1');
         }
       }
     });
@@ -981,19 +1054,19 @@
     };
   }
 
-  async function pushOwnedSheetSync(syncApiUrl, token, googleSheetUrl, fetchFn) {
+  async function postAuthedSheetRequest(syncApiUrl, token, endpointPath, payload, fetchFn) {
     const fn = fetchFn || (root && root.fetch) || (typeof fetch === 'function' ? fetch : null);
     const base = cleanConfigSyncUrl(syncApiUrl);
     if (!fn || !base || !token) return { ok: false, offline: true };
 
     try {
-      const res = await fn(base + '/api/collection/sheet-sync', {
+      const res = await fn(base + endpointPath, {
         method: 'POST',
         headers: {
           Authorization: 'Bearer ' + token,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ googleSheetUrl: googleSheetUrl })
+        body: JSON.stringify(payload || {})
       });
       if (res.status === 401) return { ok: false, unauthorized: true };
       const body = await res.json().catch(function () { return {}; });
@@ -1018,15 +1091,39 @@
       if (!res.ok || !body.ok) {
         return { ok: false, error: (body && body.error) || ('HTTP ' + res.status) };
       }
-      return {
-        ok: true,
-        writtenRows: Number(body.writtenRows) || 0,
-        tabTitle: body.tabTitle || null,
-        resetsAt: body.resetsAt || null
-      };
+      return body;
     } catch (err) {
       return { ok: false, offline: true, error: err && err.message ? err.message : String(err) };
     }
+  }
+
+  async function pushOwnedSheetSync(syncApiUrl, token, googleSheetUrl, fetchFn) {
+    const res = await postAuthedSheetRequest(syncApiUrl, token, '/api/collection/sheet-sync', { googleSheetUrl: googleSheetUrl }, fetchFn);
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      writtenRows: Number(res.writtenRows) || 0,
+      tabTitle: res.tabTitle || null,
+      resetsAt: res.resetsAt || null
+    };
+  }
+
+  async function appendHuntItemToGoogleSheet(syncApiUrl, token, googleSheetUrl, item, fetchFn) {
+    const res = await postAuthedSheetRequest(
+      syncApiUrl,
+      token,
+      '/api/hunt/sheet-append',
+      { googleSheetUrl: googleSheetUrl, item: item },
+      fetchFn
+    );
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      alreadyExists: !!res.alreadyExists,
+      appendedRows: Number(res.appendedRows) || 0,
+      tabTitle: res.tabTitle || null,
+      resetsAt: res.resetsAt || null
+    };
   }
 
   const syncApi = {
@@ -1041,6 +1138,7 @@
     buildLoginUrl: buildLoginUrl,
     extractCustomCovers: extractCustomCovers,
     mergeCustomCovers: mergeCustomCovers,
+    normalizeHuntAdditions: normalizeHuntAdditions,
     mergeCatalogState: mergeCatalogState,
     markPrefixUpdated: markPrefixUpdated,
     buildLocalSyncPayload: buildLocalSyncPayload,
@@ -1052,7 +1150,8 @@
     pullAllCollectionDeltas: pullAllCollectionDeltas,
     pushCollectionBatch: pushCollectionBatch,
     syncOwnedCollection: syncOwnedCollection,
-    pushOwnedSheetSync: pushOwnedSheetSync
+    pushOwnedSheetSync: pushOwnedSheetSync,
+    appendHuntItemToGoogleSheet: appendHuntItemToGoogleSheet
   };
 
   if (root) {

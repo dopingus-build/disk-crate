@@ -1731,9 +1731,9 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
         }
       });
       await elements.get('scannerTorchBtn').trigger('click');
-      assert.equal(elements.get('scannerTorchBtn').textContent, 'Torch: On');
+      assert.equal(elements.get('scannerTorchBtn').textContent, '⚡ On');
       await elements.get('scannerTorchBtn').trigger('click');
-      assert.equal(elements.get('scannerTorchBtn').textContent, 'Torch: Off');
+      assert.equal(elements.get('scannerTorchBtn').textContent, '⚡');
 
       elements.get('scannerManualInput').value = 'CAT-1';
       await elements.get('scannerManualGoBtn').trigger('click');
@@ -2431,7 +2431,9 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
       'scannerPreDownloadAllBtn', 'scannerBackToScanBtn', 'scannerWipeBtn', 'scannerBatchTray',
       'scannerBatchSummary', 'scannerClearBatchBtn', 'scannerCommitBatchBtn', 'scannerBatchShop',
       'scannerBatchDate', 'scannerBatchCategory', 'scannerBatchList', 'scannerManualInput',
-      'scannerManualSubmitBtn', 'scannerManualResult', 'scannerHudOnlineStatus', 'scannerReticle', 'scannerReticleLabel'
+      'scannerManualSubmitBtn', 'scannerManualResult', 'scannerHudOnlineStatus', 'scannerReticle', 'scannerReticleLabel',
+      'scannerLivePill', 'scannerLightHint', 'scannerCodePill', 'scannerCamErrorRow',
+      'scannerDetailsDrawer', 'scannerDetailsSummary', 'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow'
     ];
     uiIds.forEach((id) => elements.set(id, makeUiEl(id)));
 
@@ -2885,7 +2887,9 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
       'scannerPreDownloadAllBtn', 'scannerBackToScanBtn', 'scannerWipeBtn', 'scannerBatchTray',
       'scannerBatchSummary', 'scannerClearBatchBtn', 'scannerCommitBatchBtn', 'scannerBatchShop',
       'scannerBatchDate', 'scannerBatchCategory', 'scannerBatchList', 'scannerManualInput',
-      'scannerManualSubmitBtn', 'scannerManualResult', 'scannerHudOnlineStatus', 'scannerReticle', 'scannerReticleLabel'
+      'scannerManualSubmitBtn', 'scannerManualResult', 'scannerHudOnlineStatus', 'scannerReticle', 'scannerReticleLabel',
+      'scannerLivePill', 'scannerLightHint', 'scannerCodePill', 'scannerCamErrorRow',
+      'scannerDetailsDrawer', 'scannerDetailsSummary', 'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow'
     ].forEach((id) => elsA.set(id, mkEl(id)));
 
     const noDecBox = {
@@ -3313,6 +3317,411 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         await corrEls.get('scannerWipeBtn').trigger('click');
       } finally {
         uiCorr.close();
+      }
+
+      // Shop-First UI: calm Loading, thumb fallback, light hints, Options toggle, Scan Next, Found & Add, + Collection, + Hunt
+      const shopEls = new Map();
+      [
+        'scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+        'scannerLivePill', 'scannerLightHint', 'scannerCodePill', 'scannerCamErrorRow', 'scannerCamError',
+        'scannerReticle', 'scannerReticleLabel', 'scannerTorchBtn', 'scannerSwitchCamBtn', 'scannerSoundToggleBtn',
+        'scannerBatchToggleBtn', 'scannerViewManagerBtn', 'closeScannerModalBtn', 'scannerManualInput',
+        'scannerManualSubmitBtn', 'scannerManualResult', 'scannerHudPrimaryCard', 'scannerDetailsDrawer',
+        'scannerDetailsSummary', 'scannerHudOnlineStatus', 'scannerBatchTray', 'scannerBatchSummary',
+        'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow', 'scannerClearBatchBtn', 'scannerCommitBatchBtn',
+        'scannerBatchShop', 'scannerBatchDate', 'scannerBatchCategory', 'scannerBatchList',
+        'scannerVideo', 'scannerCanvas', 'scannerHudStatus', 'scannerFrameCounter', 'scannerConfirmDownloadBtn', 'scannerManagerPacksList'
+      ].forEach((id) => shopEls.set(id, mkEl(id)));
+
+      let timerCb = null;
+      const shopBox = {
+        DiskCrate: { scannerManager: scannerManagerMod, scannerDecoders: scannerDecodersMod },
+        ArrayBuffer, Uint8Array, Uint8ClampedArray, Response, Promise, Date, Math, Number, Set, Map,
+        navigator: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+        document: { visibilityState: 'visible', body: { appendChild() {} }, createElement: (t) => mkEl(t), getElementById: (id) => shopEls.get(id) || null, addEventListener() {} },
+        setTimeout: (fn) => { timerCb = fn; return { unref() {} }; },
+        clearTimeout: () => { timerCb = null; },
+        setInterval: () => 9,
+        clearInterval: () => {}
+      };
+      shopBox.window = shopBox; shopBox.self = shopBox; shopBox.globalThis = shopBox;
+      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), shopBox, { filename: UI_PATH });
+      const uiShop = shopBox.DiskCrate.scannerUI;
+
+      class HintWorker {
+        constructor() { this.onmessage = null; }
+        postMessage(m) {
+          if (m.type === 'init') this.onmessage({ data: { type: 'ready' } });
+          else if (m.type === 'frame') this.onmessage({ data: { type: 'frame-result', framesProcessed: 1, luma: 15, hint: m.width === 64 ? 'ready' : 'low-light', matches: [] } });
+        }
+        emitHint(hint) {
+          this.onmessage({ data: { type: 'frame-result', framesProcessed: 2, luma: 20, hint, matches: [] } });
+        }
+        terminate() {}
+      }
+
+      const huntSet = new Map();
+      const ownedSet = new Map();
+      let resolvePendingLookup;
+      const workerRef = { current: null };
+      class TrackedHintWorker extends HintWorker {
+        constructor(url) { super(url); workerRef.current = this; }
+      }
+
+      try {
+        await uiShop.open({
+          appMode: 'collection',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          getLocalCoverUrl: (mode, id) => (mode === 'hunt' && id === 'h-1' ? 'https://covers.local/h1.jpg' : ''),
+          lookupCodeLocally: (code) => {
+            if (ownedSet.has(code)) return { status: 'owned', owned: ownedSet.get(code) };
+            if (huntSet.has(code)) return { status: 'hunt', hunt: huntSet.get(code), acquired: false };
+            if (code === 'HNT-1') return { status: 'hunt', hunt: { id: 'h-1', artist: 'A1', title: 'T1', regCatNo: 'HNT-1' }, acquired: false };
+            return { status: 'unknown', code };
+          },
+          lookupReleaseOnline: (code) => {
+            if (code === '4988002555555') {
+              return new Promise((r) => { resolvePendingLookup = r; });
+            }
+            if (code === '4988002666666') {
+              return Promise.resolve([{ artist: 'MB Art', title: 'MB Disc', catNo: 'MBC-1', barcode: '4988002666666', mbid: '11111111-1111-1111-1111-111111111111', tracks: [{ number: 1, title: 'Track 1' }] }]);
+            }
+            if (code === '4988002666667') {
+              return Promise.resolve([{ artist: 'Hunt Cand Art', title: 'Hunt Cand Title', catNo: 'HC-2', barcode: '4988002666667', tracks: [] }]);
+            }
+            return Promise.resolve([]);
+          },
+          foundAndAddHuntItem: async (huntId) => {
+            const rec = { id: 'owned-' + huntId, artist: 'A1', title: 'T1', catNo: 'HNT-1' };
+            ownedSet.set('HNT-1', rec);
+            return { ok: true, owned: rec };
+          },
+          quickAddReleaseFromScanner: async (cand, code) => {
+            const rec = { id: 'owned-quick', artist: cand.artist, title: cand.title, catNo: cand.catNo };
+            ownedSet.set(code, rec);
+            return { ok: true, owned: rec };
+          },
+          addScannedItemToHunt: async (cand, code) => {
+            const h = { id: 'hunt-new-' + code, artist: (cand && cand.artist) || 'Code', title: (cand && cand.title) || code, regCatNo: (cand && cand.catNo) || code };
+            huntSet.set(code, h);
+            return { ok: true, hunt: h };
+          }
+        });
+
+        await shopEls.get('scannerConfirmDownloadBtn').trigger('click');
+
+        // 1) Light hints + Options collapse toggle
+        workerRef.current.emitHint('low-light');
+        assert.equal(shopEls.get('scannerLightHint').textContent, 'Low light — try ⚡');
+        workerRef.current.emitHint('glare');
+        assert.equal(shopEls.get('scannerLightHint').textContent, 'Glare — tilt disc');
+        workerRef.current.emitHint('ready');
+        assert.equal(shopEls.get('scannerLightHint').classList.contains('hidden'), true);
+
+        await shopEls.get('scannerBatchDefaultsToggleBtn').trigger('click');
+        assert.equal(shopEls.get('scannerBatchDefaultsToggleBtn').textContent, 'Options ▴');
+        assert.equal(shopEls.get('scannerBatchDefaultsRow').classList.contains('hidden'), false);
+
+        // 2) Calm Looking up state + reticle loading -> mbid cover fallback -> quick-add + Collection
+        uiShop.handleDetectedCode('4988002555555', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('Looking up'));
+        assert.equal(shopEls.get('scannerReticle').classList.contains('scanner-reticle--loading'), true);
+        resolvePendingLookup([]);
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('Not Found'));
+        if (timerCb) timerCb();
+        assert.equal(shopEls.get('scannerReticle').classList.contains('scanner-reticle--new'), false);
+
+        // Trigger image error fallback on #scannerManualResult
+        const fakeImg = { tagName: 'IMG', parentNode: { innerHTML: '' } };
+        await shopEls.get('scannerManualResult').trigger('error', { target: fakeImg });
+        assert.equal(fakeImg.parentNode.innerHTML, '<span>💿</span>');
+
+        // Resolve new release with mbid -> quick-add to Collection -> flips to Already Owned
+        await uiShop.handleDetectedCode('4988002666666', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('https://coverartarchive.org/release/11111111-1111-1111-1111-111111111111/front-500'));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-quick-add' ? '0' : null) }) }
+        });
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('Already Owned'));
+
+        // Scan Next clears HUD & code pill
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-clear' ? '1' : null) }) }
+        });
+        assert.equal(shopEls.get('scannerManualResult').classList.contains('hidden'), true);
+        assert.equal(shopEls.get('scannerCodePill').classList.contains('hidden'), true);
+
+        // Unknown code -> + Hunt (data-scanner-add-hunt-code) -> updates HUD to On Hunt List
+        await uiShop.handleDetectedCode('7777777777770', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt-code' ? '7777777777770' : null) }) }
+        });
+        assert.ok(huntSet.has('7777777777770'));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('On Hunt List'));
+
+        // Candidate + Hunt (data-scanner-add-hunt)
+        await uiShop.handleDetectedCode('4988002666667', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt' ? '0' : null) }) }
+        });
+        assert.ok(huntSet.has('4988002666667'));
+
+        // Hunt Hit -> Found & Add (data-scanner-found-add) -> moves to Already Owned
+        await uiShop.handleDetectedCode('HNT-1', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('https://covers.local/h1.jpg'));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'h-1' : null) }) }
+        });
+        assert.ok(ownedSet.has('HNT-1'));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('Already Owned'));
+
+        // Non-IMG error target, non-matching click target, Options close toggle, candidate Found & Add (acquired Hunt + candIdx), and minimal candidate
+        await shopEls.get('scannerManualResult').trigger('error', { target: { tagName: 'DIV' } });
+        await shopEls.get('scannerManualResult').trigger('click', { target: { closest: () => null } });
+        await shopEls.get('scannerBatchDefaultsToggleBtn').trigger('click');
+        assert.equal(shopEls.get('scannerBatchDefaultsToggleBtn').textContent, 'Options ▾');
+
+        // Acquired Hunt match via online candidate + data-cand-idx on Found & Add
+        await uiShop.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: false, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: false }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: (code) => {
+            if (code === 'HNT-ACQ') return { status: 'hunt', hunt: { id: 'h-acq', artist: 'AcqArt', title: 'AcqTitle', regCatNo: 'HNT-ACQ' }, acquired: true };
+            if (code === 'HNT-ACQ-BC' && huntSet.has('h-acq-added')) return { status: 'owned', owned: { id: 'o-acq', artist: 'AcqArt', title: 'AcqTitle', catNo: 'HNT-ACQ' } };
+            return { status: 'unknown', code };
+          },
+          lookupReleaseOnline: async () => [{ artist: '', title: '', catNo: 'HNT-ACQ', tracks: [] }],
+          foundAndAddHuntItem: async (huntId, cand) => {
+            if (huntId === 'h-acq') huntSet.set('h-acq-added', { id: 'o-acq', catNo: cand ? cand.catNo : 'HNT-ACQ' });
+            return { ok: true };
+          }
+        });
+        assert.equal(shopEls.get('scannerLivePill').textContent, 'Offline');
+        await uiShop.handleDetectedCode('HNT-ACQ', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('On Hunt List · Acquired ✓'));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'h-acq' : k === 'data-cand-idx' ? '0' : null) }) }
+        });
+
+        // Camera failure while offline (with cached packs so live worker + no-mediaDevices offline startCamera + offline frame run)
+        await uiShop.open({
+          appMode: 'hunt',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: false, mediaDevices: null },
+          globalObj: { navigator: { onLine: false }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        await shopEls.get('scannerConfirmDownloadBtn').trigger('click');
+        workerRef.current.emitHint('ready');
+        assert.equal(shopEls.get('scannerLivePill').textContent, 'Offline');
+        await uiShop.handleDetectedCode('9999999999999', 'manual', { fromLiveCamera: false });
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('Offline'));
+
+        await uiShop.open({
+          appMode: 'collection',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: (code) => ({ status: 'unknown', code }),
+          lookupReleaseOnline: async () => [{
+            artist: 'Cover Art',
+            title: 'Cover Title',
+            catNo: 'CV-1',
+            coverUrl: 'https://itunes.example/cover600.jpg',
+            editionLabel: 'Special',
+            tracks: [{ number: 1, title: 'T1' }, { number: 2, title: 'T2' }, { number: 3, title: 'T3' }, { number: 4, title: 'T4' }]
+          }]
+        });
+        await uiShop.handleDetectedCode('4988002444444', 'manual', { fromLiveCamera: false });
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(shopEls.get('scannerHudPrimaryCard').innerHTML.includes('https://itunes.example/cover600.jpg'));
+        await shopEls.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-queue-cand' ? '0' : null) }) }
+        });
+        await shopEls.get('scannerBatchToggleBtn').trigger('click');
+        assert.equal(shopEls.get('scannerBatchToggleBtn').textContent, 'Batch: Off');
+
+        // Sparse candidate missing artist/title/tracks/cover + empty code + null online candidates + BatchQueue === null (isolated DOM map!)
+        const noDecShopEls = new Map();
+        Array.from(shopEls.keys()).forEach((k) => noDecShopEls.set(k, mkEl(k)));
+        const noDecShopBox = Object.assign({}, shopBox, {
+          DiskCrate: { scannerManager: scannerManagerMod },
+          document: { visibilityState: 'visible', body: { appendChild() {} }, createElement: (t) => mkEl(t), getElementById: (id) => noDecShopEls.get(id) || null, addEventListener() {} }
+        });
+        noDecShopBox.window = noDecShopBox; noDecShopBox.self = noDecShopBox; noDecShopBox.globalThis = noDecShopBox;
+        vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), noDecShopBox, { filename: UI_PATH });
+        const uiShopNoDec = noDecShopBox.DiskCrate.scannerUI;
+        try {
+          let foundNoIdxCalls = 0;
+          await uiShopNoDec.open({
+            appMode: 'hunt',
+            cachesImpl: makeMockCacheStorage(),
+            cryptoImpl: crypto.webcrypto,
+            storage: makeMemoryStorage(),
+            fetchImpl: fetchMf,
+            WorkerCtor: TrackedHintWorker,
+            navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+            globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+            lookupCodeLocally: () => ({ status: 'unknown', code: '' }),
+            lookupCandidateLocally: (c) => (c && c.artist === 'X'
+              ? { status: 'hunt', hunt: { id: 'h-no-cat', artist: 'X', title: 'Y' } }
+              : { status: 'unknown' }),
+            lookupReleaseOnline: async (c) => (
+              c === '4988002888111'
+                ? [{ artist: 'X', title: 'Y' }]
+                : c === '4988002888113'
+                  ? null
+                  : [{ catNo: 'ONLY-CAT' }]
+            ),
+            foundAndAddHuntItem: async () => { foundNoIdxCalls++; return { ok: true }; },
+            addScannedItemToHunt: async () => ({ ok: true }),
+            onMarkHuntAcquired: () => true
+          });
+          assert.equal(uiShopNoDec.handleDetectedCode('', 'manual', { fromLiveCamera: false }), false);
+          await uiShopNoDec.handleDetectedCode('4988002888112', 'manual', { fromLiveCamera: false });
+          await new Promise((r) => setTimeout(r, 15));
+          assert.ok(noDecShopEls.get('scannerHudPrimaryCard').innerHTML.includes('Unknown Artist'));
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt' ? '0' : null) }) }
+          });
+
+          await uiShopNoDec.handleDetectedCode('4988002888111', 'manual', { fromLiveCamera: false });
+          await new Promise((r) => setTimeout(r, 15));
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'h-no-cat' : null) }) }
+          });
+          assert.equal(foundNoIdxCalls, 1);
+
+          // null response from lookupReleaseOnline -> sync Looking up (no batchQueue) -> Not Found -> clearHudResult (no scanCooldown) + refreshCurrentHud w/o lookupCodeLocally
+          const pendingSync = uiShopNoDec.handleDetectedCode('4988002888113', 'manual', { fromLiveCamera: false });
+          assert.ok(noDecShopEls.get('scannerHudPrimaryCard').innerHTML.includes('Looking up'));
+          await pendingSync;
+          await new Promise((r) => setTimeout(r, 15));
+          assert.ok(noDecShopEls.get('scannerHudPrimaryCard').innerHTML.includes('Not Found'));
+          assert.equal(noDecShopEls.get('scannerDetailsDrawer').classList.contains('hidden'), true);
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-acquire' ? 'h-no-cat' : null) }) }
+          });
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-clear' ? '1' : null) }) }
+          });
+          assert.equal(noDecShopEls.get('scannerManualResult').classList.contains('hidden'), true);
+
+          // Online lookup reject when batchQueue === null & refreshCurrentHud when lookupCodeLocally is omitted + commitScannedBatch returning ok:false
+          await uiShopNoDec.open({
+            appMode: 'collection',
+            cachesImpl: makeMockCacheStorage(),
+            cryptoImpl: crypto.webcrypto,
+            storage: makeMemoryStorage(),
+            fetchImpl: fetchMf,
+            WorkerCtor: TrackedHintWorker,
+            navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+            globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+            lookupReleaseOnline: async () => { throw new Error('lookup err'); },
+            foundAndAddHuntItem: async () => ({ ok: true })
+          });
+          await uiShopNoDec.handleDetectedCode('4988002888114', 'manual', { fromLiveCamera: false });
+          await new Promise((r) => setTimeout(r, 15));
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'h-x' : null) }) }
+          });
+
+          // Live camera with scanCooldown === null & batchQueue === null & missing #scannerManualInput
+          noDecShopEls.delete('scannerManualInput');
+          noDecShopEls.get('scannerManualResult').classList.add('hidden');
+          assert.equal(uiShopNoDec.handleDetectedCode('4988002888115', '', { fromLiveCamera: true }), true);
+          assert.equal(uiShopNoDec.handleDetectedCode('4988002888115', '', { fromLiveCamera: true }), false);
+          await noDecShopEls.get('scannerManualSubmitBtn').trigger('click');
+          noDecShopEls.set('scannerManualInput', mkEl('scannerManualInput'));
+          const savedNoDecRes = noDecShopEls.get('scannerManualResult');
+          noDecShopEls.delete('scannerManualResult');
+          await noDecShopEls.get('scannerManualSubmitBtn').trigger('click');
+          noDecShopEls.set('scannerManualResult', savedNoDecRes);
+
+          // [null] candidate hits matchCandidateLocally(!cand) guard
+          await uiShopNoDec.open({
+            appMode: 'hunt',
+            cachesImpl: makeMockCacheStorage(),
+            cryptoImpl: crypto.webcrypto,
+            storage: makeMemoryStorage(),
+            fetchImpl: fetchMf,
+            WorkerCtor: TrackedHintWorker,
+            navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+            globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+            lookupReleaseOnline: async () => [null]
+          });
+          await uiShopNoDec.handleDetectedCode('4988002888117', 'manual', { fromLiveCamera: false });
+          await new Promise((r) => setTimeout(r, 15));
+          // Worker error without .error/.message + missing optional callbacks on click
+          workerRef.current.onmessage({ data: { type: 'error' } });
+          workerRef.current.onerror({});
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add' ? '4988002888117' : null) }) }
+          });
+          await noDecShopEls.get('scannerManualResult').trigger('click', {
+            target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-jump' ? 'hunt' : k === 'data-target-id' ? 'x' : null) }) }
+          });
+        } finally {
+          uiShopNoDec.close();
+        }
+
+        // Batch commit returning ok:false + worker error without message
+        await uiShop.open({
+          appMode: 'collection',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: fetchMf,
+          WorkerCtor: TrackedHintWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: TrackedHintWorker, WebAssembly, caches: makeMockCacheStorage() },
+          commitScannedBatch: async () => ({ ok: false })
+        });
+        uiShop.handleDetectedCode('4988002888116', 'camera', { fromLiveCamera: true });
+        await new Promise((r) => setTimeout(r, 15));
+        await shopEls.get('scannerBatchList').trigger('click', { target: null });
+        await shopEls.get('scannerManagerPacksList').trigger('click', { target: { closest: () => null } });
+        const bShop = shopEls.get('scannerBatchShop');
+        const bDate = shopEls.get('scannerBatchDate');
+        const bCat = shopEls.get('scannerBatchCategory');
+        shopEls.delete('scannerBatchShop');
+        shopEls.delete('scannerBatchDate');
+        shopEls.delete('scannerBatchCategory');
+        await shopEls.get('scannerCommitBatchBtn').trigger('click');
+        await shopEls.get('scannerBatchList').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-batch-remove' ? '4988002888116' : null) }) }
+        });
+        await shopEls.get('scannerCommitBatchBtn').trigger('click');
+        shopEls.set('scannerBatchShop', bShop);
+        shopEls.set('scannerBatchDate', bDate);
+        shopEls.set('scannerBatchCategory', bCat);
+        workerRef.current.onmessage({ data: { type: 'error' } });
+        workerRef.current.onerror({});
+      } finally {
+        uiShop.close();
       }
     } finally {
       uiDec.close();

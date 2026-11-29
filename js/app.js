@@ -39,6 +39,7 @@
   let COVER_CACHE_KEY = 'cd_hunt_default_cover_cache_v6';
   let VIEW_MODE_KEY = 'cd_hunt_default_view_mode_v1';
   let NOTE_DISMISSED_KEY = 'cd_hunt_default_note_dismissed_v1';
+  let HUNT_ADDITIONS_KEY = 'cd_hunt_default_hunt_additions_v1';
 
   let ALBUMS = [];
   let CATEGORIES = [];
@@ -215,6 +216,7 @@
     COVER_CACHE_KEY = keys.coverCacheKey;
     VIEW_MODE_KEY = keys.viewModeKey;
     NOTE_DISMISSED_KEY = keys.noteDismissedKey;
+    HUNT_ADDITIONS_KEY = keys.huntAdditionsKey || (keys.prefix + '_hunt_additions_v1');
 
     if (CATALOG_META.documentTitle) document.title = CATALOG_META.documentTitle;
     if (CATALOG_META.title) document.getElementById('brandTitle').textContent = CATALOG_META.title;
@@ -245,6 +247,70 @@
       }).join(' &amp; ');
       document.getElementById('digitalNoteText').innerHTML = namesHTML + ' have no physical CDs (see section below).';
     }
+  }
+
+  function readHuntAdditions() {
+    const raw = safeGetItem(HUNT_ADDITIONS_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveHuntAdditions(list) {
+    safeSetItem(HUNT_ADDITIONS_KEY, JSON.stringify(Array.isArray(list) ? list : []));
+  }
+
+  function ensureCategoryPresent(catName) {
+    const clean = String(catName || '').trim();
+    if (!clean || CATEGORIES.some(function (c) { return c && c.key === clean; })) return;
+    CATEGORIES.push({
+      key: clean,
+      label: clean,
+      dot: getCategoryColor(clean, CATEGORIES.length)
+    });
+  }
+
+  function mergeHuntAdditionsIntoActiveCatalog() {
+    const additions = readHuntAdditions();
+    if (additions.length === 0) return;
+    const seenIds = new Set(ALBUMS.map(function (a) { return a && a.id; }).filter(Boolean));
+    const seenBarcodes = new Set(
+      ALBUMS.map(function (a) { return a && a.barcode ? String(a.barcode).replace(/[\s-]+/g, '') : ''; }).filter(Boolean)
+    );
+    const seenCats = new Set();
+    ALBUMS.forEach(function (a) {
+      if (a && a.regCatNo) seenCats.add(String(a.regCatNo).trim().toUpperCase());
+    });
+    additions.forEach(function (item) {
+      if (!item || !item.id || seenIds.has(item.id)) return;
+      const bc = item.barcode ? String(item.barcode).replace(/[\s-]+/g, '') : '';
+      const cat = item.regCatNo ? String(item.regCatNo).trim().toUpperCase() : '';
+      if ((bc && seenBarcodes.has(bc)) || (cat && seenCats.has(cat))) return;
+      const normalized = Object.assign({}, item, {
+        category: item.category || 'Scanned Hunt',
+        artistJa: item.artistJa || '',
+        titleJa: item.titleJa || '',
+        catalog: item.catalog || cat || bc || item.id,
+        kana: item.kana || '—',
+        filing: item.filing || ('Scanned' + (bc ? ' · Barcode ' + bc : '')),
+        price: item.price || '—',
+        priority: item.priority || 'Medium'
+      });
+      ALBUMS.push(normalized);
+      seenIds.add(normalized.id);
+      if (bc) seenBarcodes.add(bc);
+      if (cat) seenCats.add(cat);
+      ensureCategoryPresent(normalized.category);
+    });
+  }
+
+  function getActiveWritableGoogleSheetUrl() {
+    const candidate = (CATALOG_META && CATALOG_META.googleSheetUrl) || activeCatalogUrl || '';
+    return typeof candidate === 'string' && candidate.indexOf('/spreadsheets/d/') !== -1 ? candidate.trim() : '';
   }
 
   function showErrorBanner(msg) {
@@ -609,6 +675,7 @@
     const preserveCollection = suppressSyncPush && isCollectionMode();
     resetAppStateForCatalog(preserveCollection);
     applyCatalogData(catalog, opts);
+    mergeHuntAdditionsIntoActiveCatalog();
     const hadExistingChecklist = safeGetItem(CHECKLIST_KEY) !== null;
     loadStateFromStorage();
 
@@ -2152,7 +2219,7 @@
         '<div class="cover-box">' +
           '<div id="art-slot-' + item.id + '" style="width:100%; height:100%;">' + buildCoverInnerHTML(item) + '</div>' +
           '<span class="badge-kana">' + escapeHTML(item.kana) + '</span>' +
-          '<span class="badge-price-top">' + escapeHTML(item.price.split('(')[0].trim()) + '</span>' +
+          '<span class="badge-price-top">' + escapeHTML((item.price || '—').split('(')[0].trim()) + '</span>' +
           '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-label="Toggle acquired">' +
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           '</button>' +
@@ -4003,6 +4070,144 @@
       return { ok: true, count: resolvedList.length, records: resolvedList };
     }
 
+    function getLocalCoverUrl(targetMode, itemId) {
+      if (!itemId) return '';
+      const cache = targetMode === 'owned' ? collectionCoverCache : state.coverCache;
+      const entry = cache && cache[itemId];
+      if (!entry || !Array.isArray(entry.variants) || entry.variants.length === 0) return '';
+      const idx = Math.max(0, Math.min(entry.selectedIndex || 0, entry.variants.length - 1));
+      return (entry.variants[idx] && entry.variants[idx].url) || '';
+    }
+
+    function buildDraftFromScanCandidate(cand, fallbackCode) {
+      const c = cand || {};
+      const clean = String(fallbackCode || '').trim();
+      const digits = clean.replace(/[\s-]+/g, '').trim();
+      const isBc = /^\d{8,14}$/.test(digits);
+      return {
+        artist: c.artist || '',
+        artistJa: c.artistJa || '',
+        title: c.title || '',
+        titleJa: c.titleJa || '',
+        category: c.category || '',
+        catNo: c.catNo || (isBc ? '' : clean.toUpperCase()),
+        editionLabel: c.editionLabel || '',
+        barcode: c.barcode || (isBc ? digits : ''),
+        mbid: c.mbid || '',
+        tracks: Array.isArray(c.tracks) && c.tracks.length > 0 ? c.tracks : undefined,
+        trackSource: c.trackSource || undefined
+      };
+    }
+
+    async function quickAddReleaseFromScanner(cand, fallbackCode) {
+      const draft = buildDraftFromScanCandidate(cand, fallbackCode);
+      const res = await commitScannedBatch([{ draft: draft }]);
+      return {
+        ok: !!(res && res.ok),
+        owned: res && Array.isArray(res.records) ? res.records[0] || null : null
+      };
+    }
+
+    async function foundAndAddHuntItem(huntId, cand, scannedCode) {
+      const hunt = ALBUMS.find(function (a) { return a && a.id === huntId; }) || null;
+      if (!hunt) return { ok: false };
+      if (!state.acquiredMap[hunt.id]) toggleAcquired(hunt.id);
+      const c = cand || {};
+      const digits = String(scannedCode || '').replace(/[\s-]+/g, '').trim();
+      const barcodeVal = c.barcode || hunt.barcode || (/^\d{8,14}$/.test(digits) ? digits : '');
+      const effTracks = getEffectiveTracksInfo(hunt) || {};
+      const candHasTracks = Array.isArray(c.tracks) && c.tracks.length > 0;
+      const effHasTracks = Array.isArray(effTracks.tracks) && effTracks.tracks.length > 0;
+      const draft = {
+        artist: hunt.artist || c.artist || 'Unknown Artist',
+        artistJa: hunt.artistJa || c.artistJa || '',
+        title: hunt.title || c.title || hunt.regCatNo || 'Untitled Release',
+        titleJa: hunt.titleJa || c.titleJa || '',
+        category: hunt.category || 'Uncategorized',
+        catNo: hunt.regCatNo || c.catNo || '',
+        editionLabel: c.editionLabel || '',
+        barcode: barcodeVal,
+        mbid: hunt.mbid || c.mbid || '',
+        tracks: candHasTracks ? c.tracks : (effHasTracks ? effTracks.tracks : undefined),
+        trackSource: candHasTracks ? c.trackSource : effTracks.trackSource
+      };
+      const res = await commitScannedBatch([{ draft: draft }]);
+      return {
+        ok: !!(res && res.ok),
+        hunt: hunt,
+        owned: res && Array.isArray(res.records) ? res.records[0] || null : null
+      };
+    }
+
+    async function addScannedItemToHunt(cand, fallbackCode) {
+      const c = cand || {};
+      const clean = String(fallbackCode || c.barcode || c.catNo || '').trim();
+      const digits = clean.replace(/[\s-]+/g, '').trim();
+      const isBc = /^\d{8,14}$/.test(digits);
+      const existing = cand ? lookupCandidateLocally(c, clean) : lookupCodeLocally(clean);
+      if (existing && existing.status === 'hunt' && existing.hunt) {
+        return { ok: true, alreadyExists: true, hunt: existing.hunt, sheetAppended: false };
+      }
+
+      const regCatNo = String(c.catNo || (isBc ? '' : clean.toUpperCase()) || digits || 'SCAN-HUNT').trim().toUpperCase();
+      const barcodeVal = String(c.barcode || (isBc ? digits : '')).trim();
+      const slugBase = (regCatNo || barcodeVal || 'item').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'item';
+      const usedIds = new Set(ALBUMS.map(function (a) { return a && a.id; }).filter(Boolean));
+      let newId = 'hunt-scan-' + slugBase;
+      let suffix = 2;
+      while (usedIds.has(newId)) {
+        newId = 'hunt-scan-' + slugBase + '-' + suffix;
+        suffix++;
+      }
+
+      const categoryName = String(c.category || 'Scanned Hunt').trim() || 'Scanned Hunt';
+      const newHuntItem = {
+        id: newId,
+        category: categoryName,
+        artist: String(c.artist || 'Scanned Artist').trim(),
+        artistJa: String(c.artistJa || '').trim(),
+        title: String(c.title || (barcodeVal ? 'Barcode ' + barcodeVal : regCatNo)).trim(),
+        titleJa: String(c.titleJa || '').trim(),
+        regCatNo: regCatNo,
+        catalog: c.editionLabel && c.catNo ? (c.catNo + ' (' + c.editionLabel + ')') : regCatNo,
+        barcode: barcodeVal,
+        mbid: String(c.mbid || '').trim(),
+        kana: '—',
+        filing: 'Scanned' + (barcodeVal ? ' · Barcode ' + barcodeVal : ''),
+        price: '—',
+        priority: 'Medium',
+        addedAt: Date.now()
+      };
+      if (Array.isArray(c.tracks) && c.tracks.length > 0) {
+        newHuntItem.tracks = c.tracks;
+        newHuntItem.trackSource = c.trackSource || 'musicbrainz';
+      }
+
+      ALBUMS.push(newHuntItem);
+      const additions = readHuntAdditions();
+      additions.push(newHuntItem);
+      saveHuntAdditions(additions);
+      ensureCategoryPresent(categoryName);
+      renderCategoryPills();
+      renderAll();
+      scheduleCloudPush();
+
+      let sheetAppended = false;
+      const sheetUrl = getActiveWritableGoogleSheetUrl();
+      if (sheetUrl && syncSession && syncApiUrl && sync && typeof sync.appendHuntItemToGoogleSheet === 'function') {
+        const sheetRes = await sync.appendHuntItemToGoogleSheet(syncApiUrl, syncSession.token, sheetUrl, newHuntItem);
+        sheetAppended = Boolean(sheetRes && sheetRes.ok && sheetRes.appendedRows > 0);
+      }
+
+      showToast(sheetAppended ? 'Added to Hunt List & Google Sheet' : 'Added to Hunt List');
+      return {
+        ok: true,
+        alreadyExists: false,
+        hunt: newHuntItem,
+        sheetAppended: sheetAppended
+      };
+    }
+
     const openScannerBtn = document.getElementById('openScannerBtn');
     if (openScannerBtn) {
       openScannerBtn.addEventListener('click', async function () {
@@ -4019,6 +4224,7 @@
             storage: storage,
             db: db,
             showToast: showToast,
+            getLocalCoverUrl: getLocalCoverUrl,
             lookupCodeLocally: lookupCodeLocally,
             lookupCandidateLocally: lookupCandidateLocally,
             lookupReleaseOnline: async function (code) {
@@ -4051,34 +4257,18 @@
               openLightbox(idx >= 0 ? idx : 0);
             },
             openAddReleaseWithCandidate: function (cand, fallbackCode) {
-              const c = cand || {};
-              const clean = String(fallbackCode || '').trim();
-              const digits = clean.replace(/[\s-]+/g, '').trim();
-              const isBc = /^\d{8,14}$/.test(digits);
-              const draft = {
-                artist: c.artist || '',
-                artistJa: c.artistJa || '',
-                title: c.title || '',
-                titleJa: c.titleJa || '',
-                catNo: c.catNo || (isBc ? '' : clean.toUpperCase()),
-                editionLabel: c.editionLabel || '',
-                barcode: c.barcode || (isBc ? digits : ''),
-                mbid: c.mbid || '',
-                tracks: Array.isArray(c.tracks) && c.tracks.length > 0 ? c.tracks : undefined,
-                trackSource: c.trackSource || undefined
-              };
+              const draft = buildDraftFromScanCandidate(cand, fallbackCode);
               if (!isCollectionMode()) setAppMode('collection');
               openReleaseFormModal(draft, 'Add Scanned Release');
             },
             openAddReleaseWithCode: function (rawCode) {
-              const clean = String(rawCode || '').trim();
-              const digits = clean.replace(/[\s-]+/g, '').trim();
-              const draft = /^\d{8,14}$/.test(digits)
-                ? { barcode: digits }
-                : { catNo: clean.toUpperCase() };
+              const draft = buildDraftFromScanCandidate(null, rawCode);
               if (!isCollectionMode()) setAppMode('collection');
               openReleaseFormModal(draft, 'Add Scanned Release');
             },
+            quickAddReleaseFromScanner: quickAddReleaseFromScanner,
+            foundAndAddHuntItem: foundAndAddHuntItem,
+            addScannedItemToHunt: addScannedItemToHunt,
             commitScannedBatch: commitScannedBatch
           });
         } catch (err) {

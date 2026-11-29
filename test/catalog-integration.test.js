@@ -311,7 +311,7 @@ async function bootApp({
     },
     getElementById(id) {
       if (elements.has(id)) return elements.get(id);
-      if (/^(?:art-slot|single-variants|refresh-icon)-|^scannerHudOnlineStatus$|^scannerHudPrimaryCard$/.test(id)) {
+      if (/^(?:art-slot|single-variants|refresh-icon)-|^scannerHudOnlineStatus$|^scannerHudPrimaryCard$|^scannerDetailsDrawer$|^scannerDetailsSummary$/.test(id)) {
         const dynamicEl = createElementStub(id, [], extractFallbackImgs);
         elements.set(id, dynamicEl);
         return dynamicEl;
@@ -4106,7 +4106,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
 
     // Exercise Torch toggle (on + failure toast), Guide toggle, & Switch Camera
     await app.clickElement('scannerTorchBtn');
-    assert.equal(app.elements.get('scannerTorchBtn').textContent, 'Torch: On');
+    assert.equal(app.elements.get('scannerTorchBtn').textContent, '⚡ On');
     failTorchApply = true;
     await app.clickElement('scannerTorchBtn');
     assert.equal(app.elements.get('toast').textContent, 'Torch unavailable on this camera');
@@ -6175,6 +6175,149 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(huntOptsApp.elements.get('releaseFormModal').classList.contains('open'), true);
     capturedOpts.openAddReleaseWithCandidate({ artist: 'A', title: 'B' }, '4988002901234');
     assert.equal(huntOptsApp.elements.get('rfBarcode').value, '4988002901234');
+
+    // Edge cases for Shop-First app.js callbacks (covers, Found & Add w/ cand tracks, Quick Add JA/catNo, Hunt slug collision)
+    assert.equal(capturedOpts.getLocalCoverUrl('hunt', ''), '');
+    assert.equal(capturedOpts.getLocalCoverUrl('owned', 'nonexistent'), '');
+    assert.equal((await capturedOpts.foundAndAddHuntItem('missing-hunt-id')).ok, false);
+    const candFoundRes = await capturedOpts.foundAndAddHuntItem(
+      'h3b-1',
+      {
+        barcode: '4988002526055',
+        editionLabel: 'First Press',
+        mbid: '11111111-1111-1111-1111-111111111111',
+        tracks: [{ number: 1, title: 'Cand Track' }],
+        trackSource: 'itunes'
+      },
+      '4988002526055'
+    );
+    assert.equal(candFoundRes.ok, true);
+    const quickCatRes = await capturedOpts.quickAddReleaseFromScanner(
+      {
+        artist: 'Q',
+        title: 'QT',
+        artistJa: 'キ',
+        titleJa: 'タ',
+        editionLabel: 'LE',
+        category: 'Game',
+        tracks: [{ number: 1, title: 'QS1' }],
+        trackSource: 'itunes'
+      },
+      'CAT-QUICK'
+    );
+    assert.equal(quickCatRes.ok, true);
+    assert.equal(quickCatRes.owned.catNo, 'CAT-QUICK');
+
+    const slugRes1 = await capturedOpts.addScannedItemToHunt(
+      { artistJa: 'あ', titleJa: 'い', editionLabel: 'SP', category: ' ', tracks: [{ number: 1, title: 'HT1' }] },
+      '!@#'
+    );
+    assert.equal(slugRes1.hunt.id, 'hunt-scan-item');
+    const slugRes2 = await capturedOpts.addScannedItemToHunt(
+      { artist: 'Collision2', title: 'T2', catNo: '' },
+      '###'
+    );
+    assert.equal(slugRes2.hunt.id, 'hunt-scan-item-2');
+    const candFoundNonBc = await capturedOpts.foundAndAddHuntItem('h3b-1', { catNo: 'H3B-1' }, 'NON-BARCODE');
+    assert.equal(candFoundNonBc.ok, true);
+    const emptyHuntAdd = await capturedOpts.addScannedItemToHunt(null, '');
+    assert.equal(emptyHuntAdd.ok, true);
+
+    // CATALOG_META.googleSheetUrl + Hunt item w/ barcode + duplicate Hunt candidate detection
+    const metaSheetCatalogObj = {
+      schemaVersion: 1,
+      meta: { title: 'MetaSheet', googleSheetUrl: 'https://docs.google.com/spreadsheets/d/meta999/edit' },
+      items: [{
+        id: 'm-1',
+        category: 'Game',
+        artist: 'MA',
+        title: 'MT',
+        regCatNo: 'MS-1',
+        catalog: 'MS-1',
+        barcode: '4900000111222',
+        mbid: '11111111-1111-1111-1111-111111111111',
+        kana: 'あ',
+        filing: 'F',
+        price: '¥1'
+      }]
+    };
+    const metaSheetPrefixKeys = require('../js/storage.js').getStorageKeys(metaSheetCatalogObj);
+    let metaOpts = null;
+    const metaSheetApp = await bootApp({
+      catalogObject: metaSheetCatalogObj,
+      fetchImpl: async () => new Response('Got it?,Category,Artist,Title,Catalog Number\nFALSE,Game,MA,MT,MS-1', { status: 200 }),
+      initialStorage: {
+        [metaSheetPrefixKeys.huntAdditionsKey]: JSON.stringify([
+          null,
+          { id: 'dup-bc', artist: 'MA', title: 'MT', barcode: '4900000111222' },
+          { id: 'dup-cat', artist: 'MA', title: 'MT', regCatNo: 'ms-1' },
+          { id: 'meta-ok', artist: 'OK', title: 'OKT', regCatNo: 'OK-1', category: '' },
+          { id: 'sparse-hunt', artist: '', title: '', category: '', regCatNo: '' }
+        ])
+      },
+      indexedDBImpl: idb
+    });
+    metaSheetApp.window.DiskCrate.scannerManager = {};
+    metaSheetApp.window.DiskCrate.scannerDecoders = {};
+    metaSheetApp.window.DiskCrate.scannerUI = { async open(o) { metaOpts = o; } };
+    await metaSheetApp.clickElement('openScannerBtn');
+    const dupHuntRes = await metaOpts.addScannedItemToHunt({ artist: 'MA', title: 'MT', catNo: 'MS-1' }, '4900000111222');
+    assert.equal(dupHuntRes.alreadyExists, true);
+    const dupAddedHuntRes = await metaOpts.addScannedItemToHunt({ artist: 'OK', title: 'OKT', catNo: 'OK-1' }, 'OK-1');
+    assert.equal(dupAddedHuntRes.alreadyExists, true);
+    const foundWithHuntBc = await metaOpts.foundAndAddHuntItem('m-1', null, '4900000111222');
+    assert.equal(foundWithHuntBc.ok, true);
+    // Re-run foundAndAddHuntItem when ALREADY acquired on Hunt (hits !state.acquiredMap[hunt.id] false branch) + lookupReleaseOnline omitted
+    const foundAlreadyAcq = await metaOpts.foundAndAddHuntItem('m-1', null, 'NON-BC');
+    assert.equal(foundAlreadyAcq.ok, true);
+    // Additional edge cases: existing category, empty fallbackCode + missing cand title/catNo
+    const existingCatHunt = await metaOpts.addScannedItemToHunt({ artist: 'GameArt', title: 'GameTit', category: 'Game', catNo: 'GM-2' }, '');
+    assert.equal(existingCatHunt.ok, true);
+    const barcodeOnlyHunt = await metaOpts.addScannedItemToHunt({ artist: 'BcOnly', barcode: '4900000456456' }, '');
+    assert.equal(barcodeOnlyHunt.hunt.title, 'Barcode 4900000456456');
+    const quickSparse = await metaOpts.quickAddReleaseFromScanner({ catNo: 'SPARSE-Q' }, '4900000123123');
+    assert.equal(quickSparse.ok, true);
+    const foundDigitsBc = await metaOpts.foundAndAddHuntItem('meta-ok', { artist: 'CA', title: 'CT' }, '4900000777888');
+    assert.equal(foundDigitsBc.ok, true);
+    assert.equal(foundDigitsBc.owned.barcode, '4900000777888');
+    const quickCatString = await metaOpts.quickAddReleaseFromScanner({ artist: 'Q2', title: 'QT2', catNo: '' }, 'CAT-STRING');
+    assert.equal(quickCatString.owned.catNo, 'CAT-STRING');
+    const emptyArtHunt = await metaOpts.addScannedItemToHunt({ artist: '', title: '' }, '4900000777999');
+    assert.equal(emptyArtHunt.hunt.artist, 'Scanned Artist');
+    assert.equal(emptyArtHunt.hunt.title, 'Barcode 4900000777999');
+    const wsCatHunt = await metaOpts.addScannedItemToHunt({ artist: 'WArt', title: 'WTit', category: '   ' }, 'W-1');
+    assert.equal(wsCatHunt.hunt.category, 'Scanned Hunt');
+    const sparseFound = await metaOpts.foundAndAddHuntItem('sparse-hunt', { artist: 'CA', title: 'CT', catNo: 'C-CAT' }, '');
+    assert.equal(sparseFound.ok, true);
+    const sparseFoundEmpty = await metaOpts.foundAndAddHuntItem('sparse-hunt', {}, '');
+    assert.equal(sparseFoundEmpty.ok, true);
+    metaOpts.openAddReleaseWithCode('DIRECT-CODE-9');
+    metaOpts.onJumpToItem('hunt', 'nonexistent-hunt-id');
+    metaOpts.onJumpToItem('owned', 'nonexistent-owned-id');
+    assert.equal(metaOpts.lookupCandidateLocally(null, 'X').status, 'unknown');
+    assert.equal(metaOpts.lookupCandidateLocally({ catNos: ['', 'MS-1'] }, '4900000111999').status, 'owned');
+    assert.equal(metaOpts.lookupCandidateLocally({ mbid: '11111111-1111-1111-1111-111111111111' }, '4900000111998').status, 'owned');
+    assert.equal(metaOpts.lookupCandidateLocally({ artist: 'MA', title: 'MT' }, '4900000111997').status, 'owned');
+
+    // Non-Sheet remote JSON URL (getActiveWritableGoogleSheetUrl activeCatalogUrl !== /spreadsheets/d/) + non-array huntAdditions ('{}') + no-IDB quickAdd/foundAndAdd failure paths
+    const remoteJsonUrl = 'https://example.com/plain-hunt.json';
+    const remoteKeys = require('../js/storage.js').getStorageKeys({ sourceUrl: remoteJsonUrl, meta: huntCatalog.meta, items: huntCatalog.items });
+    let remoteOpts = null;
+    const remoteJsonApp = await bootApp({
+      savedCatalogUrl: remoteJsonUrl,
+      fetchImpl: async () => new Response(JSON.stringify(huntCatalog), { status: 200 }),
+      initialStorage: { [remoteKeys.huntAdditionsKey]: '{}' }
+    });
+    remoteJsonApp.window.DiskCrate.scannerManager = {};
+    remoteJsonApp.window.DiskCrate.scannerDecoders = {};
+    remoteJsonApp.window.DiskCrate.scannerUI = { async open(o) { remoteOpts = o; } };
+    await remoteJsonApp.clickElement('openScannerBtn');
+    const fallbackQuick = await remoteOpts.quickAddReleaseFromScanner(null, '');
+    assert.equal(fallbackQuick.ok, true);
+    const fallbackFound = await remoteOpts.foundAndAddHuntItem('h3b-1', null, '');
+    assert.equal(fallbackFound.ok, true);
+    const nonSheetAddHunt = await remoteOpts.addScannedItemToHunt({ artist: 'PlainArt', title: 'PlainTitle', catNo: 'PLN-1' }, 'PLN-1');
+    assert.equal(nonSheetAddHunt.sheetAppended, false);
   });
 
   it('covers Phase 3b online CatNo->Owned upgrade with duplicate override, iTunes JP HUD fallback, and non-native vs native Engine Manager flows', async () => {
@@ -6367,7 +6510,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
       assert.ok(app.elements.get('scannerHudOnlineStatus').innerHTML.includes('Already Owned (OWN-UPG-1)'));
       assert.ok(app.elements.get('scannerBatchSummary').textContent.includes('1 already owned'));
       assert.equal(app.elements.get('scannerCommitBatchBtn').disabled, true);
-      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All to Collection (0)'));
+      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All (0)'));
 
       // Check Include duplicate -> enables commit button -> commits duplicate cleanly
       app.elements.get('scannerBatchList').dispatchEvent({
@@ -6376,7 +6519,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
         preventDefault() {}
       });
       assert.equal(app.elements.get('scannerCommitBatchBtn').disabled, false);
-      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All to Collection (1)'));
+      assert.ok(app.elements.get('scannerCommitBatchBtn').textContent.includes('Add All (1)'));
       await app.clickElement('scannerCommitBatchBtn');
       await new Promise((r) => setTimeout(r, 50));
       assert.equal(app.elements.get('progressBadge').textContent, '2 releases · 0 tracks');
@@ -6702,5 +6845,288 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
         await romanApp.clickElement('closeScannerModalBtn');
       }
     }
+  });
+
+  it('supports Shop-First 1-tap Found & Add, + Collection, local cover thumb, and Option A + Hunt w/ Sheet append + reload persistence', async () => {
+    const nodeCrypto = require('node:crypto');
+    const wasmBytes = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0]);
+    const manifestJson = JSON.stringify({
+      schemaVersion: 1,
+      packs: [{
+        id: 'engine-shell',
+        stage: '3a',
+        title: 'Shell',
+        description: 'Core',
+        required: true,
+        available: true,
+        totalBytes: 8,
+        files: [{ path: 'engine-shell.wasm', bytes: 8, sha256: nodeCrypto.createHash('sha256').update(Buffer.from(wasmBytes)).digest('hex') }]
+      }]
+    });
+    const cachesImpl = makeCacheStorageMock();
+    const sheetCatalogUrl = 'https://docs.google.com/spreadsheets/d/huntSheet999/export?format=csv&gid=0';
+    const sheetHuntCsv = [
+      'Got it?,Aisle / Category,Artist / Franchise,Title / Release Details,Catalog Number,Filing Location & Shelf Search Advice,Target Used Price,Priority,Recommended Shops',
+      'FALSE,J-Pop,FictionJunction YUUKA,romanesque,VICL-36363,F section,¥300,High,Book Off'
+    ].join('\n');
+
+    const { parseGoogleSheetCsv } = require('../js/sheet-adapter.js');
+    const parsedHunt = parseGoogleSheetCsv(sheetHuntCsv, { sourceUrl: sheetCatalogUrl });
+    const keys = require('../js/storage.js').getStorageKeys({
+      sourceUrl: sheetCatalogUrl,
+      meta: parsedHunt.catalog.meta,
+      items: parsedHunt.catalog.items
+    });
+    const initialStorage = {
+      cd_hunt_sync_token_v1: makeFakeSyncJwt({ login: 'shopper' }),
+      [keys.coverCacheKey]: JSON.stringify({
+        [parsedHunt.catalog.items[0].id]: {
+          variants: [{ url: 'https://covers.example/romanesque-local.jpg', label: 'Cached' }],
+          selectedIndex: 0
+        }
+      }),
+      [keys.huntAdditionsKey]: JSON.stringify([
+        null,
+        { id: parsedHunt.catalog.items[0].id, artist: 'Dup', title: 'Dup', regCatNo: 'VICL-36363' },
+        { id: 'hunt-pre-1', category: 'CustomPre', artist: 'Pre Art', title: 'Pre Title', regCatNo: 'PRE-1', tracks: [{ number: 1, title: 'Pre Track' }] },
+        { id: 'hunt-barcode-min', artist: 'Min Art', title: 'Min Title', barcode: '4988002111222' }
+      ])
+    };
+
+    const sheetAppends = [];
+    const cloudPushes = [];
+    let allowSheetAppend = true;
+    class ShopWorker {
+      constructor() { this.onmessage = null; }
+      postMessage(m) {
+        if (m.type === 'init') this.onmessage({ data: { type: 'ready', stage: '3b', engineVersion: 1, ping: 301 } });
+      }
+      terminate() {}
+    }
+
+    const fetchStub = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith('engine-shell.wasm')) return new Response(wasmBytes, { status: 200 });
+      if (u.includes('manifest.json')) return new Response(manifestJson, { status: 200 });
+      if (u === sheetCatalogUrl) return new Response(sheetHuntCsv, { status: 200, headers: { 'content-type': 'text/csv' } });
+      if (u === 'https://sync.example/api/state' && String(init.method || 'GET').toUpperCase() === 'GET') {
+        return new Response(JSON.stringify({ user: { id: '9', login: 'shopper' }, updatedAt: 1, state: null }), { status: 200 });
+      }
+      if (u === 'https://sync.example/api/state' && String(init.method || '').toUpperCase() === 'PUT') {
+        cloudPushes.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ ok: true, updatedAt: Date.now() }), { status: 200 });
+      }
+      if (u.startsWith('https://sync.example/api/collection?')) {
+        return new Response(JSON.stringify({ items: [], deletedIds: [], latestSeq: 0, hasMore: false }), { status: 200 });
+      }
+      if (u === 'https://sync.example/api/collection/batch') {
+        const body = JSON.parse(init.body);
+        return new Response(JSON.stringify({ accepted: body.items.map((x, i) => ({ id: x.id, clientUpdatedAt: x.clientUpdatedAt, syncSeq: i + 1 })), conflicts: [], latestSeq: body.items.length }), { status: 200 });
+      }
+      if (u === 'https://sync.example/api/collection/sheet-sync') {
+        return new Response(JSON.stringify({ ok: true, writtenRows: 1 }), { status: 200 });
+      }
+      if (u === 'https://sync.example/api/hunt/sheet-append') {
+        if (!allowSheetAppend) {
+          return new Response(JSON.stringify({ ok: false, error: 'offline' }), { status: 502 });
+        }
+        const body = JSON.parse(init.body);
+        sheetAppends.push(body);
+        return new Response(JSON.stringify({ ok: true, appendedRows: 1, tabTitle: 'Sheet1' }), { status: 200 });
+      }
+      if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988002777777')) {
+        return new Response(JSON.stringify({
+          releases: [{
+            id: '77777777-7777-4777-8777-777777777777',
+            title: 'Quick Add Disc',
+            status: 'Official',
+            country: 'JP',
+            barcode: '4988002777777',
+            'artist-credit': [{ name: 'Quick Artist' }],
+            'label-info': [{ 'catalog-number': 'QKCD-1' }]
+          }]
+        }), { status: 200 });
+      }
+      if (u.includes('/ws/2/release/77777777-7777-4777-8777-777777777777')) {
+        return new Response(JSON.stringify({
+          id: '77777777-7777-4777-8777-777777777777',
+          title: 'Quick Add Disc',
+          media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Quick Song', length: 200000 }] }]
+        }), { status: 200 });
+      }
+      if (u.includes('musicbrainz.org/ws/2/release/?query=barcode%3A4988002888888')) {
+        return new Response(JSON.stringify({
+          releases: [{
+            id: '88888888-8888-4888-8888-888888888888',
+            title: 'Hunt Append Album',
+            status: 'Official',
+            country: 'JP',
+            barcode: '4988002888888',
+            'artist-credit': [{ name: 'Hunt Artist' }],
+            'label-info': [{ 'catalog-number': 'HNT-888' }]
+          }]
+        }), { status: 200 });
+      }
+      if (u.includes('/ws/2/release/88888888-8888-4888-8888-888888888888')) {
+        return new Response(JSON.stringify({
+          id: '88888888-8888-4888-8888-888888888888',
+          title: 'Hunt Append Album',
+          media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Hunt Song', length: 180000 }] }]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+    };
+
+    const opts = {
+      savedCatalogUrl: sheetCatalogUrl,
+      syncApiUrl: 'https://sync.example',
+      initialStorage,
+      cachesImpl,
+      workerCtor: ShopWorker,
+      barcodeDetectorCtor: class { async detect() { return []; } },
+      extraNavigator: {
+        onLine: true,
+        mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } }
+      },
+      fetchImpl: fetchStub
+    };
+
+    const app = await bootApp(opts);
+    try {
+      await app.clickElement('openScannerBtn');
+      await app.clickElement('scannerConfirmDownloadBtn');
+      await app.flush();
+
+      // 1) Local cover thumb + 1-tap Found & Add on Romanesque (VICL-36363)
+      await app.inputText('scannerManualInput', 'VICL-36363');
+      await app.clickElement('scannerManualSubmitBtn');
+      await app.flush();
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('https://covers.example/romanesque-local.jpg'));
+      const huntIdMatch = app.elements.get('scannerHudPrimaryCard').innerHTML.match(/data-scanner-found-add="([^"]+)"/);
+      assert.ok(huntIdMatch);
+
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? huntIdMatch[1] : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(app.elements.get('scannerModal').classList.contains('open'), true);
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('Already Owned'));
+
+      // 2) 1-tap + Collection on resolved MB candidate (4988002777777)
+      await app.inputText('scannerManualInput', '4988002777777');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('Quick Add Disc'));
+
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-quick-add' ? '0' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('Already Owned'));
+
+      // 3) 1-tap + Hunt on resolved MB candidate (4988002888888) -> appends Google Sheet + saves local overlay + schedules push
+      await app.inputText('scannerManualInput', '4988002888888');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('Hunt Append Album'));
+
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt' ? '0' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(sheetAppends.length, 1);
+      assert.equal(sheetAppends[0].item.regCatNo, 'HNT-888');
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('On Hunt List'));
+      assert.ok((app.localStorage.getItem(keys.huntAdditionsKey) || '').includes('Hunt Append Album'));
+
+      // Duplicate + Hunt guard via direct callback + offline fallback for code-only + Hunt
+      allowSheetAppend = false;
+      await app.inputText('scannerManualInput', '4988002999999');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 30));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt-code' ? '4988002999999' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(app.elements.get('scannerHudPrimaryCard').innerHTML.includes('On Hunt List'));
+
+      // Exercise Found & Add with embedded tracks (hunt-pre-1), duplicate + Hunt guard, and slug collision suffix (-2)
+      await app.inputText('scannerManualInput', 'PRE-1');
+      await app.clickElement('scannerManualSubmitBtn');
+      await app.flush();
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'hunt-pre-1' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Duplicate + Hunt attempt on already-present 4988002999999 + jump from Collection back to Hunt
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-add-hunt-code' ? '4988002999999' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.flush();
+
+      // Found & Add with candidate on Hunt Append Album -> hits cand.tracks / mbid / barcode
+      await app.inputText('scannerManualInput', '4988002888888');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 30));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-found-add' ? 'hunt-scan-hnt-888' : k === 'data-cand-idx' ? '0' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Unknown jump-back test: lookup 4988002999999 -> Open in Hunt from Collection switches back to Hunt
+      await app.clickElement('modeCollectionBtn');
+      await app.inputText('scannerManualInput', '4988002999999');
+      await app.clickElement('scannerManualSubmitBtn');
+      await new Promise((r) => setTimeout(r, 20));
+      app.elements.get('scannerManualResult').dispatchEvent({
+        type: 'click',
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-jump' ? 'hunt' : k === 'data-target-id' ? 'hunt-scan-4988002999999' : null) }) },
+        preventDefault() {},
+        stopPropagation() {}
+      });
+      await app.flush();
+      if (app.elements.get('lightboxModal').classList.contains('open')) {
+        await app.clickElement('closeLightboxBtn');
+      }
+    } finally {
+      if (app.elements.get('scannerModal')?.classList?.contains('open')) {
+        await app.clickElement('closeScannerModalBtn');
+      }
+    }
+
+    // 4) Full reload merges HUNT_ADDITIONS_KEY back into Hunt catalog + corrupt HUNT_ADDITIONS_KEY recovers cleanly
+    const persistedStorage = Object.fromEntries(app.localStorage._store);
+    const reloaded = await bootApp(Object.assign({}, opts, { initialStorage: persistedStorage }));
+    await reloaded.flush();
+    assert.ok(reloaded.elements.get('albumGrid').innerHTML.includes('Hunt Append Album'));
+    assert.ok(reloaded.elements.get('albumGrid').innerHTML.includes('4988002999999'));
+
+    const corruptApp = await bootApp(Object.assign({}, opts, {
+      initialStorage: Object.assign({}, persistedStorage, { [keys.huntAdditionsKey]: '{corrupt' })
+    }));
+    await corruptApp.flush();
+    assert.equal(corruptApp.elements.get('albumGrid').innerHTML.includes('Hunt Append Album'), false);
   });
 });

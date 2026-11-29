@@ -2117,4 +2117,352 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
       globalThis.fetch = prevFetch;
     }
   });
+
+  it('validates huntAdditions, appends Hunt items via /api/hunt/sheet-append, and merges _hunt_additions_v1 in sync.js', async () => {
+    const { DatabaseSync } = require('node:sqlite');
+    const syncMod = require('../js/sync.js');
+    const storageMod = require('../js/storage.js');
+
+    // 1) validateSyncPayload huntAdditions branches
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: 'bad' } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: new Array(201).fill({ id: 'x', artist: 'A', title: 'T' }) } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [null] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: '', artist: 'A', title: 'T' }] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', filing: 'https://vgmdb.net/album/1' }] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', regCatNo: 'ABCD-1' }] } } })).valid,
+      true
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', regCatNo: 123 }] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', addedAt: -5 }] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', tracks: [{ number: 0, title: '' }] }] } } })).valid,
+      false
+    );
+    assert.equal(
+      validateSyncPayload(makeValidPayload({ catalogs: { cd_hunt_a_11223344: { updatedAt: 1, huntAdditions: [{ id: 'h-1', artist: 'A', title: 'T', addedAt: 10, tracks: [{ number: 1, title: 'S1' }] }] } } })).valid,
+      true
+    );
+
+    // 2) sync.js _hunt_additions_v1 normalization, merge & storage helpers
+    assert.deepEqual(syncMod.normalizeHuntAdditions('bad'), []);
+    const dupNorm = syncMod.normalizeHuntAdditions([
+      { id: 'h-1', artist: 'A', title: 'T', regCatNo: 'DUP-1', barcode: '4900000123456', category: ' ', filing: 'F1', priority: 'High', price: '¥500', kana: 'ア' },
+      { id: 'h-2', artist: 'B', title: 'T2', regCatNo: 'DUP-1', barcode: '4900000999999' },
+      { id: 'h-3', artist: 'C', title: 'T3', regCatNo: 'UNQ-3', barcode: '4900000123456' }
+    ]);
+    assert.equal(dupNorm.length, 1);
+    assert.equal(dupNorm[0].category, 'Uncategorized');
+    assert.equal(dupNorm[0].filing, 'F1');
+    const mergedAdds = syncMod.mergeCatalogState(
+      { updatedAt: 100, checklist: {}, huntAdditions: [{ id: 'h-local', artist: 'Art1', title: 'Title1', regCatNo: 'CAT-1', addedAt: 10 }] },
+      { updatedAt: 200, checklist: {}, huntAdditions: [{ id: 'h-cloud', artist: 'Art2', title: 'Title2', regCatNo: 'CAT-2', addedAt: 20 }, { id: 'h-local', artist: 'Art1', title: 'Title1 New', regCatNo: 'CAT-1', addedAt: 30 }] }
+    );
+    assert.equal(mergedAdds.huntAdditions.length, 2);
+    assert.equal(mergedAdds.huntAdditions.find((x) => x.id === 'h-local').title, 'Title1 New');
+
+    const mem = new Map();
+    let activeCatUrl = 'https://example.com/cat.json';
+    const mockStorage = {
+      safeGetItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      safeSetItem: (k, v) => mem.set(k, String(v)),
+      safeRemoveItem: (k) => mem.delete(k),
+      getActiveCatalogUrl: () => activeCatUrl,
+      setActiveCatalogUrl: (u) => { activeCatUrl = u; }
+    };
+    const prefix = 'cd_hunt_test_01234567';
+    const keys = storageMod.getStorageKeys(prefix);
+    assert.ok(keys.huntAdditionsKey.endsWith('_hunt_additions_v1'));
+    const emptyPayload = syncMod.buildLocalSyncPayload(mockStorage, null, prefix, {}, 100);
+    assert.equal(emptyPayload.catalogs[prefix].huntAdditions, undefined);
+
+    syncMod.markPrefixUpdated(mockStorage, prefix, 150);
+    mockStorage.safeSetItem(keys.huntAdditionsKey, '{bad');
+    const checklistOnlyPayload = syncMod.buildLocalSyncPayload(
+      mockStorage,
+      null,
+      prefix,
+      { acquiredMap: { a: true } },
+      200
+    );
+    assert.equal(checklistOnlyPayload.catalogs[prefix].huntAdditions, undefined);
+    mockStorage.safeRemoveItem(keys.huntAdditionsKey);
+
+    syncMod.applySyncedStateToStorage(mockStorage, {
+      schemaVersion: 1,
+      updatedAt: 500,
+      catalogs: {
+        [prefix]: {
+          updatedAt: 500,
+          checklist: {},
+          huntAdditions: [{ id: 'h-synced', artist: 'SyncArt', title: 'SyncTitle', regCatNo: 'SYN-1' }]
+        }
+      }
+    });
+    const populatedPayload = syncMod.buildLocalSyncPayload(mockStorage, null, prefix, {}, 600);
+    assert.equal(populatedPayload.catalogs[prefix].huntAdditions.length, 1);
+    assert.equal(populatedPayload.catalogs[prefix].huntAdditions[0].id, 'h-synced');
+
+    // 3) POST /api/hunt/sheet-append worker branches backed by real SQLite schema
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(fs.readFileSync(path.join(__dirname, '..', 'worker', 'schema.sql'), 'utf8'));
+    const sqliteDb = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...params) {
+            return {
+              async first() {
+                const row = stmt.get(...params);
+                return row === undefined ? null : row;
+              },
+              async all() {
+                return { results: stmt.all(...params), success: true };
+              },
+              async run() {
+                const info = stmt.run(...params);
+                return { success: true, meta: { changes: Number(info.changes) || 0 } };
+              }
+            };
+          }
+        };
+      }
+    };
+
+    const env = makeEnv({ DB: sqliteDb });
+    const jwt = await signToken({ purpose: 'session', sub: '12345', login: 'alice' }, TEST_JWT_SECRET, 3600);
+    const prevFetch = globalThis.fetch;
+
+    try {
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'GET', headers: { Origin: DEFAULT_ORIGIN } }), env)).status, 405);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN } }), env)).status, 401);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt } }), makeEnv({ DB: null }))).status, 500);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt } }), makeEnv({ DB: sqliteDb, PAUSE_SYNC: 'true' }))).status, 503);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: '{bad' }), env)).status, 400);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://bad.example/s', item: { artist: 'A', title: 'T' } }) }), env)).status, 400);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit', item: { artist: '', title: '' } }) }), env)).status, 400);
+      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit', item: { artist: 'A', title: 'T', filing: 'https://vgmdb.net/album/1' } }) }), env)).status, 400);
+
+      // Unconfigured service account skips cleanly
+      const unconfRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit',
+            item: { artist: 'A', title: 'T', regCatNo: 'NEW-1' }
+          })
+        }),
+        env
+      );
+      assert.equal(unconfRes.status, 200);
+      assert.equal((await unconfRes.json()).reason, 'service_account_not_configured');
+
+      const keyPair = await crypto.subtle.generateKey(
+        { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+        true,
+        ['sign', 'verify']
+      );
+      const pkcs8B64 = Buffer.from(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey)).toString('base64');
+      const realPem = `-----BEGIN PRIVATE KEY-----\n${pkcs8B64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+
+      const appendedBodies = [];
+      let forceAppendFail = false;
+      let forceOAuthFail = false;
+      globalThis.fetch = async (u, init = {}) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') {
+          if (forceOAuthFail) return new Response('oauth err', { status: 500 });
+          return new Response(JSON.stringify({ access_token: 'g_hunt_tok' }), { status: 200 });
+        }
+        if (s.includes('fields=sheets.properties')) {
+          return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 77, title: 'HuntTab' } }] }), { status: 200 });
+        }
+        if (s.includes('/values/') && String(init.method || 'GET').toUpperCase() === 'GET') {
+          return new Response(
+            JSON.stringify({
+              values: [
+                ['Got it?', 'Aisle / Category', 'Artist / Franchise', 'Title / Release Details', 'Catalog Number'],
+                ['FALSE', 'J-Rock', 'AKFG', 'Sol-fa', 'KSCL-737']
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        if (s.includes(':append')) {
+          if (forceAppendFail) return new Response('append boom', { status: 502 });
+          appendedBodies.push(JSON.parse(init.body));
+          return new Response(JSON.stringify({ updates: { updatedRows: 1 } }), { status: 200 });
+        }
+        throw new Error('Unexpected fetch in hunt sheet append test: ' + s);
+      };
+
+      const saEnv = makeEnv({
+        DB: sqliteDb,
+        GOOGLE_SHEETS_API_BASE_URL: 'https://sheets.google.mock',
+        GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+          client_email: 'bot@demo.iam.gserviceaccount.com',
+          private_key: realPem,
+          token_uri: 'https://oauth.google.mock/token'
+        })
+      });
+
+      forceOAuthFail = true;
+      const oauthErrRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit#gid=77',
+            item: { artist: 'Art', title: 'Tit', regCatNo: 'HNT-1' }
+          })
+        }),
+        saEnv
+      );
+      assert.equal(oauthErrRes.status, 502);
+      forceOAuthFail = false;
+
+      // Duplicate catNo in Col E skipped without calling :append
+      const dupRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit#gid=77',
+            item: { artist: 'AKFG', title: 'Sol-fa', regCatNo: 'kscl-737' }
+          })
+        }),
+        saEnv
+      );
+      assert.equal(dupRes.status, 200);
+      assert.equal((await dupRes.json()).alreadyExists, true);
+      assert.equal(appendedBodies.length, 0);
+
+      // Minimal item without regCatNo + unmatched ?gid=999 + non-object body check
+      const minRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit#gid=999',
+            item: { artist: 'MinArt', title: 'MinTitle' }
+          })
+        }),
+        saEnv
+      );
+      assert.equal(minRes.status, 200);
+      assert.equal((await minRes.json()).appendedRows, 1);
+      appendedBodies.length = 0;
+
+      // Also cover normalizeHuntAdditions edge branches (null, missing id/artist/title, older timestamp dup, tracks)
+      const normMixed = syncMod.normalizeHuntAdditions([
+        null,
+        { id: '', artist: 'A', title: 'T' },
+        { id: 'h-dup', artist: 'A1', title: 'T1', regCatNo: 'C-1', addedAt: 50, tracks: [{ number: 1, title: 'S' }] },
+        { id: 'h-dup', artist: 'A1', title: 'T1-old', regCatNo: 'C-1', addedAt: 10 },
+        { id: 'h-ok', artist: 'A2', title: 'T2', catalog: 'CAT-2' }
+      ]);
+      assert.equal(normMixed.length, 2);
+      assert.equal(normMixed.find((x) => x.id === 'h-dup').title, 'T1');
+
+      // New item -> appends 9-column FALSE row
+      const okRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit#gid=77',
+            item: { category: 'Anime', artist: 'ZARD', title: 'Forever You', regCatNo: 'JBCJ-1001', catalog: 'JBCJ-1001', filing: 'Z Section', price: '¥500', priority: 'High' }
+          })
+        }),
+        saEnv
+      );
+      assert.equal(okRes.status, 200);
+      const okJson = await okRes.json();
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.appendedRows, 1);
+      assert.equal(okJson.tabTitle, 'HuntTab');
+      assert.equal(appendedBodies.length, 1);
+      assert.deepEqual(appendedBodies[0].values[0], ['FALSE', 'Anime', 'ZARD', 'Forever You', 'JBCJ-1001', 'Z Section', '¥500', 'High', '']);
+
+      // Google Sheets :append HTTP 502 -> 502 error
+      forceAppendFail = true;
+      const failAppendRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit',
+            item: { artist: 'Art', title: 'New Disc', regCatNo: 'NEW-9' }
+          })
+        }),
+        saEnv
+      );
+      assert.equal(failAppendRes.status, 502);
+      forceAppendFail = false;
+
+      // Hourly limit reached -> 429
+      const limitedEnv = makeEnv({
+        DB: sqliteDb,
+        USER_HOURLY_WRITE_LIMIT: '1',
+        GOOGLE_SHEETS_API_BASE_URL: 'https://sheets.google.mock',
+        GOOGLE_SERVICE_ACCOUNT_JSON: saEnv.GOOGLE_SERVICE_ACCOUNT_JSON
+      });
+      const rateRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/sheetH1/edit',
+            item: { artist: 'Art', title: 'Rate Check', regCatNo: 'NEW-10' }
+          })
+        }),
+        limitedEnv
+      );
+      assert.equal(rateRes.status, 429);
+
+      // 4) sync.appendHuntItemToGoogleSheet client wrapper branches
+      assert.deepEqual(await syncMod.appendHuntItemToGoogleSheet('', 'tok', 'u', { artist: 'A', title: 'T' }), { ok: false, offline: true });
+      const clientOk = await syncMod.appendHuntItemToGoogleSheet(
+        'https://sync.example',
+        'tok',
+        'https://docs.google.com/spreadsheets/d/sheetH1/edit',
+        { artist: 'A', title: 'T', regCatNo: 'X-1' },
+        async () => ({ ok: true, status: 200, async json() { return { ok: true, appendedRows: 1, tabTitle: 'HuntTab' }; } })
+      );
+      assert.deepEqual(clientOk, { ok: true, alreadyExists: false, appendedRows: 1, tabTitle: 'HuntTab', resetsAt: null });
+      const clientErr = await syncMod.appendHuntItemToGoogleSheet(
+        'https://sync.example',
+        'tok',
+        'https://docs.google.com/spreadsheets/d/sheetH1/edit',
+        { artist: 'A', title: 'T' },
+        async () => { throw new Error('offline'); }
+      );
+      assert.equal(clientErr.offline, true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      sqlite.close();
+    }
+  });
 });

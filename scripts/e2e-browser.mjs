@@ -402,6 +402,16 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
         return;
       }
 
+      if (reqUrl.hostname === 'coverartarchive.org' && reqUrl.pathname.endsWith('/front-500')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'image/svg+xml',
+          headers: { 'Access-Control-Allow-Origin': '*' },
+          body: SAMPLE_COVER_SVG
+        });
+        return;
+      }
+
       if (/^(?:coverartarchive\.org|itunes\.apple\.com)$/.test(reqUrl.hostname)) {
         await route.fulfill({
           status: 200,
@@ -644,6 +654,7 @@ async function main() {
   const saBotEmail = 'cd-hunt-e2e@e2e-project.iam.gserviceaccount.com';
   const sheetBatchUpdates = [];
   const e2eOwnedSheetWrites = [];
+  const e2eHuntSheetAppends = [];
   const dupSheetRows = [
     ['Got it?', 'Aisle / Category', 'Artist / Franchise', 'Title / Release Details', 'Catalog Number'],
     ['FALSE', 'Video Game Soundtracks', 'Capcom (カプコン)', 'Breath of Fire III OST', 'CPCA-1004'],
@@ -724,6 +735,17 @@ async function main() {
       e2eOwnedSheetWrites.push({ path: decodeURIComponent(reqUrl.pathname), body: JSON.parse(bodyText) });
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ updatedRows: 2 }));
+      return;
+    }
+    if (req.method === 'GET' && reqUrl.pathname === '/v4/spreadsheets/e2eDupSheet') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }));
+      return;
+    }
+    if (req.method === 'POST' && reqUrl.pathname.startsWith('/v4/spreadsheets/') && reqUrl.pathname.endsWith(':append')) {
+      e2eHuntSheetAppends.push({ path: decodeURIComponent(reqUrl.pathname), body: JSON.parse(bodyText) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ updates: { updatedRows: 1 } }));
       return;
     }
     res.writeHead(404);
@@ -1682,7 +1704,7 @@ async function main() {
       // Hunt-mode scanner: live barcode 4988002526055 decodes via ZXing -> correlates via MusicBrainz catNo (KSCL-737) to Hunt item -> 1-click Mark Acquired -> SQLite /api/state
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
-      assert.equal(await pageD.textContent('#scannerBatchToggleBtn'), 'Batch Queue: Off');
+      assert.equal(await pageD.textContent('#scannerBatchToggleBtn'), 'Batch: Off');
       await pageD.waitForSelector('#scannerBatchTray', { state: 'hidden' });
       await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
       await pageD.evaluate(() => { window.__e2eBarcode = '4988002526055'; });
@@ -1757,7 +1779,7 @@ async function main() {
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Already Owned (E2E-SCN-1)'));
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchSummary')?.textContent || '').includes('2 already owned'));
       assert.equal(await pageD.isDisabled('#scannerCommitBatchBtn'), true);
-      assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All to Collection (0)'));
+      assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All (0)'));
 
       await pageD.evaluate(() => { window.__e2eBarcode = '4988002901234'; });
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('Live Scan Album'));
@@ -1766,7 +1788,7 @@ async function main() {
 
       // Edit & Add from resolved candidate prefills #releaseFormModal cleanly, then Cancel keeps Batch Tray intact
       await pageD.evaluate(() => { window.__e2eBarcode = null; });
-      await pageD.click('[data-scanner-edit-cand="0"]');
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-edit-cand="0"]');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
       await pageD.waitForSelector('#releaseFormModal.open');
       assert.equal(await pageD.inputValue('#rfArtist'), 'Live Scan Artist');
@@ -1781,6 +1803,10 @@ async function main() {
       await pageD.click('#openScannerBtn');
       await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
       await pageD.waitForFunction(() => (document.getElementById('scannerBatchList')?.innerHTML || '').includes('Live Scan Album'));
+
+      await pageD.click('#scannerBatchDefaultsToggleBtn');
+      assert.equal(await pageD.textContent('#scannerBatchDefaultsToggleBtn'), 'Options ▴');
+      await pageD.waitForSelector('#scannerBatchDefaultsRow:not(.hidden)');
 
       await pageD.setViewportSize({ width: 375, height: 812 });
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal with populated Batch Tray');
@@ -1828,6 +1854,37 @@ async function main() {
       });
       await pageD.click('#clearSearchBtn');
 
+      // Shop-First 1-tap Found & Add, Scan Next, and Option A + Hunt w/ reload persistence
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.fill('#scannerManualInput', 'KSCL-737');
+      await pageD.click('#scannerManualSubmitBtn');
+      await pageD.waitForSelector('#scannerHudPrimaryCard [data-scanner-found-add="sample-01"]');
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-found-add="sample-01"]');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudPrimaryCard')?.innerHTML || '').includes('Already Owned'));
+      assert.equal(await pageD.isVisible('#scannerModal'), true);
+      await pageD.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('4 releases'));
+
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-clear="1"]');
+      await pageD.waitForSelector('#scannerManualResult', { state: 'hidden' });
+      await pageD.waitForSelector('#scannerCodePill', { state: 'hidden' });
+
+      await pageD.fill('#scannerManualInput', '4988009999991');
+      await pageD.click('#scannerManualSubmitBtn');
+      await pageD.waitForSelector('#scannerHudPrimaryCard [data-scanner-add-hunt-code="4988009999991"]');
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-add-hunt-code="4988009999991"]');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudPrimaryCard')?.innerHTML || '').includes('On Hunt List'));
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+
+      await pageD.click('#modeHuntBtn');
+      await pageD.waitForFunction(() => (document.getElementById('albumGrid')?.innerHTML || '').includes('4988009999991'));
+      await pageD.reload({ waitUntil: 'domcontentloaded' });
+      await pageD.click('#modeHuntBtn');
+      await pageD.waitForFunction(() => (document.getElementById('albumGrid')?.innerHTML || '').includes('4988009999991'));
+      await pageD.click('#modeCollectionBtn');
+      await pageD.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('4 releases'));
+
       // Engine Manager partial pack deletion (barcode-wasm) -> Back to Scanner returns to Gate; then Wipe removes Cache Storage
       await pageD.click('#openScannerBtn');
       await pageD.click('#scannerViewManagerBtn');
@@ -1845,7 +1902,7 @@ async function main() {
 
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
-      assert.equal(await pageD.textContent('#progressBadge'), '3 releases · 2 tracks');
+      assert.ok((await pageD.textContent('#progressBadge')).startsWith('4 releases'));
       assert.equal(pageDErrors.length, 0, `Unexpected Device D errors: ${pageDErrors.join('; ')}`);
     } catch (err) {
       console.error('Device D debug:', { url: pageD.url(), errors: pageDErrors });
@@ -1868,7 +1925,7 @@ async function main() {
       await pageD2.waitForSelector('#githubAuthBtn:not(.hidden)');
       await pageD2.click('#githubAuthBtn');
       await pageD2.waitForFunction(() => (document.getElementById('syncStatusPill')?.textContent || '').includes('Synced'));
-      await pageD2.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '3 releases · 2 tracks');
+      await pageD2.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('4 releases'));
 
       await pageD2.click('#openScannerBtn');
       await pageD2.waitForSelector('#scannerGatePanel:not(.hidden)');

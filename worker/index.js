@@ -24,6 +24,7 @@ const VALID_TRACK_SOURCES = new Set(['catalog', 'manual', 'musicbrainz', 'itunes
 const VALID_MEDIA_TYPES = new Set(['CD', 'BD', 'DVD', 'Digital']);
 const PROHIBITED_DOMAINS = ['vgmdb.net', 'wikia.nocookie.net', 'fandom.com', 'cdjapan.co.jp'];
 const MAX_COLLECTION_BATCH_ITEMS = 100;
+const MAX_HUNT_ADDITIONS = 200;
 const OWNED_SHEET_HEADERS = [
   'Catalog Number',
   'Edition',
@@ -300,6 +301,37 @@ function validateCatalogEntry(prefix, entry) {
   }
   if (entry.noteDismissed !== undefined && typeof entry.noteDismissed !== 'boolean') {
     return 'catalogs["' + prefix + '"].noteDismissed must be a boolean';
+  }
+  if (entry.huntAdditions !== undefined) {
+    if (!Array.isArray(entry.huntAdditions) || entry.huntAdditions.length > MAX_HUNT_ADDITIONS) {
+      return 'catalogs["' + prefix + '"].huntAdditions must be an array of at most ' + MAX_HUNT_ADDITIONS + ' items';
+    }
+    for (let h = 0; h < entry.huntAdditions.length; h++) {
+      const item = entry.huntAdditions[h];
+      const hp = 'catalogs["' + prefix + '"].huntAdditions[' + h + ']';
+      if (!isPlainObject(item)) return hp + ' must be an object';
+      if (typeof item.id !== 'string' || !RELEASE_ID_REGEX.test(item.id)) {
+        return hp + '.id must match /^[a-zA-Z0-9_-]{1,128}$/';
+      }
+      for (const reqField of ['artist', 'title']) {
+        if (typeof item[reqField] !== 'string' || item[reqField].trim().length === 0) {
+          return hp + '.' + reqField + ' must be a non-empty string';
+        }
+      }
+      for (const optStr of ['artistJa', 'titleJa', 'category', 'regCatNo', 'catalog', 'barcode', 'mbid', 'filing', 'price', 'kana', 'priority', 'recommendedShops', 'trackSource']) {
+        if (item[optStr] !== undefined && typeof item[optStr] !== 'string') {
+          return hp + '.' + optStr + ' must be a string';
+        }
+      }
+      if (item.addedAt !== undefined && (typeof item.addedAt !== 'number' || !Number.isFinite(item.addedAt) || item.addedAt < 0)) {
+        return hp + '.addedAt must be a non-negative finite number';
+      }
+      const trErr = validateOwnedTracks(item.tracks, hp);
+      if (trErr) return trErr;
+      if (findProhibitedDomain(item)) {
+        return hp + ' contains prohibited hotlinked domain';
+      }
+    }
   }
   return null;
 }
@@ -1567,58 +1599,75 @@ function buildOwnedSheetRowsForWorker(items) {
   return rows;
 }
 
-async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
+async function checkSheetWriteAuthAndQuota(request, env, corsHeaders, nowMs) {
   const claims = await authenticateRequest(request, env, nowMs);
   if (!claims) {
-    return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, corsHeaders);
+    return { errorResponse: jsonResponse({ ok: false, error: 'Unauthorized' }, 401, corsHeaders) };
   }
   if (!env || !env.DB) {
-    return jsonResponse({ ok: false, error: 'D1 database binding is missing' }, 500, corsHeaders);
+    return { errorResponse: jsonResponse({ ok: false, error: 'D1 database binding is missing' }, 500, corsHeaders) };
   }
-
   const utcDate = getUtcDateString(nowMs);
   const resetsAt = getNextUtcMidnightIso(nowMs);
   const limits = getLimits(env);
   const usage = await getDailyUsage(env.DB, utcDate);
   const circuit = checkCircuitBreaker(usage, env, true);
   if (circuit.paused) {
-    return jsonResponse({ ok: false, paused: true, reason: circuit.reason, resetsAt: resetsAt }, 503, corsHeaders);
+    return { errorResponse: jsonResponse({ ok: false, paused: true, reason: circuit.reason, resetsAt: resetsAt }, 503, corsHeaders) };
   }
-
   let body;
   try {
     body = await request.json();
   } catch (err) {
-    return jsonResponse({ ok: false, error: 'Request body must be valid JSON' }, 400, corsHeaders);
+    return { errorResponse: jsonResponse({ ok: false, error: 'Request body must be valid JSON' }, 400, corsHeaders) };
   }
   const sheetUrl = body && typeof body.googleSheetUrl === 'string' ? body.googleSheetUrl.trim() : '';
   const sheetId = extractSheetIdFromUrl(sheetUrl);
   if (!sheetId) {
-    return jsonResponse({ ok: false, error: 'Valid googleSheetUrl is required' }, 400, corsHeaders);
+    return { errorResponse: jsonResponse({ ok: false, error: 'Valid googleSheetUrl is required' }, 400, corsHeaders) };
   }
-
   const hourWindow = getHourWindow(nowMs);
   const existingSync = await env.DB
     .prepare('SELECT next_seq, hour_window, hour_writes FROM user_sync_state WHERE github_id = ?')
     .bind(String(claims.sub))
     .first();
-
   if (
     existingSync &&
     Number(existingSync.hour_window) === hourWindow &&
     Number(existingSync.hour_writes) >= limits.userHourlyWriteLimit
   ) {
     const retryAfter = getRetryAfterSeconds(nowMs);
-    return jsonResponse(
-      {
-        ok: false,
-        error: 'rate_limit_exceeded',
-        retryAfterSeconds: retryAfter
-      },
-      429,
-      Object.assign({ 'Retry-After': String(retryAfter) }, corsHeaders)
-    );
+    return {
+      errorResponse: jsonResponse(
+        { ok: false, error: 'rate_limit_exceeded', retryAfterSeconds: retryAfter },
+        429,
+        Object.assign({ 'Retry-After': String(retryAfter) }, corsHeaders)
+      )
+    };
   }
+  return { claims, utcDate, resetsAt, hourWindow, existingSync, body, sheetUrl, sheetId };
+}
+
+async function recordSheetSyncWrite(db, claimsSub, currentSeq, hourWindow, utcDate) {
+  await db
+    .prepare(
+      'INSERT INTO user_sync_state (github_id, next_seq, hour_window, hour_writes) ' +
+      'VALUES (?, ?, ?, 1) ' +
+      'ON CONFLICT(github_id) DO UPDATE SET ' +
+      'hour_window = excluded.hour_window, ' +
+      'hour_writes = CASE ' +
+      'WHEN user_sync_state.hour_window = excluded.hour_window THEN user_sync_state.hour_writes + 1 ' +
+      'ELSE 1 END'
+    )
+    .bind(String(claimsSub), currentSeq, hourWindow)
+    .run();
+  await incrementDailyUsage(db, utcDate, 1);
+}
+
+async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
+  const ctx = await checkSheetWriteAuthAndQuota(request, env, corsHeaders, nowMs);
+  if (ctx.errorResponse) return ctx.errorResponse;
+  const { claims, utcDate, resetsAt, hourWindow, existingSync, sheetUrl, sheetId } = ctx;
 
   const sa = parseGoogleServiceAccount(env);
   if (!sa) {
@@ -1685,19 +1734,7 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
     }
 
     const currentSeq = existingSync ? Number(existingSync.next_seq) || 0 : 0;
-    await env.DB
-      .prepare(
-        'INSERT INTO user_sync_state (github_id, next_seq, hour_window, hour_writes) ' +
-        'VALUES (?, ?, ?, 1) ' +
-        'ON CONFLICT(github_id) DO UPDATE SET ' +
-        'hour_window = excluded.hour_window, ' +
-        'hour_writes = CASE ' +
-        'WHEN user_sync_state.hour_window = excluded.hour_window THEN user_sync_state.hour_writes + 1 ' +
-        'ELSE 1 END'
-      )
-      .bind(String(claims.sub), currentSeq, hourWindow)
-      .run();
-    await incrementDailyUsage(env.DB, utcDate, 1);
+    await recordSheetSyncWrite(env.DB, claims.sub, currentSeq, hourWindow, utcDate);
 
     return jsonResponse(
       {
@@ -1716,6 +1753,129 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
         error: err && err.message ? err.message : String(err),
         resetsAt: resetsAt
       },
+      502,
+      corsHeaders
+    );
+  }
+}
+
+async function handlePostHuntSheetAppend(request, env, corsHeaders, nowMs) {
+  const ctx = await checkSheetWriteAuthAndQuota(request, env, corsHeaders, nowMs);
+  if (ctx.errorResponse) return ctx.errorResponse;
+  const { claims, utcDate, resetsAt, hourWindow, existingSync, body, sheetUrl, sheetId } = ctx;
+
+  const item = body && isPlainObject(body.item) ? body.item : null;
+  if (!item || typeof item.artist !== 'string' || !item.artist.trim() || typeof item.title !== 'string' || !item.title.trim()) {
+    return jsonResponse({ ok: false, error: 'item must include non-empty artist and title' }, 400, corsHeaders);
+  }
+  if (findProhibitedDomain(item)) {
+    return jsonResponse({ ok: false, error: 'item contains prohibited hotlinked domain' }, 400, corsHeaders);
+  }
+
+  const sa = parseGoogleServiceAccount(env);
+  if (!sa) {
+    return jsonResponse(
+      { ok: false, skipped: true, reason: 'service_account_not_configured', resetsAt: resetsAt },
+      200,
+      corsHeaders
+    );
+  }
+
+  const catNo = String(item.regCatNo || item.catNo || '').trim().replace(/[～〜]/g, '~').toUpperCase();
+  const barcode = String(item.barcode || '').replace(/[\s-]+/g, '').trim();
+  const normCodeCheck = catNo ? catNo.split('~')[0] : '';
+
+  try {
+    const fetchFn = getFetch();
+    const accessToken = await getGoogleServiceAccountToken(sa, env, nowMs);
+    const sheetsBase = ((env && env.GOOGLE_SHEETS_API_BASE_URL) || 'https://sheets.googleapis.com').replace(/\/+$/, '');
+    const tabInfo = await resolveSheetTabInfo(sheetsBase, sheetId, sheetUrl, accessToken, fetchFn);
+    const rangePrefix = tabInfo.rangePrefix;
+
+    const readA1 = rangePrefix + 'A1:I500';
+    const encodedRead = rangePrefix ? encodeURIComponent(readA1) : readA1;
+    const readRes = await fetchFn(
+      sheetsBase + '/v4/spreadsheets/' + encodeURIComponent(sheetId) + '/values/' + encodedRead,
+      { method: 'GET', headers: { Authorization: 'Bearer ' + accessToken } }
+    );
+    if (!readRes.ok) {
+      throw new Error('Google Sheets read failed (HTTP ' + readRes.status + ')');
+    }
+    const readData = await readRes.json();
+    const rows = Array.isArray(readData && readData.values) ? readData.values : [];
+
+    if (normCodeCheck) {
+      const exists = rows.some(function (row) {
+        if (!Array.isArray(row)) return false;
+        const colText = String(row[4] || '') + ' ' + String(row[3] || '');
+        let m;
+        SHEET_CAT_CODE_REGEX.lastIndex = 0;
+        while ((m = SHEET_CAT_CODE_REGEX.exec(colText)) !== null) {
+          const found = m[1].replace(/[～〜]/g, '~').toUpperCase();
+          if (found === catNo || found === normCodeCheck || found.split('~')[0] === normCodeCheck) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (exists) {
+        return jsonResponse(
+          { ok: true, alreadyExists: true, appendedRows: 0, tabTitle: tabInfo.tabTitle, resetsAt: resetsAt },
+          200,
+          corsHeaders
+        );
+      }
+    }
+
+    const artist = String(item.artist).trim();
+    const artistCol = item.artistJa && artist.indexOf(item.artistJa) === -1 ? artist + ' (' + item.artistJa + ')' : artist;
+    const title = String(item.title).trim();
+    const titleCol = item.titleJa && title.indexOf(item.titleJa) === -1 ? title + ' (' + item.titleJa + ')' : title;
+    const filingCol = [item.filing || '', barcode ? 'Barcode: ' + barcode : ''].filter(Boolean).join(' · ');
+    const appendRow = [
+      'FALSE',
+      String(item.category || 'Uncategorized').trim() || 'Uncategorized',
+      artistCol,
+      titleCol,
+      catNo || barcode,
+      filingCol,
+      String(item.price || '').trim(),
+      String(item.priority || 'Medium').trim(),
+      String(item.recommendedShops || '').trim()
+    ];
+
+    const appendA1 = rangePrefix + 'A:I';
+    const encodedAppend = rangePrefix ? encodeURIComponent(appendA1) : appendA1;
+    const appendRes = await fetchFn(
+      sheetsBase + '/v4/spreadsheets/' + encodeURIComponent(sheetId) + '/values/' + encodedAppend + ':append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + accessToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          range: appendA1,
+          majorDimension: 'ROWS',
+          values: [appendRow]
+        })
+      }
+    );
+    if (!appendRes.ok) {
+      throw new Error('Google Sheets append failed (HTTP ' + appendRes.status + ')');
+    }
+
+    const currentSeq = existingSync ? Number(existingSync.next_seq) || 0 : 0;
+    await recordSheetSyncWrite(env.DB, claims.sub, currentSeq, hourWindow, utcDate);
+
+    return jsonResponse(
+      { ok: true, appendedRows: 1, tabTitle: tabInfo.tabTitle, resetsAt: resetsAt },
+      200,
+      corsHeaders
+    );
+  } catch (err) {
+    return jsonResponse(
+      { ok: false, error: err && err.message ? err.message : String(err), resetsAt: resetsAt },
       502,
       corsHeaders
     );
@@ -1906,6 +2066,11 @@ async function handleFetch(request, env) {
 
   if (url.pathname === '/api/collection/sheet-sync') {
     if (method === 'POST') return handlePostCollectionSheetSync(request, env, corsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+  }
+
+  if (url.pathname === '/api/hunt/sheet-append') {
+    if (method === 'POST') return handlePostHuntSheetAppend(request, env, corsHeaders, nowMs);
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
   }
 
