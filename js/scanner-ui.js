@@ -357,7 +357,7 @@
           titleHtml = escHtml(entry.huntItem.artist + ' — ' + entry.huntItem.title);
           subHtml = escHtml([entry.huntItem.regCatNo || entry.huntItem.catalog, entry.code].filter(Boolean).join(' · '));
         } else if (entry.lookupStatus === 'loading') {
-          badgeHtml = '<span class="scanner-stage-badge planned">Resolving…</span>';
+          badgeHtml = '<span class="scanner-stage-badge scanner-stage-badge--loading"><span class="scanner-spinner-sm" aria-hidden="true"></span>Resolving…</span>';
         } else if (entry.candidates && entry.candidates.length > 0) {
           const cand = entry.candidates[entry.selectedCandidateIndex] || entry.candidates[0];
           const trLen = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
@@ -855,6 +855,19 @@
       return '<div class="scanner-thumb" aria-hidden="true"><span>💿</span></div>';
     }
 
+    function buildLoadingThumbHtml() {
+      return (
+        '<div class="scanner-thumb scanner-thumb--loading" aria-hidden="true">' +
+          '<span class="scanner-spin-ring"></span>' +
+          '<svg class="scanner-spin-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">' +
+            '<circle cx="12" cy="12" r="9" />' +
+            '<circle cx="12" cy="12" r="2.6" />' +
+            '<path d="M12 3a9 9 0 0 1 6.36 2.64" stroke-linecap="round" />' +
+          '</svg>' +
+        '</div>'
+      );
+    }
+
     function clearHudResult() {
       lastHudLookupToken++;
       lastHudCode = '';
@@ -948,10 +961,10 @@
         return (
           '<div class="scanner-hero-card scanner-hero-card--loading">' +
             '<div class="scanner-hero-top">' +
-              buildThumbHtml('', norm.code) +
+              buildLoadingThumbHtml() +
               '<div class="scanner-hero-body">' +
                 '<div class="scanner-hero-head">' +
-                  '<span class="scanner-stage-badge">Looking up…</span>' +
+                  '<span class="scanner-stage-badge scanner-stage-badge--loading"><span class="scanner-spinner-sm" aria-hidden="true"></span>Looking up…</span>' +
                 '</div>' +
                 '<strong>Checking <code>' + escHtml(norm.code) + '</code></strong>' +
                 '<div class="preset-sub">Searching MusicBrainz &amp; iTunes…</div>' +

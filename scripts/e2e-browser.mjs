@@ -1648,9 +1648,33 @@ async function main() {
       await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('WASM Live (ZXing)'));
       await pageD.waitForFunction(() => parseInt(document.getElementById('scannerFrameCounter')?.textContent || '0', 10) >= 1);
 
+      async function assertReticleCenteredInVideo(label) {
+        const box = await pageD.evaluate(() => {
+          const wrap = document.querySelector('.scanner-viewfinder-wrap')?.getBoundingClientRect();
+          const video = document.getElementById('scannerVideo')?.getBoundingClientRect();
+          const reticle = document.getElementById('scannerReticle')?.getBoundingClientRect();
+          const rLabel = document.getElementById('scannerReticleLabel')?.getBoundingClientRect();
+          return { wrap, video, reticle, rLabel };
+        });
+        assert.ok(box.wrap && box.video && box.reticle && box.rLabel, `${label}: missing viewfinder elements`);
+        assert.ok(box.video.width > 100 && box.video.height > 100, `${label}: video must have non-zero size`);
+        assert.ok(box.reticle.left >= box.video.left - 1 && box.reticle.right <= box.video.right + 1, `${label}: reticle must sit horizontally inside video`);
+        assert.ok(box.reticle.top >= box.video.top - 1 && box.reticle.bottom <= box.video.bottom + 1, `${label}: reticle must sit vertically inside video`);
+        assert.ok(box.rLabel.bottom <= box.wrap.bottom + 1 && box.rLabel.top >= box.wrap.top - 1, `${label}: reticle label must sit inside viewfinder wrap`);
+        const vidCx = box.video.left + box.video.width / 2;
+        const vidCy = box.video.top + box.video.height / 2;
+        const retCx = box.reticle.left + box.reticle.width / 2;
+        const retCy = box.reticle.top + box.reticle.height / 2;
+        assert.ok(Math.abs(retCx - vidCx) <= 2, `${label}: reticle X centered (${retCx} vs ${vidCx})`);
+        assert.ok(Math.abs(retCy - vidCy) <= 2, `${label}: reticle Y centered (${retCy} vs ${vidCy})`);
+      }
+
+      await assertReticleCenteredInVideo('Desktop Scanner Viewfinder');
+
       // Check 375x812 mobile responsiveness while Scan modal is open
       await pageD.setViewportSize({ width: 375, height: 812 });
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal');
+      await assertReticleCenteredInVideo('Mobile 375px Scanner Viewfinder');
       await pageD.setViewportSize({ width: 1280, height: 800 });
 
       // Background tab visibilitychange while camera + ZXing Worker are live -> closes modal & stops every stream track

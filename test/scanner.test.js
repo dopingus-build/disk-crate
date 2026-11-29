@@ -3428,9 +3428,18 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         assert.equal(shopEls.get('scannerBatchDefaultsToggleBtn').textContent, 'Options ▴');
         assert.equal(shopEls.get('scannerBatchDefaultsRow').classList.contains('hidden'), false);
 
-        // 2) Calm Looking up state + reticle loading -> mbid cover fallback -> quick-add + Collection
+        // 2) Calm Looking up state + animated loading icon + reticle loading -> mbid cover fallback -> quick-add + Collection
+        const scannerCssSrc = fs.readFileSync(path.join(__dirname, '..', 'css', 'scanner.css'), 'utf8');
+        assert.match(scannerCssSrc, /#scannerVideo\s*\{[^}]*position:\s*absolute/s);
+        assert.match(scannerCssSrc, /\.scanner-reticle\s*\{[^}]*position:\s*absolute/s);
+        assert.match(scannerCssSrc, /@keyframes scannerSpin/);
+        assert.match(scannerCssSrc, /@media \(prefers-reduced-motion:\s*reduce\)/);
+
         uiShop.handleDetectedCode('4988002555555', 'manual', { fromLiveCamera: false });
         assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('Looking up'));
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('scanner-thumb--loading'));
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('scanner-spin-disc'));
+        assert.ok(shopEls.get('scannerManualResult').innerHTML.includes('scanner-spinner-sm'));
         assert.equal(shopEls.get('scannerReticle').classList.contains('scanner-reticle--loading'), true);
         resolvePendingLookup([]);
         await new Promise((r) => setTimeout(r, 15));
