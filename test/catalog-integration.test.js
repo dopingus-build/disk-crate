@@ -6923,7 +6923,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
         const body = JSON.parse(init.body);
         return new Response(JSON.stringify({ accepted: body.items.map((x, i) => ({ id: x.id, clientUpdatedAt: x.clientUpdatedAt, syncSeq: i + 1 })), conflicts: [], latestSeq: body.items.length }), { status: 200 });
       }
-      if (u === 'https://sync.example/api/collection/sheet-sync') {
+      if (u === 'https://sync.example/api/collection/sheet-sync' || u === 'https://sync.example/api/collection/sheet-sync-v2') {
         return new Response(JSON.stringify({ ok: true, writtenRows: 1 }), { status: 200 });
       }
       if (u === 'https://sync.example/api/hunt/sheet-append') {
@@ -7182,7 +7182,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
             { status: 200 }
           );
         }
-        if (u === 'https://sync.example/api/collection/sheet-sync') {
+        if (u === 'https://sync.example/api/collection/sheet-sync' || u === 'https://sync.example/api/collection/sheet-sync-v2') {
           const payload = JSON.parse(init.body || '{}');
           sheetSyncCalls.push(payload);
           if (sheetResponseMode === 'created') {
@@ -7329,6 +7329,89 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     await device2.clickElement('collectionBackupBtn');
     assert.equal(device2.elements.get('ownedSheetUrlInput').value, 'https://docs.google.com/spreadsheets/d/autoSheet1/edit#gid=88');
     assert.equal(device2.elements.get('ownedSheetAutoSyncCheckbox').checked, false);
+
+    // Old undeployed Worker guard: /api/collection/sheet-sync-v2 returns 404 or /api/status reports ownedSecondTab:false -> blocks same-tab Hunt overwrite safely
+    const oldWorkerApp = await bootApp({
+      syncApiUrl: 'https://sync.example',
+      savedCatalogUrl: huntSheetUrl,
+      initialStorage: {
+        [syncMod.SYNC_TOKEN_KEY]: makeJwt('501', 'alice')
+      },
+      indexedDBImpl: makeLocalIdb({ stores: new Map() }),
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://docs.google.com/spreadsheets/d/autoSheet1/')) return new Response(sheetCsv, { status: 200 });
+        if (u === 'https://sync.example/api/status') {
+          return new Response(JSON.stringify({ ok: true, sheetSync: { configured: true, serviceAccountEmail: 'bot@ex', ownedSecondTab: false } }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/state' && (!init.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ ok: true, state: null }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/state' && init.method === 'PUT') {
+          return new Response(JSON.stringify({ ok: true, updatedAt: Date.now() }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/collection') {
+          return new Response(JSON.stringify({ ok: true, items: [], hasMore: false, latestSeq: 0 }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/collection/batch') {
+          const b = JSON.parse(init.body || '{}');
+          return new Response(JSON.stringify({ ok: true, accepted: b.items.map((x, idx) => ({ id: x.id, syncSeq: idx + 1, clientUpdatedAt: x.clientUpdatedAt })), conflicts: [], latestSeq: b.items.length }), { status: 200 });
+        }
+        if (u.includes('/api/collection/sheet-sync')) {
+          throw new Error('Must NOT call sheet-sync on same Hunt tab when ownedSecondTab is false!');
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+    await oldWorkerApp.clickElement('modeCollectionBtn');
+    await new Promise((r) => setTimeout(r, 30));
+    await oldWorkerApp.clickElement('addReleaseBtn');
+    await oldWorkerApp.inputText('rfArtist', 'SafeArt');
+    await oldWorkerApp.inputText('rfTitle', 'SafeTit');
+    await oldWorkerApp.inputText('rfCatNo', 'SAFE-1');
+    await oldWorkerApp.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(oldWorkerApp.elements.get('ownedSheetAutoSyncHint').textContent.includes('wrangler deploy'));
+    await oldWorkerApp.clickElement('collectionBackupBtn');
+    await oldWorkerApp.inputText('ownedSheetUrlInput', '');
+    await oldWorkerApp.clickElement('pushOwnedSheetBtn');
+    assert.ok(oldWorkerApp.elements.get('toast').textContent.includes('wrangler deploy'));
+
+    // Also test runtime 404 from /api/collection/sheet-sync-v2 when /api/status didn't report sheetSync
+    const v2Missing404App = await bootApp({
+      syncApiUrl: 'https://sync.example',
+      savedCatalogUrl: huntSheetUrl,
+      initialStorage: {
+        [syncMod.SYNC_TOKEN_KEY]: makeJwt('501', 'alice')
+      },
+      indexedDBImpl: makeLocalIdb({ stores: new Map() }),
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (u.startsWith('https://docs.google.com/spreadsheets/d/autoSheet1/')) return new Response(sheetCsv, { status: 200 });
+        if (u === 'https://sync.example/api/state' && (!init.method || init.method === 'GET')) return new Response(JSON.stringify({ ok: true, state: null }), { status: 200 });
+        if (u === 'https://sync.example/api/state' && init.method === 'PUT') return new Response(JSON.stringify({ ok: true, updatedAt: Date.now() }), { status: 200 });
+        if (u === 'https://sync.example/api/collection') return new Response(JSON.stringify({ ok: true, items: [], hasMore: false, latestSeq: 0 }), { status: 200 });
+        if (u === 'https://sync.example/api/collection/batch') {
+          const b = JSON.parse(init.body || '{}');
+          return new Response(JSON.stringify({ ok: true, accepted: b.items.map((x, idx) => ({ id: x.id, syncSeq: idx + 1, clientUpdatedAt: x.clientUpdatedAt })), conflicts: [], latestSeq: b.items.length }), { status: 200 });
+        }
+        if (u === 'https://sync.example/api/collection/sheet-sync-v2') return new Response('Not found', { status: 404 });
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+    });
+    await v2Missing404App.clickElement('modeCollectionBtn');
+    await v2Missing404App.clickElement('addReleaseBtn');
+    await v2Missing404App.inputText('rfArtist', 'Safe404Art');
+    await v2Missing404App.inputText('rfTitle', 'Safe404Tit');
+    await v2Missing404App.inputText('rfCatNo', 'SAFE-404');
+    await v2Missing404App.clickElement('saveReleaseFormBtn');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(v2Missing404App.elements.get('ownedSheetAutoSyncHint').textContent.includes('wrangler deploy'));
+    await v2Missing404App.clickElement('collectionBackupBtn');
+    await v2Missing404App.inputText('ownedSheetUrlInput', 'https://docs.google.com/spreadsheets/d/other99/edit');
+    await v2Missing404App.clickElement('pushOwnedSheetBtn');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(v2Missing404App.elements.get('toast').textContent.includes('wrangler deploy'));
   });
 
   it('resolves Already Owned and Hunt barcode covers via mbid CAA, Hunt<->Owned cross-cache, online fallback, and scanner add seeding', async () => {

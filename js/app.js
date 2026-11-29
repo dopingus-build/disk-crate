@@ -60,6 +60,7 @@
   let syncPushTimer = null;
   let suppressSyncPush = false;
   let sheetSyncBotEmail = null;
+  let sheetSyncOwnedSecondTabSupported = null;
   let sheetSyncStatusChecked = false;
   let trackCacheByKey = {};
   let manualTracksByKey = {};
@@ -415,9 +416,13 @@
       const res = await fetch(syncApiUrl.replace(/\/+$/, '') + '/api/status');
       if (!res.ok) return;
       const data = await res.json();
-      if (data && data.sheetSync && data.sheetSync.configured && data.sheetSync.serviceAccountEmail) {
-        sheetSyncBotEmail = String(data.sheetSync.serviceAccountEmail);
-        renderSheetSyncBotBanner();
+      if (data && data.sheetSync) {
+        sheetSyncOwnedSecondTabSupported = Boolean(data.sheetSync.ownedSecondTab);
+        if (data.sheetSync.configured && data.sheetSync.serviceAccountEmail) {
+          sheetSyncBotEmail = String(data.sheetSync.serviceAccountEmail);
+          renderSheetSyncBotBanner();
+        }
+        renderOwnedSheetAutoSyncHint();
       }
     } catch (err) {
       // Ignore offline / mock failures silently
@@ -1039,6 +1044,15 @@
     }
   }
 
+  function isSameGoogleSheetTab(urlA, urlB) {
+    const idA = String(urlA || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/i);
+    const idB = String(urlB || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/i);
+    if (!idA || !idB || idA[1] !== idB[1]) return false;
+    const gidA = (String(urlA || '').match(/(?:[?&#])gid=(\d+)/i) || [])[1] || '0';
+    const gidB = (String(urlB || '').match(/(?:[?&#])gid=(\d+)/i) || [])[1] || '0';
+    return gidA === gidB;
+  }
+
   function getEffectiveOwnedSheetTarget() {
     const huntUrl = getActiveWritableGoogleSheetUrl();
     const targetUrl = ownedSheetUrl || huntUrl;
@@ -1054,6 +1068,14 @@
     }
     const target = getEffectiveOwnedSheetTarget();
     if (!target) return null;
+    if (sheetSyncOwnedSecondTabSupported === null) {
+      await loadSheetSyncBotInfo();
+    }
+    if (sheetSyncOwnedSecondTabSupported === false && isSameGoogleSheetTab(target.targetUrl, target.huntSheetUrl)) {
+      ownedSheetLastStatus = 'Worker update required (wrangler deploy) before 2nd-tab auto-sync';
+      renderOwnedSheetAutoSyncHint();
+      return { ok: false, unsupported: true };
+    }
     const res = await sync.pushOwnedSheetSync(syncApiUrl, syncSession.token, target.targetUrl, undefined, {
       autoCreateTab: true,
       tabTitle: 'Owned Collection',
@@ -1070,7 +1092,10 @@
       }
       return res;
     }
-    if (res && res.paused) {
+    if (res && res.unsupported) {
+      sheetSyncOwnedSecondTabSupported = false;
+      ownedSheetLastStatus = 'Worker update required (wrangler deploy) before 2nd-tab auto-sync';
+    } else if (res && res.paused) {
       syncPausedUntil = res.resetsAt || '00:00 UTC';
       ownedSheetLastStatus = 'Auto-sync paused until 00:00 UTC';
     } else if (res && res.skipped) {
@@ -3875,12 +3900,18 @@
           showToast('Enter a valid Google Sheet URL');
           return;
         }
-        await persistLastOwnedSheetUrl(targetUrl);
+        const huntUrl = getActiveWritableGoogleSheetUrl();
+        if (sheetSyncOwnedSecondTabSupported === false && isSameGoogleSheetTab(targetUrl, huntUrl)) {
+          ownedSheetLastStatus = 'Worker update required (wrangler deploy) before 2nd-tab auto-sync';
+          renderOwnedSheetAutoSyncHint();
+          showToast('Update Cloudflare Worker (wrangler deploy) to enable 2nd-tab Owned Collection sync');
+          return;
+        }
         await syncCollectionNow({ skipSheetSync: true });
         const res = await sync.pushOwnedSheetSync(syncApiUrl, syncSession.token, targetUrl, undefined, {
           autoCreateTab: true,
           tabTitle: 'Owned Collection',
-          huntSheetUrl: getActiveWritableGoogleSheetUrl()
+          huntSheetUrl: huntUrl
         });
         if (res.ok) {
           const finalUrl = res.resolvedSheetUrl || targetUrl;
@@ -3891,6 +3922,11 @@
               ? 'Created "' + (res.tabTitle || 'Owned Collection') + '" tab & synced ' + res.writtenRows + ' owned row(s) to Google Sheet'
               : 'Synced ' + res.writtenRows + ' owned row(s) to Google Sheet'
           );
+        } else if (res.unsupported) {
+          sheetSyncOwnedSecondTabSupported = false;
+          ownedSheetLastStatus = 'Worker update required (wrangler deploy) before 2nd-tab auto-sync';
+          renderOwnedSheetAutoSyncHint();
+          showToast('Update Cloudflare Worker (wrangler deploy) to enable 2nd-tab Owned Collection sync');
         } else if (res.skipped) {
           showToast('Sheet sync unavailable: service account not configured');
         } else {

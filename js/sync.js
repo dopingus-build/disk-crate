@@ -1150,6 +1150,9 @@
       }
       const res = await fn(base + endpointPath, fetchInit);
       if (res.status === 401) return { ok: false, unauthorized: true };
+      if (res.status === 404) {
+        return { ok: false, unsupported: true, error: 'Worker update required (wrangler deploy) for 2nd-tab Sheet sync' };
+      }
       const body = await res.json().catch(function () { return {}; });
       if (res.status === 429) {
         return {
@@ -1187,7 +1190,8 @@
     if (options && typeof options.huntSheetUrl === 'string' && options.huntSheetUrl.trim()) {
       payload.huntSheetUrl = options.huntSheetUrl.trim();
     }
-    const res = await postAuthedSheetRequest(syncApiUrl, token, '/api/collection/sheet-sync', payload, fetchFn, options);
+    const endpoint = options && options.autoCreateTab ? '/api/collection/sheet-sync-v2' : '/api/collection/sheet-sync';
+    const res = await postAuthedSheetRequest(syncApiUrl, token, endpoint, payload, fetchFn, options);
     if (!res.ok) return res;
     return {
       ok: true,

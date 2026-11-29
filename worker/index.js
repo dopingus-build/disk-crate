@@ -1032,7 +1032,9 @@ async function handleStatus(env, corsHeaders, nowMs) {
       limits: limits,
       sheetSync: {
         configured: Boolean(sa),
-        serviceAccountEmail: sa ? sa.clientEmail : null
+        serviceAccountEmail: sa ? sa.clientEmail : null,
+        ownedSecondTab: true,
+        huntAppend: true
       }
     },
     200,
@@ -1789,6 +1791,20 @@ async function resolveOrCreateOwnedTabInfo(sheetsBase, sheetId, sheetUrl, access
   return formatTabResult(addedProps.title, addedProps.sheetId, true);
 }
 
+function looksLikeHuntSheetHeaderRow(row) {
+  if (!Array.isArray(row) || row.length === 0) return false;
+  const cells = row.map(function (c) { return String(c || '').trim().toLowerCase(); });
+  if (cells[0] === 'catalog number') return false;
+  return cells.some(function (cell) {
+    return (
+      cell === 'got it?' ||
+      cell.indexOf('aisle / category') !== -1 ||
+      cell.indexOf('target used price') !== -1 ||
+      cell.indexOf('filing location') !== -1
+    );
+  });
+}
+
 async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
   const ctx = await checkSheetWriteAuthAndQuota(request, env, corsHeaders, nowMs);
   if (ctx.errorResponse) return ctx.errorResponse;
@@ -1821,6 +1837,24 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
       huntSheetUrl: body && typeof body.huntSheetUrl === 'string' ? body.huntSheetUrl : ''
     });
     const rangePrefix = tabInfo.rangePrefix;
+
+    if (!tabInfo.createdTab) {
+      const checkA1 = rangePrefix + 'A1:F3';
+      const encodedCheck = rangePrefix ? encodeURIComponent(checkA1) : checkA1;
+      const checkUrl = sheetsBase + '/v4/spreadsheets/' + encodeURIComponent(sheetId) + '/values/' + encodedCheck;
+      const checkRes = await fetchFn(checkUrl, {
+        method: 'GET',
+        headers: { Authorization: 'Bearer ' + accessToken }
+      });
+      if (checkRes.ok) {
+        const checkData = await checkRes.json().catch(function () { return {}; });
+        if (Array.isArray(checkData.values) && checkData.values.some(looksLikeHuntSheetHeaderRow)) {
+          const huntGuardErr = new Error('Refusing to overwrite a Hunt List tab ("Got it?" header detected); use a separate tab for Owned Collection');
+          huntGuardErr.status = 409;
+          throw huntGuardErr;
+        }
+      }
+    }
 
     const clearA1 = rangePrefix + 'A1:K5000';
     const encodedClear = rangePrefix ? encodeURIComponent(clearA1) : clearA1;
@@ -1878,7 +1912,7 @@ async function handlePostCollectionSheetSync(request, env, corsHeaders, nowMs) {
     }
     return jsonResponse(payload, 200, corsHeaders);
   } catch (err) {
-    const statusCode = err && err.status === 400 ? 400 : 502;
+    const statusCode = err && (err.status === 400 || err.status === 409) ? err.status : 502;
     return jsonResponse(
       {
         ok: false,
@@ -2196,7 +2230,7 @@ async function handleFetch(request, env) {
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
   }
 
-  if (url.pathname === '/api/collection/sheet-sync') {
+  if (url.pathname === '/api/collection/sheet-sync' || url.pathname === '/api/collection/sheet-sync-v2') {
     if (method === 'POST') return handlePostCollectionSheetSync(request, env, corsHeaders, nowMs);
     return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
   }

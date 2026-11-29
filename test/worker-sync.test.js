@@ -980,7 +980,9 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
       const statusJson = await statusRes.json();
       assert.deepEqual(statusJson.sheetSync, {
         configured: true,
-        serviceAccountEmail: 'cd-hunt-bot@demo-project.iam.gserviceaccount.com'
+        serviceAccountEmail: 'cd-hunt-bot@demo-project.iam.gserviceaccount.com',
+        ownedSecondTab: true,
+        huntAppend: true
       });
 
       const sessionJwt = await signToken({ purpose: 'session', sub: '12345', login: 'dopingus' }, TEST_JWT_SECRET, 3600);
@@ -1543,10 +1545,10 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
             return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 77, title: 'OwnedTab' } }] }), { status: 200 });
           }
           if (urlStr.includes('/values/') && String(init.method || 'GET').toUpperCase() === 'GET') {
-            return new Response(
-              JSON.stringify({ values: [['Got it?', 'Cat', 'Art', 'Title', 'CatNo'], ['FALSE', 'Anime', 'Artist', 'T', 'ANM-1']] }),
-              { status: 200 }
-            );
+            const values = urlStr.includes('A1:I500')
+              ? [['Got it?', 'Cat', 'Art', 'Title', 'CatNo'], ['FALSE', 'Anime', 'Artist', 'T', 'ANM-1']]
+              : [['Catalog Number', 'Edition', 'Category']];
+            return new Response(JSON.stringify({ values }), { status: 200 });
           }
           if (urlStr.includes('values:batchUpdate')) {
             return new Response('write err', { status: 500 });
@@ -1927,7 +1929,10 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
           return new Response(JSON.stringify({ totalUpdatedCells: 1 }), { status: 200 });
         }
         if (s.includes('/values/')) {
-          return new Response(JSON.stringify({ values: [['Got it?', 'Cat', 'Art', 'Title', 'Cat'], ['FALSE', 'OST', 'Art', 'Ttl', 'C-1']] }), { status: 200 });
+          const values = s.includes('A1:I500')
+            ? [['Got it?', 'Cat', 'Art', 'Title', 'Cat'], ['FALSE', 'OST', 'Art', 'Ttl', 'C-1']]
+            : [['Catalog Number', 'Edition', 'Category']];
+          return new Response(JSON.stringify({ values }), { status: 200 });
         }
         if (s.includes(':clear')) {
           return new Response('{}', { status: 200 });
@@ -2813,6 +2818,83 @@ describe('Semi-private read-only share endpoint (/api/share) and Google Service 
         (await workerFetch(new Request('https://sync.example/api/collection/sheet-sync', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt }, body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=999', autoCreateTab: true }) }), env)).status,
         502
       );
+
+      // H) /api/status flags, /api/collection/sheet-sync-v2 routing (GET=405, POST=200), 404 unsupported handling in sync.js, & 409 pre-clear Hunt-header guard
+      const stRes = await workerFetch(new Request('https://sync.example/api/status', { headers: { Origin: DEFAULT_ORIGIN } }), env);
+      const stJson = await stRes.json();
+      assert.equal(stJson.sheetSync.ownedSecondTab, true);
+      assert.equal(stJson.sheetSync.huntAppend, true);
+
+      assert.equal(
+        (await workerFetch(new Request('https://sync.example/api/collection/sheet-sync-v2', { method: 'GET', headers: { Origin: DEFAULT_ORIGIN } }), env)).status,
+        405
+      );
+
+      let clearCalledOnHuntGuard = false;
+      metaMode = 'ok';
+      addSheetMode = 'ok';
+      tabs = [{ properties: { sheetId: 0, title: 'Sheet1' } }];
+      globalThis.fetch = async (u, init = {}) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') {
+          return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        }
+        if (s.includes('fields=sheets.properties')) {
+          return new Response(JSON.stringify({ sheets: tabs }), { status: 200 });
+        }
+        if (s.includes('/values/') && String(init.method || 'GET').toUpperCase() === 'GET') {
+          return new Response(JSON.stringify({ values: [['', 'Aisle / Category', 'Artist'], ['FALSE', 'Game', 'Art']] }), { status: 200 });
+        }
+        if (s.endsWith(':clear')) {
+          clearCalledOnHuntGuard = true;
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      };
+
+      const guard409Res = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync-v2', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit', autoCreateTab: false })
+        }),
+        env
+      );
+      assert.equal(guard409Res.status, 409);
+      assert.equal(clearCalledOnHuntGuard, false);
+
+      // Clean non-hunt tab succeeds on /api/collection/sheet-sync-v2 & pushOwnedSheetSync returns unsupported on HTTP 404
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        if (s.includes('fields=sheets.properties')) return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 77, title: 'Owned' } }] }), { status: 200 });
+        if (s.includes('A1:F3') || s.includes('A1%3AF3')) return new Response(JSON.stringify({ values: [] }), { status: 200 });
+        return new Response('{}', { status: 200 });
+      };
+      const v2Ok = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync-v2', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=77', autoCreateTab: true })
+        }),
+        env
+      );
+      assert.equal(v2Ok.status, 200);
+
+      let calledPath404 = '';
+      const unsupportedRes = await syncMod.pushOwnedSheetSync(
+        'https://sync.example',
+        'tok',
+        'https://docs.google.com/spreadsheets/d/s1/edit',
+        async (u) => {
+          calledPath404 = String(u);
+          return new Response('Not found', { status: 404 });
+        },
+        { autoCreateTab: true }
+      );
+      assert.equal(calledPath404, 'https://sync.example/api/collection/sheet-sync-v2');
+      assert.equal(unsupportedRes.unsupported, true);
+      assert.equal(unsupportedRes.ok, false);
     } finally {
       globalThis.fetch = prevFetch;
       sqlite.close();

@@ -716,6 +716,16 @@ async function main() {
       res.end(JSON.stringify({ values: dupSheetRows }));
       return;
     }
+    if (req.method === 'GET' && decodeURIComponent(reqUrl.pathname) === '/v4/spreadsheets/e2eDupSheet/values/A1:F3') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ values: dupSheetRows.slice(0, 3) }));
+      return;
+    }
+    if (req.method === 'GET' && decodeURIComponent(reqUrl.pathname) === "/v4/spreadsheets/e2eDupSheet/values/'Owned Collection'!A1:F3") {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ values: [] }));
+      return;
+    }
     if (req.method === 'POST' && reqUrl.pathname === '/v4/spreadsheets/e2eDupSheet/values:batchUpdate') {
       const body = JSON.parse(bodyText);
       dupSheetBatchUpdates.push(body);

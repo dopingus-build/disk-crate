@@ -748,7 +748,12 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     t.after(() => env.close());
 
     const statusJson = await (await fetch(`${env.workerBaseUrl}/api/status`, { headers: { Origin: ALLOWED_ORIGIN } })).json();
-    assert.deepEqual(statusJson.sheetSync, { configured: true, serviceAccountEmail: botEmail });
+    assert.deepEqual(statusJson.sheetSync, {
+      configured: true,
+      serviceAccountEmail: botEmail,
+      ownedSecondTab: true,
+      huntAppend: true
+    });
 
     const aliceToken = (await env.loginViaHttp('code_alice')).token;
 
@@ -822,7 +827,12 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     ).json();
     assert.equal(statusInitial.ok, true);
     assert.equal(statusInitial.paused, false);
-    assert.deepEqual(statusInitial.sheetSync, { configured: false, serviceAccountEmail: null });
+    assert.deepEqual(statusInitial.sheetSync, {
+      configured: false,
+      serviceAccountEmail: null,
+      ownedSecondTab: true,
+      huntAppend: true
+    });
 
     const aliceToken = (await env.loginViaHttp('code_alice')).token;
     const initialPayload = makeSampleSyncPayload({
