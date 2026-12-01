@@ -4403,6 +4403,15 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.ok(domMap.get('scannerDebugText').textContent.includes('vid:720x1280 vis:720x400'));
         assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('0 boxes'));
 
+        // Low-confidence upside-down vertical parse (0.45 < 0.55) over 2 frames also triggers flip & clears stale consensus
+        await ui.processFrameTick(); // consume prior empty count so next count starts cleanly at 0 (-90°)
+        nextOcrBoxes = [{ text: 'PP33-PAAA', score: 0.45, box: { x: 10, y: 10, w: 80, h: 20 } }];
+        await ui.processFrameTick();
+        await ui.processFrameTick();
+        nextOcrBoxes = [];
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('rot:90°'));
+
         // Horizontal 0-box frame inside debug mode
         await domMap.get('scannerSpineOrientBtn').trigger('click');
         await ui.processFrameTick();

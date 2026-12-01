@@ -681,27 +681,29 @@
               const cands = decMod && typeof decMod.extractSpineCatalogCandidates === 'function'
                 ? decMod.extractSpineCatalogCandidates(ocrBoxes)
                 : [];
-              if (spineOrientation === 'vertical' && cands.length === 0) {
+              const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
+              if (cons && cons.confirmed) {
+                handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
+                  fromLiveCamera: true,
+                  forceCodeType: 'catno',
+                  skipBatchEnqueue: true
+                });
+              } else if (cons && cons.tentative) {
+                setCodePill('Reading: ' + cons.tentative.code + '…');
+              }
+              const unconfirmableRead = cands.length === 0 || (
+                !(cons && cons.confirmed) &&
+                (cands[0].score < 0.55 || (cons && cons.tentative && cons.tentative.hits >= 2))
+              );
+              if (spineOrientation === 'vertical' && unconfirmableRead) {
                 spineEmptyVerticalCount++;
                 if (spineEmptyVerticalCount >= 2) {
                   spineEmptyVerticalCount = 0;
                   spineVerticalFlip = !spineVerticalFlip;
+                  if (spineConsensus) spineConsensus.clear();
                 }
               } else {
                 spineEmptyVerticalCount = 0;
-              }
-              let cons = null;
-              if (spineConsensus) {
-                cons = spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally);
-                if (cons && cons.confirmed) {
-                  handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
-                    fromLiveCamera: true,
-                    forceCodeType: 'catno',
-                    skipBatchEnqueue: true
-                  });
-                } else if (cons && cons.tentative) {
-                  setCodePill('Reading: ' + cons.tentative.code + '…');
-                }
               }
               const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
               const angleNow = spineOrientation === 'vertical' ? (spineVerticalFlip ? 90 : -90) : 0;
