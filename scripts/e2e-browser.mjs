@@ -2063,11 +2063,15 @@ async function main() {
       await pageD.click('#scannerEnableSpineOcrBtn');
       await pageD.waitForSelector('#scannerSpineOptInOverlay', { state: 'hidden', timeout: 25000 });
       await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('Spine OCR'), { timeout: 25000 });
+      await pageD.waitForSelector('#scannerSpineLiveBar:not(.hidden)');
       assert.equal(scannerRequestLog.some((p) => p.endsWith('ort.wasm.min.js')), true);
       assert.equal(scannerRequestLog.some((p) => p.endsWith('ort-wasm-simd.wasm')), true);
       assert.equal(scannerRequestLog.some((p) => p.endsWith('ch_PP-OCRv4_det_infer.onnx')), true);
       assert.equal(scannerRequestLog.some((p) => p.endsWith('en_PP-OCRv4_rec_infer.onnx')), true);
       assert.equal(scannerRequestLog.some((p) => p.endsWith('en_dict.txt')), true);
+
+      await pageD.click('#scannerDebugToggleBtn');
+      await pageD.waitForSelector('#scannerDebugPanel:not(.hidden)');
 
       await pageD.evaluate(() => { window.__e2eSpine = { lines: ['SRCL', '13050'], vertical: true }; });
       await pageD.waitForTimeout(160);
@@ -2076,6 +2080,12 @@ async function main() {
 
       await pageD.waitForFunction(() => (document.getElementById('scannerManualInput')?.value || '') === 'SRCL-13050', { timeout: 25000 });
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Spine OCR Album'), { timeout: 10000 });
+      const spineLiveTxt = await pageD.textContent('#scannerSpineLiveText');
+      assert.ok(spineLiveTxt.includes('box') && spineLiveTxt.includes('SRCL'), `Unexpected spine live readout: ${spineLiveTxt}`);
+      const spineDebugTxt = await pageD.textContent('#scannerDebugText');
+      assert.ok(spineDebugTxt.includes('detMax:') && spineDebugTxt.includes('SRCL'), `Unexpected spine debug text: ${spineDebugTxt}`);
+      const dbgCanvasW = await pageD.evaluate(() => document.getElementById('scannerDebugCanvas')?.width || 0);
+      assert.ok(dbgCanvasW > 0, `Expected non-zero debug canvas width, got ${dbgCanvasW}`);
       const batchHtmlAfterSpine = await pageD.innerHTML('#scannerBatchList');
       assert.equal(batchHtmlAfterSpine.includes('SRCL-13050') || batchHtmlAfterSpine.includes('Spine OCR Album'), false, 'Spine scans must never auto-enqueue into Batch Queue');
       assert.equal(await pageD.isDisabled('#scannerCommitBatchBtn'), true);
@@ -2087,11 +2097,15 @@ async function main() {
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Breath of Fire III OST'));
 
       await pageD.setViewportSize({ width: 375, height: 812 });
-      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode');
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode with Debug panel');
       await pageD.setViewportSize({ width: 1280, height: 800 });
+
+      await pageD.click('#scannerDebugToggleBtn');
+      await pageD.waitForSelector('#scannerDebugPanel', { state: 'hidden' });
 
       await pageD.click('#scannerModeBarcodeBtn');
       await pageD.waitForSelector('#scannerSpineOrientBtn', { state: 'hidden' });
+      await pageD.waitForSelector('#scannerSpineLiveBar', { state: 'hidden' });
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
 

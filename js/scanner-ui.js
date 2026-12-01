@@ -44,6 +44,9 @@
     let workerOcrReady = false;
     let workerOcrPromise = null;
     let spineOptInPending = false;
+    let spineDebugOpen = false;
+    let lastSpineCropMeta = null;
+    let lastSpineDebugImg = null;
     let pendingInitResolve = null;
     let pendingOcrResolve = null;
     let spineConsensus = null;
@@ -181,6 +184,8 @@
       spineOptInPending = false;
       spineEmptyVerticalCount = 0;
       spineVerticalFlip = false;
+      lastSpineCropMeta = null;
+      lastSpineDebugImg = null;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
       if (pendingInitResolve) {
         const resFn = pendingInitResolve;
@@ -223,6 +228,62 @@
     function setHudStatus(text) {
       const el = getEl('scannerHudStatus');
       if (el) el.textContent = text;
+    }
+
+    function setSpineLiveStatus(text, isError) {
+      const el = getEl('scannerSpineLiveText');
+      if (!el) return;
+      el.textContent = text;
+      el.classList.toggle('scanner-spine-live-err', !!isError);
+    }
+
+    function renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, luma) {
+      if (!spineDebugOpen || scanMode !== 'spine') return;
+      const dbgCanvas = getEl('scannerDebugCanvas');
+      if (dbgCanvas && lastSpineDebugImg) {
+        dbgCanvas.width = lastSpineDebugImg.width;
+        dbgCanvas.height = lastSpineDebugImg.height;
+        const dctx = dbgCanvas.getContext('2d');
+        if (dctx && typeof dctx.putImageData === 'function') {
+          const id = dctx.createImageData(lastSpineDebugImg.width, lastSpineDebugImg.height);
+          id.data.set(lastSpineDebugImg.data);
+          dctx.putImageData(id, 0, 0);
+          dctx.strokeStyle = '#22c55e';
+          dctx.lineWidth = 2;
+          dctx.font = 'bold 12px monospace';
+          ocrBoxes.forEach(function (b) {
+            const rect = b.box;
+            dctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+            dctx.fillStyle = 'rgba(0,0,0,0.72)';
+            dctx.fillRect(rect.x, Math.max(0, rect.y - 14), Math.max(40, b.text.length * 7 + 8), 14);
+            dctx.fillStyle = '#4ade80';
+            dctx.fillText(b.text, rect.x + 3, Math.max(11, rect.y - 3));
+          });
+        }
+      }
+      const pre = getEl('scannerDebugText');
+      if (!pre) return;
+      const meta = lastSpineCropMeta || { vw: 0, vh: 0, visW: 0, visH: 0, srcW: 0, srcH: 0, frameW: 0, frameH: 0, angle: 0 };
+      const lines = [
+        'ocr:' + (workerOcrReady ? 'ready' : 'off') + ' orient:' + spineOrientation + ' rot:' + meta.angle + '° luma:' + luma + ' ms:' + dbg.ms,
+        'crop vid:' + meta.vw + 'x' + meta.vh + ' vis:' + meta.visW + 'x' + meta.visH + ' src:' + meta.srcW + 'x' + meta.srcH + ' strip:' + meta.frameW + 'x' + meta.frameH + ' det:' + dbg.detW + 'x' + dbg.detH,
+        'detMax:' + dbg.detMaxProb + ' rawBoxes:' + dbg.rawBoxCount + ' recBoxes:' + dbg.recBoxCount,
+        'OCR: ' + (ocrBoxes.length
+          ? ocrBoxes.map(function (b) {
+              const r = b.box;
+              return '"' + b.text + '"(' + b.score + ')[' + r.x + ',' + r.y + ',' + r.w + 'x' + r.h + ']';
+            }).join(' | ')
+          : 'none'),
+        'Cands: ' + (cands.length
+          ? cands.map(function (c) { return c.code + '[' + c.tier + ' ' + c.score + ' ' + c.stitched + ']'; }).join(', ')
+          : 'none'),
+        'Consensus: ' + (cons && cons.confirmed
+          ? 'Confirmed ' + cons.confirmed.code + ' (' + cons.confirmed.reason + ')'
+          : cons && cons.tentative
+            ? 'Tentative ' + cons.tentative.code + ' (' + cons.tentative.hits + ')'
+            : 'waiting')
+      ];
+      pre.textContent = lines.join('\n');
     }
 
     function setLivePill(state, label) {
@@ -330,6 +391,15 @@
         lbl.textContent = scanMode === 'spine'
           ? (spineOrientation === 'vertical' ? 'Align Vertical Spine' : 'Align Spine Code')
           : (squareReticle ? 'Align Front Cover (Square Guide)' : 'Align Barcode');
+      }
+      const liveBar = getEl('scannerSpineLiveBar');
+      if (liveBar && liveBar.classList) liveBar.classList.toggle('hidden', scanMode !== 'spine');
+      const dbgPanel = getEl('scannerDebugPanel');
+      if (dbgPanel && dbgPanel.classList) dbgPanel.classList.toggle('hidden', scanMode !== 'spine' || !spineDebugOpen);
+      const dbgBtn = getEl('scannerDebugToggleBtn');
+      if (dbgBtn) {
+        dbgBtn.textContent = spineDebugOpen ? 'Debug ▴' : 'Debug ▾';
+        if (typeof dbgBtn.setAttribute === 'function') dbgBtn.setAttribute('aria-expanded', spineDebugOpen ? 'true' : 'false');
       }
     }
 
@@ -580,6 +650,7 @@
           } else if (msg.type === 'ocr-ready') {
             workerOcrReady = true;
             setHudStatus('PP-OCRv4 Spine OCR Ready (' + (msg.provider || 'wasm') + ')');
+            setSpineLiveStatus('PP-OCRv4 Ready — aim spine inside strip');
             if (pendingOcrResolve) {
               const fnOcr = pendingOcrResolve;
               pendingOcrResolve = null;
@@ -606,7 +677,11 @@
 
             if (msg.mode === 'spine') {
               const ocrBoxes = Array.isArray(msg.ocrBoxes) ? msg.ocrBoxes : [];
-              if (spineOrientation === 'vertical' && ocrBoxes.length === 0) {
+              const decMod = getDecodersMod();
+              const cands = decMod && typeof decMod.extractSpineCatalogCandidates === 'function'
+                ? decMod.extractSpineCatalogCandidates(ocrBoxes)
+                : [];
+              if (spineOrientation === 'vertical' && cands.length === 0) {
                 spineEmptyVerticalCount++;
                 if (spineEmptyVerticalCount >= 2) {
                   spineEmptyVerticalCount = 0;
@@ -615,10 +690,9 @@
               } else {
                 spineEmptyVerticalCount = 0;
               }
-              const decMod = getDecodersMod();
-              if (decMod && spineConsensus && typeof decMod.extractSpineCatalogCandidates === 'function') {
-                const cands = decMod.extractSpineCatalogCandidates(ocrBoxes);
-                const cons = spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally);
+              let cons = null;
+              if (spineConsensus) {
+                cons = spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally);
                 if (cons && cons.confirmed) {
                   handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
                     fromLiveCamera: true,
@@ -629,6 +703,15 @@
                   setCodePill('Reading: ' + cons.tentative.code + '…');
                 }
               }
+              const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
+              const angleNow = spineOrientation === 'vertical' ? (spineVerticalFlip ? 90 : -90) : 0;
+              const boxPreview = ocrBoxes.slice(0, 3).map(function (b) { return '"' + b.text + '"'; }).join(' ');
+              const unit = ocrBoxes.length === 1 ? ' box' : ' boxes';
+              const summaryText = ocrBoxes.length
+                ? dbg.ms + 'ms · ' + ocrBoxes.length + unit + ' · ' + boxPreview + (cands.length ? ' → ' + cands[0].code : ' (no catno)')
+                : dbg.ms + 'ms · 0 boxes (det ' + dbg.detMaxProb + ', ' + angleNow + '°)';
+              setSpineLiveStatus(summaryText);
+              renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, Math.round(msg.luma || 0));
             } else {
               const matches = Array.isArray(msg.matches) ? msg.matches : [];
               matches.forEach(function (m) {
@@ -639,7 +722,9 @@
             }
           } else if (msg.type === 'error') {
             frameInFlight = false;
-            setHudStatus('Worker Error: ' + (msg.error || 'Unknown error'));
+            const errTxt = msg.error || 'Unknown error';
+            setHudStatus('Worker Error: ' + errTxt);
+            if (scanMode === 'spine') setSpineLiveStatus('Worker error: ' + errTxt, true);
             if (pendingInitResolve) {
               const fnErr = pendingInitResolve;
               pendingInitResolve = null;
@@ -655,7 +740,9 @@
 
         worker.onerror = function (err) {
           frameInFlight = false;
-          setHudStatus('Worker Failed: ' + (err && err.message ? err.message : 'Load error'));
+          const failTxt = err && err.message ? err.message : 'Load error';
+          setHudStatus('Worker Failed: ' + failTxt);
+          if (scanMode === 'spine') setSpineLiveStatus('Worker failed: ' + failTxt, true);
           if (pendingInitResolve) {
             const fnErr = pendingInitResolve;
             pendingInitResolve = null;
@@ -755,6 +842,7 @@
 
       if (!activeManager || !activeManifest) {
         spineOptInPending = true;
+        setSpineLiveStatus('Spine OCR manifest unavailable offline', true);
         setSpineOptInOverlay(true, 'Spine OCR manifest unavailable offline — enter catalog # manually below.', false);
         return { ok: false, unavailable: true };
       }
@@ -766,12 +854,14 @@
 
       if (!ocrPack || !ocrPack.available) {
         spineOptInPending = true;
+        setSpineLiveStatus('Spine OCR pack not published', true);
         setSpineOptInOverlay(true, 'Spine OCR pack is not published in this manifest — enter catalog # manually.', false);
         return { ok: false, unavailable: true };
       }
 
       if (!ocrPack.installed || !ocrPack.dependenciesInstalled) {
         spineOptInPending = true;
+        setSpineLiveStatus('Spine OCR download required');
         setSpineOptInOverlay(
           true,
           'Download & SHA-256 verify offline Spine OCR (' + fmt(ocrPack.effectiveBytes) + ')?',
@@ -783,7 +873,11 @@
       spineOptInPending = false;
       setSpineOptInOverlay(false);
       setHudStatus('Loading PP-OCRv4 Spine OCR...');
+      setSpineLiveStatus('Loading PP-OCRv4 Spine OCR...');
       await initOcrInWorkerFromCache();
+      if (!workerOcrReady) {
+        setSpineLiveStatus('Spine OCR failed to initialize — open Engine Manager or retry', true);
+      }
       if (sampleTimer !== null || activeStream) startFrameSamplingLoop();
       return { ok: workerOcrReady, mode: 'spine' };
     }
@@ -792,16 +886,22 @@
       if (!activeManager || !activeManifest) return;
       const btn = getEl('scannerEnableSpineOcrBtn');
       if (btn) btn.disabled = true;
+      setSpineLiveStatus('Downloading & verifying PP-OCRv4 Spine OCR...');
       setSpineOptInOverlay(true, 'Downloading & verifying PP-OCRv4 Spine OCR...', true);
       try {
         const res = await activeManager.downloadPack('catno-ocr', activeManifest);
         if (!res.ok) {
+          setSpineLiveStatus(res.error || 'Spine OCR download failed', true);
           setSpineOptInOverlay(true, res.error || 'Spine OCR download failed', true);
           return;
         }
         spineOptInPending = false;
         setSpineOptInOverlay(false);
+        setSpineLiveStatus('Loading PP-OCRv4 Spine OCR...');
         await initOcrInWorkerFromCache();
+        if (!workerOcrReady) {
+          setSpineLiveStatus('Spine OCR failed to initialize — open Engine Manager or retry', true);
+        }
         if (sampleTimer !== null || activeStream) startFrameSamplingLoop();
       } finally {
         if (btn) btn.disabled = false;
@@ -848,28 +948,56 @@
           try {
             const vw = videoEl.videoWidth;
             const vh = videoEl.videoHeight;
+            let visX = 0;
+            let visY = 0;
+            let visW = vw;
+            let visH = vh;
+            const cw = videoEl.clientWidth || 0;
+            const ch = videoEl.clientHeight || 0;
+            if (cw > 0 && ch > 0) {
+              const coverScale = Math.max(cw / vw, ch / vh);
+              visW = Math.min(vw, cw / coverScale);
+              visH = Math.min(vh, ch / coverScale);
+              visX = (vw - visW) / 2;
+              visY = (vh - visH) / 2;
+            }
             let srcW;
             let srcH;
+            let srcX;
+            let srcY;
             if (scanMode === 'spine') {
               if (spineOrientation === 'vertical') {
-                srcW = Math.max(48, Math.round(vw * 0.24));
-                srcH = Math.round(vh * 0.8);
-                frameW = Math.min(480, Math.max(96, srcH));
-                frameH = Math.min(160, Math.max(48, Math.round(frameW * (srcW / srcH))));
+                srcW = Math.min(vw, Math.max(48, Math.round(visW * 0.3)));
+                srcH = Math.min(vh, Math.round(visH * 0.84));
+                frameW = Math.min(640, Math.max(128, srcH));
+                frameH = Math.min(224, Math.max(64, Math.round(frameW * (srcW / srcH))));
               } else {
-                srcW = Math.round(vw * 0.84);
-                srcH = Math.max(48, Math.round(vh * 0.24));
-                frameW = Math.min(480, Math.max(96, srcW));
-                frameH = Math.min(160, Math.max(48, Math.round(frameW * (srcH / srcW))));
+                srcW = Math.min(vw, Math.round(visW * 0.88));
+                srcH = Math.min(vh, Math.max(48, Math.round(visH * 0.28)));
+                frameW = Math.min(640, Math.max(128, srcW));
+                frameH = Math.min(224, Math.max(64, Math.round(frameW * (srcH / srcW))));
               }
+              srcX = Math.max(0, Math.min(vw - srcW, Math.round(visX + (visW - srcW) / 2)));
+              srcY = Math.max(0, Math.min(vh - srcH, Math.round(visY + (visH - srcH) / 2)));
+              lastSpineCropMeta = {
+                vw: vw,
+                vh: vh,
+                visW: Math.round(visW),
+                visH: Math.round(visH),
+                srcW: srcW,
+                srcH: srcH,
+                frameW: frameW,
+                frameH: frameH,
+                angle: spineOrientation === 'vertical' ? (spineVerticalFlip ? 90 : -90) : 0
+              };
             } else {
               srcW = squareReticle ? Math.round(Math.min(vw, vh) * 0.8) : Math.round(vw * 0.85);
               srcH = squareReticle ? srcW : Math.round(vh * 0.55);
               frameW = squareReticle ? Math.min(480, Math.max(64, srcW)) : Math.min(640, Math.max(64, srcW));
               frameH = squareReticle ? frameW : Math.min(360, Math.max(48, srcH));
+              srcX = Math.max(0, Math.round((vw - srcW) / 2));
+              srcY = Math.max(0, Math.round((vh - srcH) / 2));
             }
-            const srcX = Math.max(0, Math.round((vw - srcW) / 2));
-            const srcY = Math.max(0, Math.round((vh - srcH) / 2));
             canvasEl.width = frameW;
             canvasEl.height = frameH;
             const ctx = canvasEl.getContext('2d', { willReadFrequently: true });
@@ -940,6 +1068,9 @@
           sampleLuma: sampleLuma
         };
         if (pixelBuf) {
+          if (scanMode === 'spine' && spineDebugOpen) {
+            lastSpineDebugImg = { width: frameW, height: frameH, data: new Uint8ClampedArray(pixelBuf) };
+          }
           msg.pixels = pixelBuf;
           const transfer = typeof ArrayBuffer !== 'undefined' && pixelBuf.buffer instanceof ArrayBuffer
             ? [pixelBuf.buffer]
@@ -1003,12 +1134,15 @@
         }
 
         const torchBtn = getEl('scannerTorchBtn');
-        if (torchBtn && activeVideoTrack && typeof activeVideoTrack.getCapabilities === 'function') {
+        if (activeVideoTrack && typeof activeVideoTrack.getCapabilities === 'function') {
           try {
             const trackCaps = activeVideoTrack.getCapabilities() || {};
-            torchBtn.classList.toggle('hidden', !trackCaps.torch);
+            if (torchBtn) torchBtn.classList.toggle('hidden', !trackCaps.torch);
+            if (Array.isArray(trackCaps.focusMode) && trackCaps.focusMode.indexOf('continuous') !== -1 && typeof activeVideoTrack.applyConstraints === 'function') {
+              Promise.resolve(activeVideoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] })).catch(function () {});
+            }
           } catch (e) {
-            torchBtn.classList.add('hidden');
+            if (torchBtn) torchBtn.classList.add('hidden');
           }
         }
 
@@ -1800,6 +1934,14 @@
                 '</div>' +
                 '<canvas id="scannerCanvas" style="display:none;"></canvas>' +
               '</div>' +
+              '<div id="scannerSpineLiveBar" class="scanner-spine-live-bar hidden">' +
+                '<span id="scannerSpineLiveText" class="scanner-spine-live-text">Spine OCR ready</span>' +
+                '<button id="scannerDebugToggleBtn" type="button" class="btn scanner-debug-toggle-btn" aria-expanded="false">Debug ▾</button>' +
+              '</div>' +
+              '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
+                '<canvas id="scannerDebugCanvas" class="scanner-debug-canvas"></canvas>' +
+                '<pre id="scannerDebugText" class="scanner-debug-pre">Waiting for Spine OCR frames...</pre>' +
+              '</div>' +
               '<div id="scannerCamErrorRow" class="scanner-cam-error-row hidden">' +
                 '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
                 '<button id="scannerStartCamBtn" type="button" class="btn">Retry Cam</button>' +
@@ -1957,6 +2099,15 @@
       const cancelSpineBtn = getEl('scannerCancelSpineOcrBtn');
       if (enableSpineBtn) enableSpineBtn.addEventListener('click', handleEnableSpineOcr);
       if (cancelSpineBtn) cancelSpineBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
+
+      const debugToggleBtn = getEl('scannerDebugToggleBtn');
+      if (debugToggleBtn) {
+        debugToggleBtn.addEventListener('click', function () {
+          spineDebugOpen = !spineDebugOpen;
+          if (!spineDebugOpen) lastSpineDebugImg = null;
+          updateScanModeUi();
+        });
+      }
 
       const batchDefaultsToggleBtn = getEl('scannerBatchDefaultsToggleBtn');
       if (batchDefaultsToggleBtn) {
@@ -2211,6 +2362,9 @@
       spineEmptyVerticalCount = 0;
       spineVerticalFlip = false;
       spineOptInPending = false;
+      spineDebugOpen = false;
+      lastSpineCropMeta = null;
+      lastSpineDebugImg = null;
       setSpineOptInOverlay(false);
       batchMode = currentContext.appMode === 'collection';
       batchDefaultsOpen = false;

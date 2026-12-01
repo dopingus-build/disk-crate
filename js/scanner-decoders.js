@@ -128,6 +128,7 @@
       .normalize('NFKC')
       .replace(/[～〜]/g, '~')
       .replace(/[–—−]/g, '-')
+      .replace(/[·•・_]/g, '-')
       .replace(/\s+/g, ' ')
       .trim()
       .toUpperCase();
@@ -277,7 +278,8 @@
     // 1. 2-line vertical stitcher (prefix stacked directly over digits)
     for (let i = 0; i < geoBoxes.length; i++) {
       const top = geoBoxes[i];
-      const topPrefix = repairPrefixLetters(top.text);
+      const topClean = top.text.replace(/-+$/, '');
+      const topPrefix = repairPrefixLetters(topClean);
       if (!/^(?:[A-Z]{2,6}|[A-Z]{1,4}\d)$/.test(topPrefix) || SPINE_STOP_TOKENS.has(topPrefix)) continue;
 
       for (let j = 0; j < geoBoxes.length; j++) {
@@ -288,9 +290,10 @@
         const gap = bot.y - (top.y + top.h);
         if (gap > 1.3 * maxH) continue;
         const xOverlap = Math.min(top.x + top.w, bot.x + bot.w) - Math.max(top.x, bot.x);
-        if (xOverlap < 0.45 * Math.min(top.w, bot.w)) continue;
+        if (xOverlap < 0.3 * Math.min(top.w, bot.w)) continue;
 
-        const botParts = bot.text.match(/^([0-9OILSBZD]{3,6})((?:[~\/-][A-Z0-9]{1,3})?)$/);
+        const botClean = bot.text.replace(/^-+/, '');
+        const botParts = botClean.match(/^([0-9OILSBZD]{3,6})((?:[~\/-][A-Z0-9]{1,3})?)$/);
         if (!botParts) continue;
         const botDigits = repairDigitSegment(botParts[1]);
         const botSuffix = botParts[2] ? repairCatSuffix(botParts[2]) : '';
@@ -315,7 +318,8 @@
           const prevCy = prev.y + prev.h / 2;
           const maxH = Math.max(prev.h, cur.h);
           const hGap = cur.x - (prev.x + prev.w);
-          if (Math.abs(curCy - prevCy) <= 0.55 * maxH && hGap >= -4 && hGap <= 2.2 * maxH) {
+          const minNegGap = -Math.max(6, Math.round(maxH * 0.6));
+          if (Math.abs(curCy - prevCy) <= 0.55 * maxH && hGap >= minNegGap && hGap <= 2.2 * maxH) {
             lastLine.push(cur);
             continue;
           }
@@ -354,9 +358,9 @@
    */
   function createSpineConsensusBuffer(opts) {
     const cfg = opts || {};
-    const windowMs = typeof cfg.windowMs === 'number' && cfg.windowMs > 0 ? cfg.windowMs : 2000;
+    const windowMs = typeof cfg.windowMs === 'number' && cfg.windowMs > 0 ? cfg.windowMs : 3000;
     const minFrames = Number.isInteger(cfg.minFrames) && cfg.minFrames >= 1 ? cfg.minFrames : 2;
-    const minScore = typeof cfg.minScore === 'number' ? cfg.minScore : 0.72;
+    const minScore = typeof cfg.minScore === 'number' ? cfg.minScore : 0.55;
     const maxHistory = Number.isInteger(cfg.maxHistory) && cfg.maxHistory >= 2 ? cfg.maxHistory : 4;
     let history = [];
 
@@ -377,7 +381,7 @@
       if (typeof localLookupFn === 'function') {
         for (let i = 0; i < list.length; i++) {
           const c = list[i];
-          if (c.score < 0.55) continue;
+          if (c.score < 0.45) continue;
           const hit = localLookupFn(c.code);
           if (hit && (hit.status === 'owned' || hit.status === 'hunt')) {
             history = [];

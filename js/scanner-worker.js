@@ -165,10 +165,10 @@
 
   function extractDetBoxes(probMap, dstW, dstH, scaleX, scaleY, srcW, srcH, opts) {
     const cfg = opts || {};
-    const thresh = cfg.thresh !== undefined ? cfg.thresh : 0.3;
-    const boxThresh = cfg.boxThresh !== undefined ? cfg.boxThresh : 0.5;
-    const unclipRatio = cfg.unclipRatio !== undefined ? cfg.unclipRatio : 1.5;
-    const maxBoxes = cfg.maxBoxes || 8;
+    const thresh = cfg.thresh !== undefined ? cfg.thresh : 0.25;
+    const boxThresh = cfg.boxThresh !== undefined ? cfg.boxThresh : 0.38;
+    const unclipRatio = cfg.unclipRatio !== undefined ? cfg.unclipRatio : 1.6;
+    const maxBoxes = cfg.maxBoxes || 16;
 
     const total = dstW * dstH;
     if (!probMap || probMap.length < total) return [];
@@ -222,7 +222,7 @@
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
       const meanProb = sumProb / count;
-      if (bw < 3 || bh < 3 || meanProb < boxThresh) continue;
+      if (bw < 2 || bh < 2 || meanProb < boxThresh) continue;
 
       const padY = Math.max(2, Math.round((bw * bh * unclipRatio) / (2 * (bw + bh))));
       const padX = Math.max(padY, Math.round(bh * 0.35));
@@ -389,18 +389,24 @@
     }
 
     async function runOcrOnFrame(px, width, height) {
-      const prep = preprocessDetStrip(px, width, height, 480);
+      const t0 = Date.now();
+      const prep = preprocessDetStrip(px, width, height, 640);
       const detInName = detSession.inputNames[0];
       const detOutName = detSession.outputNames[0];
       const detTensor = new ortRuntime.Tensor('float32', prep.data, prep.dims);
       let detOutputs = null;
       let boxes = [];
+      let detMaxProb = 0;
 
       try {
         detOutputs = await detSession.run({ [detInName]: detTensor });
         const probTensor = detOutputs[detOutName];
         if (probTensor && probTensor.data) {
-          boxes = extractDetBoxes(probTensor.data, prep.dstW, prep.dstH, prep.scaleX, prep.scaleY, width, height);
+          const pData = probTensor.data;
+          for (let pi = 0; pi < pData.length; pi++) {
+            if (pData[pi] > detMaxProb) detMaxProb = pData[pi];
+          }
+          boxes = extractDetBoxes(pData, prep.dstW, prep.dstH, prep.scaleX, prep.scaleY, width, height);
         }
       } finally {
         disposeTensor(detTensor);
@@ -415,7 +421,7 @@
 
       for (let i = 0; i < boxes.length; i++) {
         const box = boxes[i];
-        const recPrep = preprocessRecCrop(px, width, height, box, 48, 320);
+        const recPrep = preprocessRecCrop(px, width, height, box, 48, 640);
         const recTensor = new ortRuntime.Tensor('float32', recPrep.data, recPrep.dims);
         let recOutputs = null;
         try {
@@ -437,7 +443,17 @@
         }
       }
 
-      return ocrBoxes;
+      return {
+        ocrBoxes: ocrBoxes,
+        ocrDebug: {
+          detW: prep.dstW,
+          detH: prep.dstH,
+          detMaxProb: Number(detMaxProb.toFixed(3)),
+          rawBoxCount: boxes.length,
+          recBoxCount: ocrBoxes.length,
+          ms: Date.now() - t0
+        }
+      };
     }
 
     async function handleMessage(msg) {
@@ -547,6 +563,7 @@
         const mode = data.mode === 'spine' ? 'spine' : 'barcode';
         const matches = [];
         let ocrBoxes = [];
+        let ocrDebug = null;
 
         const hasValidPixels =
           data.pixels &&
@@ -559,7 +576,9 @@
             const px = data.pixels instanceof Uint8ClampedArray
               ? data.pixels
               : new Uint8ClampedArray(data.pixels.buffer, data.pixels.byteOffset || 0, data.pixels.byteLength || data.pixels.length);
-            ocrBoxes = await runOcrOnFrame(px, data.width, data.height);
+            const ocrRes = await runOcrOnFrame(px, data.width, data.height);
+            ocrBoxes = ocrRes.ocrBoxes;
+            ocrDebug = ocrRes.ocrDebug;
           }
         } else if (
           barcodeEngine === 'zxing-wasm' &&
@@ -601,7 +620,8 @@
           barcodeEngine: barcodeEngine,
           ocrEngine: ocrEngine,
           matches: matches,
-          ocrBoxes: ocrBoxes
+          ocrBoxes: ocrBoxes,
+          ocrDebug: ocrDebug
         };
       }
 

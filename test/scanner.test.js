@@ -4160,6 +4160,8 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
     });
     assert.equal(spineFrame.mode, 'spine');
     assert.equal(spineFrame.ocrBoxes[0].text, 'LA-');
+    assert.ok(spineFrame.ocrDebug && spineFrame.ocrDebug.rawBoxCount === 1 && spineFrame.ocrDebug.recBoxCount === 1);
+    assert.ok(spineFrame.ocrDebug.detMaxProb >= 0);
     assert.equal(disposedCount, 4); // det in+out, rec in+out
 
     // Error during recSession.run still disposes input tensor
@@ -4265,8 +4267,19 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow', 'scannerTorchBtn', 'scannerSwitchCamBtn',
         'scannerStartCamBtn', 'scannerCamError', 'scannerCamErrorRow',
         'scannerModeBarcodeBtn', 'scannerModeSpineBtn', 'scannerSpineOrientBtn',
-        'scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', 'scannerCancelSpineOcrBtn'
+        'scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', 'scannerCancelSpineOcrBtn',
+        'scannerSpineLiveBar', 'scannerSpineLiveText', 'scannerDebugToggleBtn', 'scannerDebugPanel',
+        'scannerDebugCanvas', 'scannerDebugText'
       ].forEach((id) => domMap.set(id, makeEl(id)));
+
+      const dbgDrawCalls = [];
+      domMap.get('scannerDebugCanvas').getContext = () => ({
+        createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+        putImageData: (_id, x, y) => { dbgDrawCalls.push({ op: 'putImageData', x, y }); },
+        strokeRect: (x, y, w, h) => { dbgDrawCalls.push({ op: 'strokeRect', x, y, w, h }); },
+        fillRect: (x, y, w, h) => { dbgDrawCalls.push({ op: 'fillRect', x, y, w, h }); },
+        fillText: (t, x, y) => { dbgDrawCalls.push({ op: 'fillText', t, x, y }); }
+      });
 
       const rotations = [];
       domMap.get('scannerCanvas').getContext = () => ({
@@ -4293,6 +4306,7 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
       const ui = uiBox.DiskCrate.scannerUI;
 
       let nextOcrBoxes = [];
+      let nextOcrDebug = { detW: 320, detH: 96, detMaxProb: 0.77, rawBoxCount: 2, recBoxCount: 2, ms: 42 };
       const seenWorkers = [];
       class SpineMockWorker {
         constructor() { this.onmessage = null; seenWorkers.push(this); }
@@ -4300,7 +4314,18 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
           if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
           else if (m.type === 'init-ocr') this.onmessage({ data: { type: 'ocr-ready', provider: 'wasm', ocrEngine: 'ppocr-v4-onnx' } });
           else if (m.type === 'frame') {
-            this.onmessage({ data: { type: 'frame-result', mode: m.mode || 'barcode', framesProcessed: 1, luma: 150, hint: 'ready', matches: [], ocrBoxes: nextOcrBoxes } });
+            this.onmessage({
+              data: {
+                type: 'frame-result',
+                mode: m.mode || 'barcode',
+                framesProcessed: 1,
+                luma: nextOcrDebug ? 150 : 0,
+                hint: 'ready',
+                matches: [],
+                ocrBoxes: nextOcrBoxes,
+                ocrDebug: nextOcrDebug
+              }
+            });
           }
         }
         terminate() {}
@@ -4319,7 +4344,18 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
             return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
           },
           WorkerCtor: SpineMockWorker,
-          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          navigatorImpl: {
+            onLine: true,
+            mediaDevices: {
+              async getUserMedia() {
+                const track = {
+                  getCapabilities: () => ({ torch: true, focusMode: ['continuous'] }),
+                  applyConstraints: async () => { throw new Error('focus unsupported'); }
+                };
+                return { getTracks: () => [track], getVideoTracks: () => [track] };
+              }
+            }
+          },
           globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() },
           lookupCodeLocally: (code) => ({ status: 'unknown', code }),
           lookupReleaseOnline: async (code, opts) => {
@@ -4338,21 +4374,41 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
         assert.equal(domMap.get('scannerSpineOrientBtn').classList.contains('hidden'), true);
 
-        // Switch to Spine -> click Download Spine OCR -> inits OCR & reads live frames!
+        // Switch to Spine -> click Download Spine OCR -> shows live bar, opens Debug panel, reads portrait object-fit: cover + auto-flip!
         await domMap.get('scannerModeSpineBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineLiveBar').classList.contains('hidden'), false);
         await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
         assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
 
-        // Vertical orientation toggle & 2 empty vertical frames trigger -90 -> +90 auto-flip
+        await domMap.get('scannerDebugToggleBtn').trigger('click');
+        assert.equal(domMap.get('scannerDebugPanel').classList.contains('hidden'), false);
+        assert.equal(domMap.get('scannerDebugToggleBtn').textContent, 'Debug ▴');
+
+        // Vertical orientation toggle & 2 frames with non-catalog OCR text still trigger -90 -> +90 auto-flip
         await domMap.get('scannerSpineOrientBtn').trigger('click');
         assert.equal(domMap.get('scannerReticle').classList.contains('scanner-reticle--spine-v'), true);
+        const vidEl = domMap.get('scannerVideo');
+        vidEl.videoWidth = 720;
+        vidEl.videoHeight = 1280;
+        vidEl.clientWidth = 360;
+        vidEl.clientHeight = 200;
+        nextOcrBoxes = [{ text: 'STEREO', score: 0.9, box: { x: 10, y: 10, w: 60, h: 20 } }];
+        await ui.processFrameTick();
+        nextOcrDebug = null;
+        await ui.processFrameTick();
+        nextOcrDebug = { detW: 320, detH: 96, detMaxProb: 0.77, rawBoxCount: 2, recBoxCount: 2, ms: 42 };
         nextOcrBoxes = [];
         await ui.processFrameTick();
-        await ui.processFrameTick();
-        await ui.processFrameTick();
         assert.ok(rotations.some((r) => r < 0) && rotations.some((r) => r > 0));
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('vid:720x1280 vis:720x400'));
+        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('0 boxes'));
 
-        // 2-line Japanese spine frame 1 (tentative pill), frame 2 (confirmed -> Spotlight lookup, Batch Queue stays EMPTY!)
+        // Horizontal 0-box frame inside debug mode
+        await domMap.get('scannerSpineOrientBtn').trigger('click');
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('0°'));
+
+        // 2-line Japanese spine frame 1 (tentative pill + debug overlay), frame 2 (confirmed -> Spotlight lookup, Batch Queue stays EMPTY!)
         nextOcrBoxes = [
           { text: 'SRCL', score: 0.92, box: { x: 40, y: 10, w: 70, h: 22 } },
           { text: '13050', score: 0.94, box: { x: 42, y: 38, w: 72, h: 22 } }
@@ -4360,6 +4416,10 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         await ui.processFrameTick();
         assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: SRCL-13050…');
         assert.equal(onlineCalls.length, 0);
+        assert.ok(dbgDrawCalls.some((c) => c.op === 'putImageData'));
+        assert.ok(dbgDrawCalls.some((c) => c.op === 'strokeRect'));
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('Tentative SRCL-13050'));
+        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('SRCL-13050'));
 
         await ui.processFrameTick();
         await new Promise((r) => setTimeout(r, 15));
@@ -4367,6 +4427,15 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.equal(onlineCalls[0].opts.codeType, 'catno');
         assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
         assert.equal(ui.getBatchQueue().getEntries().length, 0); // NEVER auto-enqueues to Batch Queue!
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('Confirmed SRCL-13050'));
+
+        // Toggle Debug off
+        await domMap.get('scannerDebugToggleBtn').trigger('click');
+        assert.equal(domMap.get('scannerDebugPanel').classList.contains('hidden'), true);
+        vidEl.videoWidth = 1280;
+        vidEl.videoHeight = 720;
+        vidEl.clientWidth = 0;
+        vidEl.clientHeight = 0;
 
         // Re-switching to Spine when already cached loads directly without showing opt-in overlay
         await ui.switchScanMode('barcode');
@@ -4770,6 +4839,7 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
       });
       assert.equal((await ui.switchScanMode('spine')).ok, false);
+      assert.equal(domMap.get('scannerSpineLiveText').classList.contains('scanner-spine-live-err'), true);
       ui.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -4971,11 +5041,16 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
       { text: '5801-12345', score: 0.95 },
       { text: 'LACM-0D1LSB', score: 0.95 },
       { text: 'LACM-1234Z', score: 0.95 },
+      { text: 'LACM·24156', score: 0.95 },
+      { text: 'SRCL-', score: 0.9, box: { x: 20, y: 10, w: 60, h: 20 } },
+      { text: '-13050', score: 0.9, box: { x: 22, y: 34, w: 60, h: 20 } },
       { text: 'STCD01LS', score: 0.9 }
     ]);
     assert.ok(edgeSpineCands.some((c) => c.code === 'SBOI-12345'));
     assert.ok(edgeSpineCands.some((c) => c.code === 'LACM-001158'));
     assert.ok(edgeSpineCands.some((c) => c.code === 'LACM-12342'));
+    assert.ok(edgeSpineCands.some((c) => c.code === 'LACM-24156'));
+    assert.ok(edgeSpineCands.some((c) => c.code === 'SRCL-13050' && c.stitched === 'vertical'));
 
     const q = scannerDecodersMod.createScanBatchQueue();
     const enq = q.enqueue({ code: 'LACM-24156' });
