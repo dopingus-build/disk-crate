@@ -4775,4 +4775,213 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('covers remaining scanner-worker and scanner-decoders edge branches for cross-Node branch coverage', async () => {
+    const { buildEngineShellWasmBytes } = await import('../scripts/build-scanner-assets.mjs');
+    const shellWasm = buildEngineShellWasmBytes();
+    const workerPath = path.join(__dirname, '..', 'js', 'scanner-worker.js');
+
+    // 1) scanner-worker.js helper defaults & sorting comparator (same-row + multi-row boxes)
+    assert.deepEqual(scannerWorkerMod.parseOcrDictText(null), ['', ' ']);
+    assert.deepEqual(scannerWorkerMod.parseOcrDictText(''), ['', ' ']);
+    const blankStrip = new Uint8ClampedArray(120 * 40 * 4).fill(200);
+    assert.deepEqual(scannerWorkerMod.preprocessRecCrop(blankStrip, 120, 40, { x: 4, y: 4, w: 40, h: 16 }).dims[2], 48);
+
+    const multiProb = new Float32Array(64 * 32);
+    for (let y = 2; y < 10; y++) {
+      for (let x = 4; x < 16; x++) multiProb[y * 64 + x] = 0.9;
+      for (let x = 30; x < 44; x++) multiProb[y * 64 + x] = 0.9;
+    }
+    for (let y = 20; y < 28; y++) {
+      for (let x = 6; x < 20; x++) multiProb[y * 64 + x] = 0.9;
+    }
+    const sortedBoxes = scannerWorkerMod.extractDetBoxes(multiProb, 64, 32, 1, 1, 64, 32);
+    assert.equal(sortedBoxes.length, 3);
+    assert.ok(sortedBoxes[0].x < sortedBoxes[1].x && sortedBoxes[2].y > sortedBoxes[0].y);
+
+    // 2) scanner-worker.js DedicatedWorkerGlobalScope bindings, defaultLoadZxingFromBytes & defaultLoadOrtFromBytes
+    let pendingReply = null;
+    const workerSource = fs.readFileSync(workerPath, 'utf8');
+    let registerOrt = true;
+    let registerZxing = true;
+    let failOnDet = false;
+
+    class WorkerFakeTensor {
+      constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; }
+      dispose() {}
+    }
+
+    const workerGlobalBox = {
+      Uint8Array, Uint8ClampedArray, Float32Array, Int32Array, ArrayBuffer, DataView,
+      Math, Number, String, Array, Object, Boolean, Error, RegExp, Set, Promise, Date,
+      WebAssembly,
+      Blob: class FakeBlob { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } },
+      URL: {
+        createObjectURL: () => 'blob:mock-url',
+        revokeObjectURL: () => { throw new Error('revoke ignored'); }
+      },
+      importScripts: () => {
+        if (registerZxing) {
+          workerGlobalBox.ZXingWASM = {
+            prepareZXingModule: async () => {},
+            readBarcodes: async () => [],
+            purgeZXingModule: () => { throw new Error('purge err'); }
+          };
+        }
+        if (registerOrt) {
+          workerGlobalBox.ort = {
+            env: { wasm: {} },
+            Tensor: WorkerFakeTensor,
+            InferenceSession: {
+              create: async (bytes) => ({
+                inputNames: ['x'],
+                outputNames: [bytes[0] === 1 ? 'det' : 'rec'],
+                async run() {
+                  if (failOnDet) throw 'det-string-fail';
+                  return { det: { dims: [1, 1, 8, 16], data: new Float32Array(8 * 16), dispose() {} } };
+                },
+                async release() {}
+              })
+            }
+          };
+        }
+      },
+      postMessage: (msg) => {
+        if (pendingReply) {
+          const resolve = pendingReply;
+          pendingReply = null;
+          resolve(msg);
+        }
+      }
+    };
+    workerGlobalBox.self = workerGlobalBox;
+    vm.runInNewContext(workerSource, workerGlobalBox, { filename: workerPath });
+    const sendWorkerMsg = (msg) => new Promise((resolve) => {
+      pendingReply = resolve;
+      workerGlobalBox.onmessage({ data: msg });
+    });
+
+    const readyDefault = await sendWorkerMsg({
+      type: 'init',
+      wasmBytes: shellWasm,
+      barcodeJsBytes: new Uint8Array([1]),
+      barcodeWasmBytes: shellWasm
+    });
+    assert.equal(readyDefault.barcodeEngine, 'zxing-wasm');
+
+    const ocrDefault = await sendWorkerMsg({
+      type: 'init-ocr',
+      ortJsBytes: new Uint8Array([1]),
+      ortWasmBytes: shellWasm,
+      detModelBytes: new Uint8Array([1]),
+      recModelBytes: new Uint8Array([2]),
+      dictText: 'L\nA\n'
+    });
+    assert.equal(ocrDefault.type, 'ocr-ready');
+
+    // Trigger catch() in DedicatedWorkerGlobalScope wrapper
+    failOnDet = true;
+    const errReply = await sendWorkerMsg({
+      type: 'frame',
+      mode: 'spine',
+      width: 32,
+      height: 16,
+      pixels: new Uint8Array(32 * 16 * 4).fill(240)
+    });
+    assert.equal(errReply.type, 'error');
+    assert.equal(errReply.error, 'det-string-fail');
+    failOnDet = false;
+
+    const stoppedDefault = await sendWorkerMsg({ type: 'shutdown' });
+    assert.equal(stoppedDefault.type, 'stopped');
+
+    // importScripts failing to register ZXingWASM & missing importScripts error paths
+    registerZxing = false;
+    delete workerGlobalBox.ZXingWASM;
+    const noZxingReply = await sendWorkerMsg({
+      type: 'init',
+      wasmBytes: shellWasm,
+      barcodeJsBytes: new Uint8Array([1]),
+      barcodeWasmBytes: shellWasm
+    });
+    assert.equal(noZxingReply.type, 'error');
+    assert.ok(noZxingReply.error.includes('ZXingWASM failed to register'));
+
+    const missingApiCore = scannerWorkerMod.createScannerWorkerCore();
+    const badInitReply = await missingApiCore.handleMessage({ type: 'init', wasmBytes: {} });
+    assert.equal(badInitReply.type, 'error');
+    await missingApiCore.handleMessage({ type: 'init', wasmBytes: shellWasm });
+    const shortFrameReply = await missingApiCore.handleMessage({
+      type: 'frame',
+      width: 1,
+      height: 1,
+      pixels: new Uint8ClampedArray(2)
+    });
+    assert.equal(shortFrameReply.luma, 128);
+
+    // init-ocr without revoke helper + non-Error rejection + Uint8Array pixels + throwing dispose()
+    let throwDisposeCore = false;
+    const customOrtCore = scannerWorkerMod.createScannerWorkerCore({
+      loadOrtFromBytes: async () => {
+        if (throwDisposeCore) throw 'raw-ort-fail';
+        return {
+          Tensor: class ThrowDisposeTensor {
+            constructor(t, d, dims) { this.type = t; this.data = d; this.dims = dims; }
+            dispose() { throw new Error('dispose boom'); }
+          },
+          InferenceSession: {
+            create: async () => ({
+              inputNames: ['x'],
+              outputNames: ['out'],
+              async run() {
+                return { out: { dims: [1, 1, 8, 16], data: new Float32Array(8 * 16), dispose() { throw new Error('out boom'); } } };
+              },
+              async release() {}
+            })
+          }
+        };
+      }
+    });
+    await customOrtCore.handleMessage({ type: 'init', wasmBytes: shellWasm });
+    const ocrNoRevoke = await customOrtCore.handleMessage({
+      type: 'init-ocr', ortJsBytes: new Uint8Array([1]), ortWasmBytes: shellWasm, detModelBytes: new Uint8Array([1]), recModelBytes: new Uint8Array([2]), dictText: 'A\n'
+    });
+    assert.equal(ocrNoRevoke.type, 'ocr-ready');
+    const uint8Frame = await customOrtCore.handleMessage({
+      type: 'frame', mode: 'spine', width: 32, height: 16, pixels: new Uint8Array(32 * 16 * 4).fill(200)
+    });
+    assert.equal(uint8Frame.type, 'frame-result');
+    throwDisposeCore = true;
+    const rawOrtErr = await customOrtCore.handleMessage({
+      type: 'init-ocr', ortJsBytes: new Uint8Array([1]), ortWasmBytes: shellWasm, detModelBytes: new Uint8Array([1]), recModelBytes: new Uint8Array([2]), dictText: 'A\n'
+    });
+    assert.equal(rawOrtErr.type, 'error');
+    assert.ok(rawOrtErr.error.includes('raw-ort-fail'));
+
+    // 3) scanner-decoders.js edge branches (checksum-fail separated numeric -> catno, valid EAN with sep -> barcode, all confusable repairs & suffix branches)
+    assert.equal(scannerDecodersMod.normalizeScannedCode('1234-56789019').codeType, 'catno');
+    assert.equal(scannerDecodersMod.normalizeScannedCode('4988-002901234').codeType, 'barcode');
+    assert.equal(scannerDecodersMod.normalizeScannedCode('4988-002901234', { forceCodeType: 'catno' }).codeType, 'catno');
+
+    const edgeSpineCands = scannerDecodersMod.extractSpineCatalogCandidates([
+      '',
+      { text: '2,800', score: 0.9 },
+      { text: 'LACM-24156/', score: 0.9 },
+      { text: 'LACM-24156~ABC', score: 0.9 },
+      { text: '5801-12345', score: 0.95 },
+      { text: 'LACM-0D1LSB', score: 0.95 },
+      { text: 'LACM-1234Z', score: 0.95 },
+      { text: 'STCD01LS', score: 0.9 }
+    ]);
+    assert.ok(edgeSpineCands.some((c) => c.code === 'SBOI-12345'));
+    assert.ok(edgeSpineCands.some((c) => c.code === 'LACM-001158'));
+    assert.ok(edgeSpineCands.some((c) => c.code === 'LACM-12342'));
+
+    const q = scannerDecodersMod.createScanBatchQueue();
+    const enq = q.enqueue({ code: 'LACM-24156' });
+    q.setLookupState(enq.entry.key, 'resolved', [null]);
+    q.setLookupState(enq.entry.key, 'resolved', [{ title: 'Test' }], null, () => ({ status: 'hunt' }));
+    assert.equal(enq.entry.localStatus, 'hunt');
+    assert.equal(enq.entry.huntItem, null);
+  });
 });
