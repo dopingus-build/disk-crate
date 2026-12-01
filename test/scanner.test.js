@@ -3823,3 +3823,956 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
     }
   });
 });
+
+describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder, ONNX Worker & Viewfinder UI)', () => {
+  it('extracts all 4 spine catalog formats, stitches 2-line & spaced tokens, repairs confusables, filters boilerplate, and reaches consensus', () => {
+    // 1) normalizeScannedCode disambiguates Western numeric catalog codes vs barcodes and supports forceCodeType
+    assert.deepEqual(scannerDecodersMod.normalizeScannedCode('07599-24200-2').codeType, 'catno');
+    assert.equal(scannerDecodersMod.normalizeScannedCode('479 456-2').codeType, 'catno');
+    assert.equal(scannerDecodersMod.normalizeScannedCode('4547366611397', { forceCodeType: 'catno' }).codeType, 'catno');
+    assert.equal(scannerDecodersMod.normalizeScannedCode('4547366611397').codeType, 'barcode');
+
+    // 2) extractSpineCatalogCandidates across Japanese, 2-line stacked, spaced Western, hyphenated Western, indie, & confusable OCR
+    assert.deepEqual(scannerDecodersMod.extractSpineCatalogCandidates(null), []);
+    assert.deepEqual(scannerDecodersMod.extractSpineCatalogCandidates([null, { text: 'COMPACT DISC ¥3,300' }, { text: '2026.11.29' }, { text: '2024' }]), []);
+
+    const jpSingle = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: 'JASRAC', score: 0.99, box: { x: 4, y: 4, w: 60, h: 16 } },
+      { text: 'LACM-24156', score: 0.94, box: { x: 100, y: 10, w: 120, h: 24 } },
+      { text: 'AKCY-58074/B', score: 0.89, box: { x: 240, y: 10, w: 140, h: 24 } }
+    ]);
+    assert.equal(jpSingle[0].code, 'LACM-24156');
+    assert.equal(jpSingle[0].tier, 'jp');
+    assert.ok(jpSingle.some((c) => c.code === 'AKCY-58074/B'));
+
+    const twoLine = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: '5RCL', score: 0.91, box: { x: 40, y: 10, w: 80, h: 24 } },
+      { text: '13050', score: 0.93, box: { x: 42, y: 40, w: 82, h: 24 } }
+    ]);
+    assert.equal(twoLine[0].code, 'SRCL-13050');
+    assert.equal(twoLine[0].stitched, 'vertical');
+
+    const twoLineTilde = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: 'CPCA', score: 0.88, box: { x: 10, y: 10, w: 60, h: 20 } },
+      { text: '1O43～4', score: 0.9, box: { x: 12, y: 34, w: 72, h: 20 } }
+    ]);
+    assert.equal(twoLineTilde[0].code, 'CPCA-1043~4');
+
+    const confusableJp = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: 'LACM-24I56', score: 0.86 }
+    ]);
+    assert.equal(confusableJp[0].code, 'LACM-24156');
+
+    const spacedWest = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: 'CDP', score: 0.9, box: { x: 10, y: 20, w: 40, h: 20 } },
+      { text: '7', score: 0.92, box: { x: 60, y: 20, w: 15, h: 20 } },
+      { text: '46447', score: 0.94, box: { x: 85, y: 20, w: 55, h: 20 } },
+      { text: '2', score: 0.91, box: { x: 150, y: 20, w: 14, h: 20 } }
+    ]);
+    assert.equal(spacedWest[0].code, 'CDP 7 46447 2');
+    assert.equal(spacedWest[0].tier, 'western');
+
+    const numWest = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: '07599-24200-2', score: 0.89 },
+      { text: '4547-366611397', score: 0.95 } // valid GS1 barcode with non-catalog hyphenation skipped
+    ]);
+    assert.equal(numWest.length, 1);
+    assert.equal(numWest[0].code, '07599-24200-2');
+
+    const doujin = scannerDecodersMod.extractSpineCatalogCandidates([
+      { text: 'M3-2024', score: 0.85 },
+      { text: 'STCD0012', score: 0.84 },
+      { text: 'MADE-99', score: 0.99 } // boilerplate MADE skipped
+    ]);
+    assert.ok(doujin.some((c) => c.code === 'M3-2024' && c.tier === 'indie'));
+    assert.ok(doujin.some((c) => c.code === 'STCD0012' && c.tier === 'indie'));
+    assert.equal(doujin.some((c) => c.code === 'MADE-99'), false);
+
+    // 3) createSpineConsensusBuffer: empty frames, 1-frame instant local hit, 2-frame consensus, window expiry, maxHistory & clear
+    const cons = scannerDecodersMod.createSpineConsensusBuffer({ windowMs: 1500, minFrames: 2, minScore: 0.72, maxHistory: 3 });
+    assert.deepEqual(cons.pushFrame([], 100), { confirmed: null, tentative: null });
+
+    const f1 = cons.pushFrame([{ code: 'LACM-24156', tier: 'jp', score: 0.85 }], 1000, () => ({ status: 'unknown' }));
+    assert.equal(f1.confirmed, null);
+    assert.deepEqual(f1.tentative, { code: 'LACM-24156', score: 0.85, hits: 1 });
+
+    // Local fast-path hits immediately in 1 frame
+    const localHit = cons.pushFrame(
+      [{ code: 'CPCA-1043~4', tier: 'jp', score: 0.65 }],
+      1100,
+      (code) => (code === 'CPCA-1043~4' ? { status: 'hunt', hunt: { id: 'cd-02' } } : { status: 'unknown' })
+    );
+    assert.equal(localHit.confirmed.code, 'CPCA-1043~4');
+    assert.equal(localHit.confirmed.reason, 'local-match');
+
+    // Fill maxHistory and verify window expiry + 2-frame unknown consensus
+    cons.pushFrame([{ code: 'AAA-111', tier: 'jp', score: 0.8 }], 100);
+    cons.pushFrame([{ code: 'BBB-222', tier: 'jp', score: 0.8 }], 200);
+    cons.pushFrame([{ code: 'CCC-333', tier: 'jp', score: 0.8 }], 300);
+    cons.pushFrame([{ code: 'DDD-444', tier: 'jp', score: 0.8 }], 400);
+    assert.equal(cons.getHistorySize(), 3);
+    const expired = cons.pushFrame([{ code: 'DDD-444', tier: 'jp', score: 0.9 }], 3000);
+    assert.equal(expired.confirmed, null);
+    assert.equal(expired.tentative.hits, 1);
+    const secondHit = cons.pushFrame([{ code: 'DDD-444', tier: 'jp', score: 0.9 }], 3300);
+    assert.equal(secondHit.confirmed.code, 'DDD-444');
+    assert.equal(secondHit.confirmed.reason, 'consensus');
+    cons.clear();
+    assert.equal(cons.getHistorySize(), 0);
+  });
+
+  it('validates & resolves manifest dependsOn packs, extracts onnx-runtime + catno-ocr packs, and runs CLI flags', async () => {
+    const {
+      buildEngineShellWasmBytes,
+      buildScannerManifest,
+      extractOnnxRuntimePack,
+      extractCatnoOcrPack,
+      sha256HexSync,
+      runCli
+    } = await import('../scripts/build-scanner-assets.mjs');
+    const cp = require('node:child_process');
+    const shellWasm = buildEngineShellWasmBytes();
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-ocr-pack-'));
+    try {
+      // Fake ORT tarball + fake PP-OCR dir
+      const ortPkg = path.join(tmpDir, 'ortpkg', 'package', 'dist');
+      fs.mkdirSync(ortPkg, { recursive: true });
+      const ortJsBuf = Buffer.from('self.ort={env:{wasm:{}},Tensor:function(){},InferenceSession:{create:async()=>({})}};', 'utf8');
+      fs.writeFileSync(path.join(ortPkg, 'ort.wasm.min.js'), ortJsBuf);
+      fs.writeFileSync(path.join(ortPkg, 'ort-wasm-simd.wasm'), shellWasm);
+      const ortTgzPath = path.join(tmpDir, 'ort.tgz');
+      cp.execFileSync('tar', ['-czf', ortTgzPath, '-C', path.join(tmpDir, 'ortpkg'), 'package']);
+      const ortTgzSha = sha256HexSync(fs.readFileSync(ortTgzPath));
+
+      const ocrDir = path.join(tmpDir, 'ocrfiles');
+      fs.mkdirSync(ocrDir, { recursive: true });
+      const detBuf = Buffer.from('det-onnx');
+      const recBuf = Buffer.from('rec-onnx');
+      const dictBuf = Buffer.from('0\nA\n-\n \n', 'utf8');
+      fs.writeFileSync(path.join(ocrDir, 'ch_PP-OCRv4_det_infer.onnx'), detBuf);
+      fs.writeFileSync(path.join(ocrDir, 'en_PP-OCRv4_rec_infer.onnx'), recBuf);
+      fs.writeFileSync(path.join(ocrDir, 'en_dict.txt'), dictBuf);
+
+      const ortPack = await extractOnnxRuntimePack({ tarballPath: ortTgzPath, expectedTarballSha256: ortTgzSha, verifyFileDigests: false });
+      const ocrPack = await extractCatnoOcrPack({ ocrDir, verifyFileDigests: false });
+      assert.equal(ortPack.files.length, 2);
+      assert.equal(ocrPack.files.length, 3);
+
+      // Digest mismatch & network/missing-fetch rejection in extractCatnoOcrPack + partial manifest
+      await assert.rejects(
+        () => extractCatnoOcrPack({ fetchImpl: null }),
+        /No fetch implementation/i
+      );
+      await assert.rejects(
+        () => extractCatnoOcrPack({ fetchImpl: async () => ({ ok: false, status: 502 }) }),
+        /HTTP?.*502|Failed to fetch/i
+      );
+      await assert.rejects(
+        () => extractCatnoOcrPack({ fetchImpl: async () => new Response(Buffer.from('tampered'), { status: 200 }) }),
+        /SHA-256 mismatch/i
+      );
+      const mfOrtOnly = buildScannerManifest(shellWasm, { onnxRuntimePack: ortPack });
+      assert.equal(mfOrtOnly.packs.some((p) => p.id === 'onnx-runtime'), true);
+      assert.equal(mfOrtOnly.packs.find((p) => p.id === 'catno-ocr').available, false);
+
+      const mfV3 = buildScannerManifest(shellWasm, { onnxRuntimePack: ortPack, catnoOcrPack: ocrPack });
+      assert.equal(mfV3.releaseTag, 'scanner-assets-v3');
+      assert.deepEqual(scannerManagerMod.validateManifest(mfV3), { valid: true, errors: [] });
+
+      // CLI with --include-catno-ocr --ort-tgz --ocr-dir
+      const cliOut = path.join(tmpDir, 'cliout');
+      await runCli(
+        ['--out', cliOut, '--include-catno-ocr', '--ort-tgz', ortTgzPath, '--ocr-dir', ocrDir],
+        { expectedOrtTarballSha256: ortTgzSha, verifyFileDigests: false }
+      );
+      assert.equal(fs.existsSync(path.join(cliOut, 'onnx-runtime', 'ort.wasm.min.js')), true);
+      assert.equal(fs.existsSync(path.join(cliOut, 'catno-ocr', 'en_dict.txt')), true);
+
+      // validateManifest dependsOn error paths
+      const badDeps = [
+        Object.assign({}, mfV3, { packs: [mfV3.packs[0], Object.assign({}, mfV3.packs[2], { dependsOn: 'bad' })] }),
+        Object.assign({}, mfV3, { packs: [mfV3.packs[0], Object.assign({}, mfV3.packs[2], { dependsOn: ['BAD ID', mfV3.packs[2].id, 'missing-dep'] })] })
+      ];
+      badDeps.forEach((bm) => assert.equal(scannerManagerMod.validateManifest(bm).valid, false));
+
+      // Manager dependency-aware getPackStatus & downloadPack
+      const fileUrlMap = new Map([
+        ['https://cdn.example/scanner-assets/v1/manifest.json', Buffer.from(JSON.stringify(mfV3))],
+        ['https://cdn.example/scanner-assets/v1/engine-shell.wasm', Buffer.from(shellWasm)]
+      ]);
+      ortPack.files.concat(ocrPack.files).forEach((f) => fileUrlMap.set('https://cdn.example/scanner-assets/v1/' + f.path, f.data));
+
+      const cacheStore = makeMockCacheStorage();
+      let ortFetches = 0;
+      const mgr = scannerManagerMod.createScannerManager({
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: cacheStore,
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async (u) => {
+          if (String(u).includes('onnx-runtime/')) ortFetches++;
+          const b = fileUrlMap.get(String(u));
+          return b ? new Response(b, { status: 200 }) : new Response('no', { status: 404 });
+        }
+      });
+
+      const stBefore = await mgr.getPackStatus(mfV3, { nativeEan13: true });
+      const ocrBefore = stBefore.packs.find((p) => p.id === 'catno-ocr');
+      assert.equal(ocrBefore.dependenciesInstalled, false);
+      assert.equal(ocrBefore.effectiveBytes, ocrBefore.totalBytes + stBefore.packs.find((p) => p.id === 'onnx-runtime').totalBytes);
+
+      const dlBoth = await mgr.downloadPack('catno-ocr', mfV3);
+      assert.equal(dlBoth.ok, true);
+      assert.equal(ortFetches, 2);
+
+      // Re-downloading catno-ocr after deleting only catno-ocr skips already-cached onnx-runtime!
+      await mgr.deletePack('catno-ocr', mfV3);
+      const stMid = await mgr.getPackStatus(mfV3, { nativeEan13: true });
+      const ocrMid = stMid.packs.find((p) => p.id === 'catno-ocr');
+      assert.equal(ocrMid.dependenciesInstalled, true);
+      assert.equal(ocrMid.effectiveBytes, ocrMid.totalBytes);
+      const dlOnlyOcr = await mgr.downloadPack('catno-ocr', mfV3);
+      assert.equal(dlOnlyOcr.ok, true);
+      assert.equal(ortFetches, 2);
+
+      // Unavailable dependency error guard
+      const mfUnavailDep = Object.assign({}, mfV3, {
+        packs: [
+          mfV3.packs.find((p) => p.id === 'onnx-runtime'),
+          Object.assign({}, mfV3.packs.find((p) => p.id === 'catno-ocr'), { dependsOn: ['cover-embed'] }),
+          mfV3.packs.find((p) => p.id === 'cover-embed')
+        ]
+      });
+      mfUnavailDep.packs[0] = Object.assign({}, mfUnavailDep.packs[0], { available: false });
+      const failDepDl = await mgr.downloadPack('catno-ocr', mfUnavailDep);
+      assert.equal(failDepDl.ok, false);
+      assert.ok(failDepDl.error.includes('dependency'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exercises scanner-worker.js OCR preprocessing, DBNet BFS, CTC decoding, init-ocr, tensor disposal, and shutdown cleanup', async () => {
+    const { buildEngineShellWasmBytes } = await import('../scripts/build-scanner-assets.mjs');
+    const shellWasm = buildEngineShellWasmBytes();
+
+    // 1) Pure helpers
+    const charset = scannerWorkerMod.parseOcrDictText('0\n1\nL\nA\nC\nM\n-\n \n');
+    assert.equal(charset[0], '');
+    assert.equal(charset[charset.length - 2], ' ');
+
+    const blankImg = new Uint8ClampedArray(120 * 40 * 4).fill(255);
+    const prepDet = scannerWorkerMod.preprocessDetStrip(blankImg, 120, 40, 480);
+    assert.deepEqual(prepDet.dims, [1, 3, 32, 128]);
+
+    // DBNet BFS: one strong valid box (12x8 in 64x32 map) + one weak low-score box + empty check
+    assert.deepEqual(scannerWorkerMod.extractDetBoxes(null, 32, 32, 1, 1, 32, 32), []);
+    const probMap = new Float32Array(64 * 32);
+    for (let y = 8; y < 16; y++) {
+      for (let x = 10; x < 34; x++) probMap[y * 64 + x] = 0.85;
+    }
+    for (let y = 2; y < 6; y++) {
+      for (let x = 2; x < 6; x++) probMap[y * 64 + x] = 0.35; // mean < boxThresh 0.5 -> rejected
+    }
+    const boxes = scannerWorkerMod.extractDetBoxes(probMap, 64, 32, 2, 2, 128, 64, { maxBoxes: 4 });
+    assert.equal(boxes.length, 1);
+    assert.ok(boxes[0].w > 20 && boxes[0].h > 10);
+
+    const recCrop = scannerWorkerMod.preprocessRecCrop(blankImg, 120, 40, { x: 4, y: 4, w: 40, h: 16 }, 48, 320);
+    assert.equal(recCrop.dims[2], 48);
+
+    // CTC decode collapsing repeated indices & skipping blank 0
+    assert.deepEqual(scannerWorkerMod.decodeCtcLogits(null, 0, 5, charset), { text: '', score: 0 });
+    const numCls = 9;
+    const logits = new Float32Array(4 * numCls);
+    logits[0 * numCls + 3] = 0.95; // L
+    logits[1 * numCls + 3] = 0.92; // L repeated -> collapsed
+    logits[2 * numCls + 0] = 0.99; // blank
+    logits[3 * numCls + 4] = 0.85; // A
+    const decoded = scannerWorkerMod.decodeCtcLogits(logits, 4, numCls, ['', '0', '1', 'L', 'A', 'C', 'M', '-', ' ']);
+    assert.equal(decoded.text, 'LA');
+
+    // 2) Worker lifecycle: uninit init-ocr, missing bytes, bad ORT exports, frame spine inference with dispose verification, thrown run() still disposes, shutdown releases sessions
+    let disposedCount = 0;
+    let releasedCount = 0;
+    let revokedCount = 0;
+    let throwOnRec = false;
+
+    const core = scannerWorkerMod.createScannerWorkerCore({
+      loadOrtFromBytes: async () => ({
+        ort: {
+          Tensor: class FakeTensor {
+            constructor(type, data, dims) { this.type = type; this.data = data; this.dims = dims; }
+            dispose() { disposedCount++; }
+          },
+          InferenceSession: {
+            create: async (bytes) => {
+              const isDet = bytes[0] === 1;
+              return {
+                inputNames: ['x'],
+                outputNames: [isDet ? 'sigmoid_0.tmp_0' : 'softmax_2.tmp_0'],
+                async run() {
+                  if (isDet) {
+                    const map = new Float32Array(64 * 32);
+                    for (let y = 8; y < 18; y++) for (let x = 8; x < 48; x++) map[y * 64 + x] = 0.9;
+                    return { 'sigmoid_0.tmp_0': { data: map, dims: [1, 1, 32, 64], dispose() { disposedCount++; } } };
+                  }
+                  if (throwOnRec) throw new Error('rec boom');
+                  const recData = new Float32Array(3 * numCls);
+                  recData[0 * numCls + 3] = 0.95; // L
+                  recData[1 * numCls + 4] = 0.93; // A
+                  recData[2 * numCls + 7] = 0.91; // -
+                  return { 'softmax_2.tmp_0': { data: recData, dims: [1, 3, numCls], dispose() { disposedCount++; } } };
+                },
+                async release() { releasedCount++; }
+              };
+            }
+          }
+        },
+        revoke() { revokedCount++; }
+      })
+    });
+
+    assert.equal((await core.handleMessage({ type: 'init-ocr' })).type, 'error');
+    assert.equal((await core.handleMessage({ type: 'init', wasmBytes: shellWasm })).type, 'ready');
+    assert.equal((await core.handleMessage({ type: 'init-ocr' })).type, 'error');
+
+    const ocrInitRes = await core.handleMessage({
+      type: 'init-ocr',
+      ortJsBytes: new Uint8Array([1]),
+      ortWasmBytes: shellWasm,
+      detModelBytes: new Uint8Array([1]),
+      recModelBytes: new Uint8Array([2]),
+      dictText: '0\n1\nL\nA\nC\nM\n-\n'
+    });
+    assert.equal(ocrInitRes.type, 'ocr-ready');
+    assert.equal(core.isOcrReady(), true);
+    assert.equal(core.getOcrEngine(), 'ppocr-v4-onnx');
+
+    const spineFrame = await core.handleMessage({
+      type: 'frame',
+      mode: 'spine',
+      width: 64,
+      height: 32,
+      pixels: new Uint8ClampedArray(64 * 32 * 4).fill(240),
+      sampleLuma: 140
+    });
+    assert.equal(spineFrame.mode, 'spine');
+    assert.equal(spineFrame.ocrBoxes[0].text, 'LA-');
+    assert.equal(disposedCount, 4); // det in+out, rec in+out
+
+    // Error during recSession.run still disposes input tensor
+    throwOnRec = true;
+    await assert.rejects(
+      () => core.handleMessage({ type: 'frame', mode: 'spine', width: 64, height: 32, pixels: new Uint8ClampedArray(64 * 32 * 4).fill(240) }),
+      /rec boom/
+    );
+    assert.equal(disposedCount, 7);
+
+    // Bad ORT export + default loadOrtFromBytes guard
+    const badOrtCore = scannerWorkerMod.createScannerWorkerCore({ loadOrtFromBytes: async () => ({}) });
+    await badOrtCore.handleMessage({ type: 'init', wasmBytes: shellWasm });
+    assert.equal((await badOrtCore.handleMessage({
+      type: 'init-ocr', ortJsBytes: new Uint8Array([1]), ortWasmBytes: shellWasm, detModelBytes: new Uint8Array([1]), recModelBytes: new Uint8Array([2]), dictText: 'A\n'
+    })).type, 'error');
+    const defOrtCore = scannerWorkerMod.createScannerWorkerCore();
+    await defOrtCore.handleMessage({ type: 'init', wasmBytes: shellWasm });
+    assert.equal((await defOrtCore.handleMessage({
+      type: 'init-ocr', ortJsBytes: new Uint8Array([1]), ortWasmBytes: shellWasm, detModelBytes: new Uint8Array([1]), recModelBytes: new Uint8Array([2]), dictText: 'A\n'
+    })).type, 'error');
+
+    await core.handleMessage({ type: 'shutdown' });
+    assert.equal(releasedCount, 2);
+    assert.equal(revokedCount, 1);
+    assert.equal(core.isOcrReady(), false);
+  });
+
+  it('drives scanner-ui.js Barcode/Spine mode toggle, 1-tap opt-in, vertical flip, 2-frame consensus -> Spotlight without Batch enqueue', async () => {
+    const { buildEngineShellWasmBytes, buildScannerManifest, extractOnnxRuntimePack, extractCatnoOcrPack, sha256HexSync } =
+      await import('../scripts/build-scanner-assets.mjs');
+    const cp = require('node:child_process');
+    const shellWasm = buildEngineShellWasmBytes();
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dc-spine-ui-'));
+    try {
+      const ortPkg = path.join(tmpDir, 'ortpkg', 'package', 'dist');
+      fs.mkdirSync(ortPkg, { recursive: true });
+      const ortJs = Buffer.from('self.ort={};', 'utf8');
+      fs.writeFileSync(path.join(ortPkg, 'ort.wasm.min.js'), ortJs);
+      fs.writeFileSync(path.join(ortPkg, 'ort-wasm-simd.wasm'), shellWasm);
+      const ortTgz = path.join(tmpDir, 'ort.tgz');
+      cp.execFileSync('tar', ['-czf', ortTgz, '-C', path.join(tmpDir, 'ortpkg'), 'package']);
+
+      const ocrDir = path.join(tmpDir, 'ocr');
+      fs.mkdirSync(ocrDir, { recursive: true });
+      fs.writeFileSync(path.join(ocrDir, 'ch_PP-OCRv4_det_infer.onnx'), Buffer.from('det'));
+      fs.writeFileSync(path.join(ocrDir, 'en_PP-OCRv4_rec_infer.onnx'), Buffer.from('rec'));
+      fs.writeFileSync(path.join(ocrDir, 'en_dict.txt'), Buffer.from('A\nB\n', 'utf8'));
+
+      const ortPack = await extractOnnxRuntimePack({ tarballPath: ortTgz, expectedTarballSha256: sha256HexSync(fs.readFileSync(ortTgz)), verifyFileDigests: false });
+      const ocrPack = await extractCatnoOcrPack({ ocrDir, verifyFileDigests: false });
+      const mfV3 = buildScannerManifest(shellWasm, { onnxRuntimePack: ortPack, catnoOcrPack: ocrPack });
+
+      const assetMap = new Map([
+        ['https://cdn.example/scanner-assets/v1/manifest.json', Buffer.from(JSON.stringify(mfV3))],
+        ['https://cdn.example/scanner-assets/v1/engine-shell.wasm', Buffer.from(shellWasm)]
+      ]);
+      ortPack.files.concat(ocrPack.files).forEach((f) => assetMap.set('https://cdn.example/scanner-assets/v1/' + f.path, f.data));
+
+      function makeEl(id) {
+        const classes = new Set();
+        const attrs = {};
+        const listeners = new Map();
+        const el = {
+          id, tagName: 'DIV', value: '', textContent: '', innerHTML: '', disabled: false,
+          width: 0, height: 0, readyState: 2, videoWidth: 1280, videoHeight: 720,
+          classList: {
+            add: (...c) => c.forEach((k) => classes.add(k)),
+            remove: (...c) => c.forEach((k) => classes.delete(k)),
+            toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+            contains: (c) => classes.has(c)
+          },
+          setAttribute: (k, v) => { attrs[k] = String(v); },
+          getAttribute: (k) => (k in attrs ? attrs[k] : null),
+          addEventListener: (ev, fn) => {
+            if (!listeners.has(ev)) listeners.set(ev, []);
+            listeners.get(ev).push(fn);
+          },
+          async trigger(ev, evObj) {
+            for (const fn of (listeners.get(ev) || [])) await fn(evObj || { target: el });
+          },
+          querySelector: () => null,
+          getContext: () => ({
+            save() {}, translate() {}, rotate() {}, restore() {}, drawImage() {},
+            getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(200) })
+          })
+        };
+        return el;
+      }
+
+      const domMap = new Map();
+      [
+        'scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+        'scannerGateSizeText', 'scannerGateError', 'scannerConfirmDownloadBtn', 'scannerCancelGateBtn',
+        'closeScannerModalBtn', 'scannerOpenManagerBtn', 'scannerViewManagerBtn', 'scannerBackToScanBtn',
+        'scannerVideo', 'scannerCanvas', 'scannerReticle', 'scannerReticleLabel', 'scannerLightHint',
+        'scannerCodePill', 'scannerLivePill', 'scannerHudStatus', 'scannerFrameCounter', 'scannerManualResult',
+        'scannerManualInput', 'scannerManualSubmitBtn', 'scannerManagerPacksList', 'scannerPreDownloadAllBtn',
+        'scannerWipeBtn', 'scannerCacheFootprint', 'scannerCapsText', 'scannerBatchToggleBtn',
+        'scannerSoundToggleBtn', 'scannerGuideToggleBtn', 'scannerBatchTray', 'scannerBatchList',
+        'scannerBatchSummary', 'scannerBatchCommitBtn', 'scannerCommitBatchBtn', 'scannerClearBatchBtn',
+        'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow', 'scannerTorchBtn', 'scannerSwitchCamBtn',
+        'scannerStartCamBtn', 'scannerCamError', 'scannerCamErrorRow',
+        'scannerModeBarcodeBtn', 'scannerModeSpineBtn', 'scannerSpineOrientBtn',
+        'scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', 'scannerCancelSpineOcrBtn'
+      ].forEach((id) => domMap.set(id, makeEl(id)));
+
+      const rotations = [];
+      domMap.get('scannerCanvas').getContext = () => ({
+        save() {}, translate() {},
+        rotate(rad) { rotations.push(rad); },
+        restore() {}, drawImage() {},
+        getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(200) })
+      });
+
+      const uiBox = {
+        console, URL, URLSearchParams, TextDecoder, Uint8Array, Uint8ClampedArray, ArrayBuffer, Response, Promise, Map, Set, Math, Date,
+        setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+        DiskCrate: { scannerManager: scannerManagerMod, scannerDecoders: scannerDecodersMod },
+        document: {
+          visibilityState: 'visible',
+          body: { appendChild() {} },
+          createElement: (t) => makeEl(t),
+          getElementById: (id) => domMap.get(id) || null,
+          addEventListener() {}
+        }
+      };
+      uiBox.window = uiBox; uiBox.self = uiBox; uiBox.globalThis = uiBox;
+      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+      const ui = uiBox.DiskCrate.scannerUI;
+
+      let nextOcrBoxes = [];
+      const seenWorkers = [];
+      class SpineMockWorker {
+        constructor() { this.onmessage = null; seenWorkers.push(this); }
+        postMessage(m) {
+          if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
+          else if (m.type === 'init-ocr') this.onmessage({ data: { type: 'ocr-ready', provider: 'wasm', ocrEngine: 'ppocr-v4-onnx' } });
+          else if (m.type === 'frame') {
+            this.onmessage({ data: { type: 'frame-result', mode: m.mode || 'barcode', framesProcessed: 1, luma: 150, hint: 'ready', matches: [], ocrBoxes: nextOcrBoxes } });
+          }
+        }
+        terminate() {}
+      }
+
+      let onlineCalls = [];
+      try {
+        await ui.open({
+          appMode: 'collection', // Batch Mode starts ON!
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async (u) => {
+            const b = assetMap.get(String(u));
+            return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+          },
+          WorkerCtor: SpineMockWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() },
+          lookupCodeLocally: (code) => ({ status: 'unknown', code }),
+          lookupReleaseOnline: async (code, opts) => {
+            onlineCalls.push({ code, opts });
+            return [{ artist: 'Act', title: 'West Disc', catNo: code, editionLabel: 'Album', tracks: [] }];
+          }
+        });
+
+        await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+        // Switching to Spine prompts 1-tap opt-in when catno-ocr isn't cached yet
+        await domMap.get('scannerModeSpineBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), false);
+        assert.equal(domMap.get('scannerSpineOrientBtn').classList.contains('hidden'), false);
+        // Cancel back to Barcode hides overlay & orient button
+        await domMap.get('scannerCancelSpineOcrBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
+        assert.equal(domMap.get('scannerSpineOrientBtn').classList.contains('hidden'), true);
+
+        // Switch to Spine -> click Download Spine OCR -> inits OCR & reads live frames!
+        await domMap.get('scannerModeSpineBtn').trigger('click');
+        await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
+
+        // Vertical orientation toggle & 2 empty vertical frames trigger -90 -> +90 auto-flip
+        await domMap.get('scannerSpineOrientBtn').trigger('click');
+        assert.equal(domMap.get('scannerReticle').classList.contains('scanner-reticle--spine-v'), true);
+        nextOcrBoxes = [];
+        await ui.processFrameTick();
+        await ui.processFrameTick();
+        await ui.processFrameTick();
+        assert.ok(rotations.some((r) => r < 0) && rotations.some((r) => r > 0));
+
+        // 2-line Japanese spine frame 1 (tentative pill), frame 2 (confirmed -> Spotlight lookup, Batch Queue stays EMPTY!)
+        nextOcrBoxes = [
+          { text: 'SRCL', score: 0.92, box: { x: 40, y: 10, w: 70, h: 22 } },
+          { text: '13050', score: 0.94, box: { x: 42, y: 38, w: 72, h: 22 } }
+        ];
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: SRCL-13050…');
+        assert.equal(onlineCalls.length, 0);
+
+        await ui.processFrameTick();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(onlineCalls[0].code, 'SRCL-13050');
+        assert.equal(onlineCalls[0].opts.codeType, 'catno');
+        assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
+        assert.equal(ui.getBatchQueue().getEntries().length, 0); // NEVER auto-enqueues to Batch Queue!
+
+        // Re-switching to Spine when already cached loads directly without showing opt-in overlay
+        await ui.switchScanMode('barcode');
+        const reSpine = await ui.switchScanMode('spine');
+        assert.equal(reSpine.ok, true);
+
+        // Resuming from Engine Manager while Spine mode is active triggers enterViewfinderSafely spine branch
+        await ui.open({
+          appMode: 'collection',
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async (u) => {
+            const b = assetMap.get(String(u));
+            return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+          },
+          WorkerCtor: SpineMockWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+        await ui.switchScanMode('spine');
+        await domMap.get('scannerViewManagerBtn').trigger('click');
+        await domMap.get('scannerBackToScanBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), false);
+
+        // Failed Spine OCR pack download displays error text in opt-in overlay; cancelling with offline/null manifest hits unavailable guard
+        const badFetchUi = uiBox.DiskCrate.scannerUI;
+        await badFetchUi.open({
+          appMode: 'hunt',
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async (u) => {
+            if (String(u).includes('onnx-runtime/')) return new Response('err', { status: 500 });
+            const b = assetMap.get(String(u));
+            return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+          },
+          WorkerCtor: SpineMockWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+        await badFetchUi.switchScanMode('spine');
+        await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+        assert.ok(domMap.get('scannerSpineOptInText').textContent.includes('HTTP 500'));
+
+        // Worker error & onerror while pendingOcrResolve is awaited
+        class ErrorOcrWorker {
+          constructor() { this.onmessage = null; this.onerror = null; }
+          postMessage(m) {
+            if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
+            else if (m.type === 'init-ocr') {
+              setTimeout(() => { this.onmessage({ data: { type: 'error', error: 'ocr boom' } }); }, 0);
+            }
+          }
+          terminate() {}
+        }
+        ui.close();
+        await ui.open({
+          appMode: 'hunt',
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async (u) => {
+            const b = assetMap.get(String(u));
+            return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+          },
+          WorkerCtor: ErrorOcrWorker,
+          navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+          globalObj: { navigator: { onLine: true }, Worker: ErrorOcrWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+        await domMap.get('scannerModeSpineBtn').trigger('click');
+        await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+        await new Promise((r) => setTimeout(r, 10));
+        assert.ok(domMap.get('scannerHudStatus').textContent.includes('ocr boom'));
+
+        ui.close();
+        // Unavailable manifest (null) & planned catno-ocr (available: false) in switchScanMode('spine')
+        await ui.open({
+          appMode: 'hunt',
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async () => new Response('offline', { status: 503 }),
+          WorkerCtor: SpineMockWorker,
+          navigatorImpl: { onLine: true, mediaDevices: null },
+          globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        assert.equal((await ui.switchScanMode('spine')).unavailable, true);
+
+        ui.close();
+        const mfPlanned = buildScannerManifest(shellWasm);
+        await ui.open({
+          appMode: 'hunt',
+          baseUrl: 'https://cdn.example/scanner-assets/v1/',
+          cachesImpl: makeMockCacheStorage(),
+          cryptoImpl: crypto.webcrypto,
+          storage: makeMemoryStorage(),
+          fetchImpl: async (u) => (String(u).includes('manifest.json') ? new Response(JSON.stringify(mfPlanned), { status: 200 }) : new Response(shellWasm, { status: 200 })),
+          WorkerCtor: SpineMockWorker,
+          navigatorImpl: { onLine: true, mediaDevices: null },
+          globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+        });
+        await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+        assert.equal((await ui.switchScanMode('spine')).unavailable, true);
+      } finally {
+        ui.close();
+      }
+
+      // Also test Deleting catno-ocr in Engine Manager tears down activeWorker cleanly
+      await ui.open({
+        appMode: 'collection',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async (u) => {
+          const b = assetMap.get(String(u));
+          return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+        },
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+      await domMap.get('scannerModeSpineBtn').trigger('click');
+      await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+      await domMap.get('scannerViewManagerBtn').trigger('click');
+      await domMap.get('scannerManagerPacksList').trigger('click', {
+        target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-del' ? 'catno-ocr' : null) }) }
+      });
+      assert.equal(ui.getActiveWorker(), null);
+      ui.close();
+
+      // Sweep remaining decoder repair/filter branches & defaultLoadOrtFromBytes success path in scanner-worker.js
+      const sweepCands = scannerDecodersMod.extractSpineCatalogCandidates([
+        { text: '0158-2S8Z', score: 0.9 }, // 0->O,1->I,5->S,8->B + S->5,B->8,Z->2 -> OISB-2582
+        { text: 'AKCY', score: 0.9, box: { x: 10, y: 10, w: 60, h: 20 } },
+        { text: '58074/B', score: 0.9, box: { x: 12, y: 34, w: 64, h: 20 } }, // 2-line slash suffix
+        { text: 'CPCA-1043~AB', score: 0.8 }, // invalid tilde suffix stripped
+        { text: 'CPCA-1043/!', score: 0.8 }, // invalid slash suffix stripped
+        { text: '4547-366611-397', score: 0.95 }, // valid GS1 check digit skipped by Tier B2
+        { text: '2026-11-29', score: 0.9 }, // date filtered
+        { text: '123-45', score: 0.9 }, // <6 digits filtered
+        { text: 'X1-23', score: 0.9 }, // Tier C length >= 5
+        { text: 'DISC 123-456', score: 0.9 }, // STOP token skipped
+        { text: '9-1', score: 0.9 }, // too short (<4)
+        { text: 'NO-DIGITS', score: 0.9 },
+        { text: 'SRCL 13050', score: 0.82 }, // single-block JP code skipped by Tier B1
+        { text: 'LACM', score: 0.9, box: { x: 20, y: 10, w: 60, h: 20 } },
+        { text: 'BAD', score: 0.9, box: { x: 22, y: 35, w: 50, h: 20 } }, // non-digit bot
+        { text: '99999', score: 0.9, box: { x: 20, y: 95, w: 60, h: 20 } }, // vertical gap > 1.3*maxH
+        { text: '88888', score: 0.9, box: { x: 75, y: 34, w: 60, h: 20 } } // xOverlap < 0.45*minW
+      ]);
+      assert.ok(sweepCands.some((c) => c.code === 'OISB-2582'));
+      assert.ok(sweepCands.some((c) => c.code === 'AKCY-58074/B' && c.stitched === 'vertical'));
+      assert.ok(sweepCands.some((c) => c.code === 'SRCL-13050'));
+      assert.equal(sweepCands.some((c) => c.code === '4547-366611-397'), false);
+
+      // Default consensus options + non-array + owned local-match fast-path
+      const defCons = scannerDecodersMod.createSpineConsensusBuffer();
+      assert.deepEqual(defCons.pushFrame(null), { confirmed: null, tentative: null });
+      const ownedHit = defCons.pushFrame([{ code: 'OWN-9', tier: 'jp', score: 0.7 }], undefined, () => ({ status: 'owned', owned: { id: 'o9' } }));
+      assert.equal(ownedHit.confirmed.reason, 'local-match');
+
+      // Low-confidence local candidate + consensus below minScore
+      const lowCons = scannerDecodersMod.createSpineConsensusBuffer({ windowMs: 1000, minFrames: 2, minScore: 0.8 });
+      const low1 = lowCons.pushFrame([null, { code: 'HNT-LOW', tier: 'jp', score: 0.4 }], 100, () => ({ status: 'hunt' }));
+      assert.equal(low1.confirmed, null);
+      const low2 = lowCons.pushFrame([{ code: 'HNT-LOW', tier: 'jp', score: 0.6 }], 200);
+      assert.equal(low2.confirmed, null);
+
+      // Diagonal U-shape BFS component in extractDetBoxes exercises left (cur-1) & up (cur-dstW) neighbor expansions
+      const diagMap = new Float32Array(32 * 32);
+      for (let x = 14; x < 24; x++) diagMap[4 * 32 + x] = 0.9;
+      for (let y = 4; y < 12; y++) diagMap[y * 32 + 22] = 0.9;
+      for (let x = 6; x <= 22; x++) diagMap[11 * 32 + x] = 0.9;
+      for (let y = 7; y <= 11; y++) diagMap[y * 32 + 6] = 0.9;
+      const diagBoxes = scannerWorkerMod.extractDetBoxes(diagMap, 32, 32, 2, 2, 64, 64);
+      assert.equal(diagBoxes.length, 1);
+
+      const smallMap = new Float32Array(32 * 32);
+      for (let y = 1; y < 5; y++) for (let x = 1; x < 5; x++) smallMap[y * 32 + x] = 0.9;
+      assert.deepEqual(scannerWorkerMod.extractDetBoxes(smallMap, 32, 32, 0.25, 0.25, 8, 8, { thresh: 0.3, boxThresh: 0.5, unclipRatio: 0.1, maxBoxes: 2 }), []);
+
+      const createdUrls = [];
+      const revokedUrls = [];
+      let failOrtRegister = true;
+      const mockOrtWorkerBox = {
+        WebAssembly, Uint8Array, Uint8ClampedArray, Float32Array, Int32Array, Promise, Array, Object, Math, Date, Set, Error, String, Number,
+        Blob: function MockBlob(parts) { this.parts = parts; },
+        URL: {
+          createObjectURL: (b) => { const u = 'blob:ort-' + createdUrls.length; createdUrls.push({ u, b }); return u; },
+          revokeObjectURL: (u) => { revokedUrls.push(u); }
+        },
+        importScripts() {
+          if (failOrtRegister) return;
+          mockOrtWorkerBox.ort = {
+            env: { wasm: {} },
+            Tensor: class T { constructor(t, d, dims) { this.t = t; this.d = d; this.dims = dims; } },
+            InferenceSession: {
+              create: async () => ({
+                inputNames: ['x'],
+                outputNames: ['onlyDet'],
+                run: async () => {
+                  const detMap = new Float32Array(32 * 32);
+                  for (let y = 6; y < 16; y++) for (let x = 4; x < 24; x++) detMap[y * 32 + x] = 0.9;
+                  return { onlyDet: { data: detMap, dims: [1, 1, 32, 32] } };
+                },
+                release: async () => { throw new Error('release err ignored'); }
+              })
+            }
+          };
+        },
+        module: { exports: {} }
+      };
+      mockOrtWorkerBox.self = mockOrtWorkerBox;
+      const workerFile = path.join(__dirname, '..', 'js', 'scanner-worker.js');
+      vm.runInNewContext(fs.readFileSync(workerFile, 'utf8'), mockOrtWorkerBox, { filename: workerFile });
+      const ortCore = mockOrtWorkerBox.module.exports.createScannerWorkerCore();
+      assert.equal((await ortCore.handleMessage({ type: 'init', wasmBytes: shellWasm })).type, 'ready');
+      assert.equal((await ortCore.handleMessage({
+        type: 'init-ocr', ortJsBytes: new Uint8Array([1]), ortWasmBytes: shellWasm, detModelBytes: new Uint8Array([1]), recModelBytes: new Uint8Array([2]), dictText: 'A\n'
+      })).type, 'error');
+      failOrtRegister = false;
+      assert.equal((await ortCore.handleMessage({
+        type: 'init-ocr',
+        ortJsBytes: new Uint8Array([1]),
+        ortWasmBytes: shellWasm,
+        detModelBytes: new Uint8Array([1]),
+        recModelBytes: new Uint8Array([2]),
+        dictText: 'A\n'
+      })).type, 'ocr-ready');
+      assert.equal(createdUrls.length, 3);
+      assert.equal((await ortCore.handleMessage({ type: 'frame', mode: 'spine', width: 32, height: 32, pixels: new Uint8ClampedArray(32 * 32 * 4).fill(255) })).mode, 'spine');
+      assert.equal((await ortCore.handleMessage({ type: 'frame', mode: 'spine', width: 32, height: 32 })).ocrBoxes.length, 0);
+      await ortCore.handleMessage({ type: 'shutdown' });
+      assert.equal(revokedUrls.length, 3);
+
+      // Worker onerror during pendingOcrResolve + concurrent switchScanMode + guide toggle in scanner-ui.js
+      ui.close();
+      let onErrWorker = null;
+      class OnErrorOcrWorker {
+        constructor() { this.onmessage = null; this.onerror = null; onErrWorker = this; }
+        postMessage(m) {
+          if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
+          else if (m.type === 'init-ocr') setTimeout(() => { this.onerror({ message: 'worker crashed' }); }, 0);
+        }
+        terminate() {}
+      }
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async (u) => {
+          const b = assetMap.get(String(u));
+          return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+        },
+        WorkerCtor: OnErrorOcrWorker,
+        navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getTracks: () => [], getVideoTracks: () => [] }; } } },
+        globalObj: { navigator: { onLine: true }, Worker: OnErrorOcrWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+      await domMap.get('scannerModeBarcodeBtn').trigger('click');
+      await domMap.get('scannerModeSpineBtn').trigger('click');
+      await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+      // Also trigger second concurrent click & guide toggle
+      await domMap.get('scannerGuideToggleBtn').trigger('click');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(onErrWorker);
+      assert.ok(domMap.get('scannerHudStatus').textContent.includes('worker crashed'));
+      ui.close();
+
+      // Concurrent switchScanMode('spine') hitting workerOcrPromise deduplication when worker delays ocr-ready
+      let delayOcrResolve;
+      class SlowOcrWorker {
+        constructor() { this.onmessage = null; }
+        postMessage(m) {
+          if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
+          else if (m.type === 'init-ocr') {
+            delayOcrResolve = () => this.onmessage({ data: { type: 'ocr-ready', provider: 'wasm' } });
+          }
+        }
+        terminate() {}
+      }
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async (u) => {
+          const b = assetMap.get(String(u));
+          return b ? new Response(b, { status: 200 }) : new Response('404', { status: 404 });
+        },
+        WorkerCtor: SlowOcrWorker,
+        navigatorImpl: { onLine: true, mediaDevices: null },
+        globalObj: { navigator: { onLine: true }, Worker: SlowOcrWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+      await ui.switchScanMode('spine');
+      const enableP = domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+      for (let k = 0; k < 40 && !delayOcrResolve; k++) await new Promise((r) => setTimeout(r, 5));
+      const secondSwitchP = ui.switchScanMode('spine');
+      delayOcrResolve();
+      await Promise.all([enableP, secondSwitchP]);
+      ui.close();
+
+      // Missing files in catno-ocr pack & failed download without .error fallback in handleEnableSpineOcr
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async () => new Response('offline', { status: 503 }),
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: { onLine: true, mediaDevices: null },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerEnableSpineOcrBtn').trigger('click'); // no activeManifest -> early return
+      await domMap.get('scannerModeBarcodeBtn').trigger('click'); // barcode mode with inactive camera
+      ui.close();
+
+      const brokenOcrMf = {
+        schemaVersion: 1,
+        packs: [
+          { id: 'engine-shell', required: true, available: true, totalBytes: shellWasm.length, files: [{ path: 'engine-shell.wasm', bytes: shellWasm.length, sha256: sha256HexSync(shellWasm) }] },
+          { id: 'catno-ocr', available: true, totalBytes: 3, files: [{ path: 'catno-ocr/only-dict.txt', bytes: 3, sha256: sha256HexSync(Buffer.from('A\n')) }] }
+        ]
+      };
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        fetchImpl: async (u) => {
+          if (String(u).includes('manifest.json')) return new Response(JSON.stringify(brokenOcrMf), { status: 200 });
+          if (String(u).includes('engine-shell')) return new Response(shellWasm, { status: 200 });
+          return new Response(Buffer.from('A\n'), { status: 200 });
+        },
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: { onLine: true, mediaDevices: null },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerConfirmDownloadBtn').trigger('click');
+      await ui.switchScanMode('spine');
+      await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+      ui.close();
+
+      // Custom manager returning { ok: false } without error message on downloadPack + readCachedFileBytes null guard
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        manager: {
+          fetchManifest: async () => mfV3,
+          getPackStatus: async () => ({
+            ready: true, requiredBytes: 0, installedBytes: 0,
+            packs: mfV3.packs.map((p) => Object.assign({}, p, { installed: p.id === 'engine-shell', dependenciesInstalled: false, effectiveBytes: p.totalBytes || 1 }))
+          }),
+          readCachedFileBytes: async () => shellWasm,
+          downloadPack: async () => ({ ok: false })
+        },
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: { onLine: true, mediaDevices: null },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await ui.switchScanMode('spine');
+      await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
+      assert.equal(domMap.get('scannerSpineOptInText').textContent, 'Spine OCR download failed');
+      ui.close();
+
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: makeMemoryStorage(),
+        manager: {
+          fetchManifest: async () => mfV3,
+          getPackStatus: async () => ({
+            ready: true, requiredBytes: 0, installedBytes: 0,
+            packs: mfV3.packs.map((p) => Object.assign({}, p, { installed: true, dependenciesInstalled: true, effectiveBytes: 0 }))
+          }),
+          readCachedFileBytes: async (p) => (String(p).includes('engine-shell') ? shellWasm : null)
+        },
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: { onLine: true, mediaDevices: null },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      assert.equal((await ui.switchScanMode('spine')).ok, false);
+      ui.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

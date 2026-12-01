@@ -83,7 +83,8 @@
 .scanner-batch-defaults.hidden,
 .scanner-vf-btn.hidden,
 .scanner-more-details.hidden,
-.scanner-vf-pill.hidden {
+.scanner-vf-pill.hidden,
+.scanner-spine-optin.hidden {
   display: none !important;
 }
 
@@ -180,8 +181,37 @@
   white-space: nowrap;
 }
 
-.scanner-vf-pill--top-left {
+.scanner-mode-switch {
+  position: absolute;
   top: 8px;
+  left: 8px;
+  z-index: 3;
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(9, 9, 11, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.scanner-mode-tab {
+  border: none;
+  background: transparent;
+  color: #d4d4d8;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.scanner-mode-tab.active {
+  background: rgba(14, 165, 233, 0.88);
+  color: #09090b;
+}
+
+.scanner-vf-pill--top-left {
+  top: 44px;
   left: 8px;
   color: #fde68a;
   border-color: rgba(245, 158, 11, 0.45);
@@ -213,6 +243,33 @@
 .scanner-reticle.scanner-reticle--square {
   width: 54%;
   height: 64%;
+}
+
+.scanner-reticle.scanner-reticle--spine-h {
+  width: 84%;
+  height: 22%;
+}
+
+.scanner-reticle.scanner-reticle--spine-v {
+  width: 24%;
+  height: 78%;
+}
+
+.scanner-spine-optin {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px;
+  text-align: center;
+  background: rgba(9, 9, 11, 0.88);
+  backdrop-filter: blur(4px);
+  color: #f4f4f5;
+  font-size: 12px;
 }
 
 .scanner-reticle.scanner-reticle--loading {

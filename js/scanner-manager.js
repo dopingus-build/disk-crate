@@ -108,6 +108,20 @@
         return;
       }
 
+      if (pack.dependsOn !== undefined) {
+        if (!Array.isArray(pack.dependsOn)) {
+          errors.push(prefix + '.dependsOn must be an array');
+        } else {
+          pack.dependsOn.forEach(function (depId, dIdx) {
+            if (typeof depId !== 'string' || !PACK_ID_REGEX.test(depId)) {
+              errors.push(prefix + '.dependsOn[' + dIdx + '] must match /^[a-z0-9-]+$/');
+            } else if (depId === pack.id) {
+              errors.push(prefix + '.dependsOn[' + dIdx + '] cannot reference itself');
+            }
+          });
+        }
+      }
+
       pack.files.forEach(function (file, fIdx) {
         const fp = prefix + '.files[' + fIdx + ']';
         if (!file || typeof file !== 'object') {
@@ -124,6 +138,16 @@
           errors.push(fp + '.sha256 must be a 64-character lowercase hex digest');
         }
       });
+    });
+
+    manifest.packs.forEach(function (pack, pIdx) {
+      if (pack && Array.isArray(pack.dependsOn)) {
+        pack.dependsOn.forEach(function (depId, dIdx) {
+          if (typeof depId === 'string' && !seenIds.has(depId)) {
+            errors.push('packs[' + pIdx + '].dependsOn[' + dIdx + '] references unknown pack "' + depId + '"');
+          }
+        });
+      }
     });
 
     return { valid: errors.length === 0, errors: errors };
@@ -362,6 +386,32 @@
       return false;
     }
 
+    function collectDependencyOrder(rootPack, mf) {
+      const order = [];
+      const visited = new Set();
+      function visit(p) {
+        if (!p || visited.has(p.id)) return;
+        visited.add(p.id);
+        const deps = Array.isArray(p.dependsOn) ? p.dependsOn : [];
+        for (let i = 0; i < deps.length; i++) {
+          const depPack = resolvePackObj(deps[i], mf);
+          if (depPack) visit(depPack);
+        }
+        order.push(p);
+      }
+      visit(rootPack);
+      return order;
+    }
+
+    async function isPackInstalledInBucket(packObj, bucket) {
+      const files = Array.isArray(packObj.files) ? packObj.files : [];
+      if (!bucket || files.length === 0) return false;
+      for (let i = 0; i < files.length; i++) {
+        if (!(await bucket.match(resolveAssetUrl(files[i].path)))) return false;
+      }
+      return true;
+    }
+
     async function getPackStatus(manifest, statusOpts) {
       const mf = manifest || lastManifest;
       if (!mf || !Array.isArray(mf.packs)) {
@@ -378,6 +428,7 @@
 
       const bucket = await openBucketIfPresent();
       const packsStatus = [];
+      const statusById = Object.create(null);
       let installedBytes = 0;
       let totalAvailableBytes = 0;
       let requiredBytes = 0;
@@ -414,20 +465,40 @@
           missingRequiredPacks.push(pack.id);
         }
 
-        packsStatus.push({
+        const entry = {
           id: pack.id,
           title: pack.title || pack.id,
           description: pack.description || '',
           stage: pack.stage || '3a',
           required: effectiveRequired,
           requiredWithoutNativeEan13: !!pack.requiredWithoutNativeEan13,
+          dependsOn: Array.isArray(pack.dependsOn) ? pack.dependsOn.slice() : [],
           available: available,
           version: pack.version || '1.0.0',
           totalBytes: pack.totalBytes || 0,
           files: files,
           installed: installed,
           cachedBytes: installed ? (cachedBytes || pack.totalBytes || 0) : 0
-        });
+        };
+        packsStatus.push(entry);
+        statusById[entry.id] = entry;
+      }
+
+      for (let i = 0; i < packsStatus.length; i++) {
+        const st = packsStatus[i];
+        const ordered = collectDependencyOrder(st, mf);
+        let depsInstalled = true;
+        let missingBytes = st.installed ? 0 : st.totalBytes;
+        for (let k = 0; k < ordered.length; k++) {
+          const depSt = statusById[ordered[k].id];
+          if (!depSt || depSt.id === st.id) continue;
+          if (!depSt.installed) {
+            depsInstalled = false;
+            missingBytes += depSt.totalBytes;
+          }
+        }
+        st.dependenciesInstalled = depsInstalled;
+        st.effectiveBytes = missingBytes;
       }
 
       return {
@@ -453,28 +524,7 @@
       return null;
     }
 
-    async function downloadPack(packOrId, manifestOrProgress, maybeProgress) {
-      let manifestArg = manifestOrProgress;
-      let onProgress = maybeProgress;
-      if (typeof manifestOrProgress === 'function') {
-        onProgress = manifestOrProgress;
-        manifestArg = null;
-      }
-      const mf = manifestArg || lastManifest;
-      const pack = resolvePackObj(packOrId, mf);
-      if (!pack) {
-        return { ok: false, error: 'Unknown scanner pack: ' + String(packOrId) };
-      }
-      if (pack.available === false) {
-        return { ok: false, error: 'Pack "' + pack.id + '" is planned for a future stage and not yet published' };
-      }
-      if (!fetchFn) {
-        return { ok: false, error: 'Network fetch is unavailable' };
-      }
-      if (!cachesImpl || typeof cachesImpl.open !== 'function') {
-        return { ok: false, error: 'Cache Storage is unavailable in this browser context' };
-      }
-
+    async function downloadSingleVerifiedPack(pack, mf, ResponseCtor, onProgress) {
       const files = Array.isArray(pack.files) ? pack.files : [];
       const verifiedBuffers = [];
       let totalDownloaded = 0;
@@ -519,13 +569,6 @@
         }
       }
 
-      const ResponseCtor =
-        opts.ResponseCtor ||
-        (root && typeof root.Response === 'function' ? root.Response : typeof Response === 'function' ? Response : null);
-      if (!ResponseCtor) {
-        return { ok: false, error: 'Response constructor is unavailable' };
-      }
-
       const bucket = await cachesImpl.open(CACHE_BUCKET_NAME);
       for (let k = 0; k < verifiedBuffers.length; k++) {
         const item = verifiedBuffers[k];
@@ -566,6 +609,59 @@
         ok: true,
         packId: pack.id,
         bytesDownloaded: totalDownloaded,
+        sha256Verified: true
+      };
+    }
+
+    async function downloadPack(packOrId, manifestOrProgress, maybeProgress) {
+      let manifestArg = manifestOrProgress;
+      let onProgress = maybeProgress;
+      if (typeof manifestOrProgress === 'function') {
+        onProgress = manifestOrProgress;
+        manifestArg = null;
+      }
+      const mf = manifestArg || lastManifest;
+      const pack = resolvePackObj(packOrId, mf);
+      if (!pack) {
+        return { ok: false, error: 'Unknown scanner pack: ' + String(packOrId) };
+      }
+      if (pack.available === false) {
+        return { ok: false, error: 'Pack "' + pack.id + '" is planned for a future stage and not yet published' };
+      }
+      if (!fetchFn) {
+        return { ok: false, error: 'Network fetch is unavailable' };
+      }
+      if (!cachesImpl || typeof cachesImpl.open !== 'function') {
+        return { ok: false, error: 'Cache Storage is unavailable in this browser context' };
+      }
+      const ResponseCtor =
+        opts.ResponseCtor ||
+        (root && typeof root.Response === 'function' ? root.Response : typeof Response === 'function' ? Response : null);
+      if (!ResponseCtor) {
+        return { ok: false, error: 'Response constructor is unavailable' };
+      }
+
+      const plan = collectDependencyOrder(pack, mf);
+      const existingBucket = plan.length > 1 ? await openBucketIfPresent() : null;
+      let combinedBytes = 0;
+
+      for (let i = 0; i < plan.length; i++) {
+        const curPack = plan[i];
+        if (curPack.available === false) {
+          return { ok: false, error: 'Required dependency pack "' + curPack.id + '" is unavailable' };
+        }
+        if (curPack.id !== pack.id && existingBucket && (await isPackInstalledInBucket(curPack, existingBucket))) {
+          continue;
+        }
+        const res = await downloadSingleVerifiedPack(curPack, mf, ResponseCtor, onProgress);
+        if (!res.ok) return res;
+        combinedBytes += res.bytesDownloaded;
+      }
+
+      return {
+        ok: true,
+        packId: pack.id,
+        bytesDownloaded: combinedBytes,
         sha256Verified: true
       };
     }

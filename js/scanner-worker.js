@@ -91,15 +91,354 @@
     return workerGlobal.ZXingWASM;
   }
 
+  function parseOcrDictText(dictText) {
+    const rawLines = String(dictText || '').split(/\r?\n/);
+    const chars = [''];
+    for (let i = 0; i < rawLines.length; i++) {
+      const ch = rawLines[i].replace(/\r/g, '');
+      if (ch.length > 0) chars.push(ch);
+    }
+    chars.push(' ');
+    return chars;
+  }
+
+  function roundToMultiple32(val, minVal, maxVal) {
+    const clamped = Math.max(minVal, Math.min(maxVal, val));
+    return Math.max(32, Math.round(clamped / 32) * 32);
+  }
+
+  function bilinearSampleRgb(rgbaPixels, srcW, srcH, srcX, srcY) {
+    const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(srcX)));
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(srcY)));
+    const x1 = Math.min(srcW - 1, x0 + 1);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const fx = srcX - x0;
+    const fy = srcY - y0;
+    const w00 = (1 - fx) * (1 - fy);
+    const w10 = fx * (1 - fy);
+    const w01 = (1 - fx) * fy;
+    const w11 = fx * fy;
+    const i00 = (y0 * srcW + x0) * 4;
+    const i10 = (y0 * srcW + x1) * 4;
+    const i01 = (y1 * srcW + x0) * 4;
+    const i11 = (y1 * srcW + x1) * 4;
+    return [
+      rgbaPixels[i00] * w00 + rgbaPixels[i10] * w10 + rgbaPixels[i01] * w01 + rgbaPixels[i11] * w11,
+      rgbaPixels[i00 + 1] * w00 + rgbaPixels[i10 + 1] * w10 + rgbaPixels[i01 + 1] * w01 + rgbaPixels[i11 + 1] * w11,
+      rgbaPixels[i00 + 2] * w00 + rgbaPixels[i10 + 2] * w10 + rgbaPixels[i01 + 2] * w01 + rgbaPixels[i11 + 2] * w11
+    ];
+  }
+
+  function preprocessDetStrip(rgbaPixels, srcW, srcH, maxSide) {
+    const limit = maxSide || 480;
+    const scale = Math.min(1, limit / Math.max(srcW, srcH));
+    const dstW = roundToMultiple32(srcW * scale, 32, limit);
+    const dstH = roundToMultiple32(srcH * scale, 32, limit);
+    const plane = dstW * dstH;
+    const out = new Float32Array(3 * plane);
+    const scaleX = srcW / dstW;
+    const scaleY = srcH / dstH;
+    const inv255 = 1 / 255;
+
+    for (let y = 0; y < dstH; y++) {
+      const sy = Math.min(srcH - 1, (y + 0.5) * scaleY - 0.5);
+      for (let x = 0; x < dstW; x++) {
+        const sx = Math.min(srcW - 1, (x + 0.5) * scaleX - 0.5);
+        const rgb = bilinearSampleRgb(rgbaPixels, srcW, srcH, Math.max(0, sx), Math.max(0, sy));
+        const idx = y * dstW + x;
+        // PaddleOCR det uses BGR channel order + ImageNet normalization
+        out[idx] = (rgb[2] * inv255 - 0.485) / 0.229;
+        out[plane + idx] = (rgb[1] * inv255 - 0.456) / 0.224;
+        out[2 * plane + idx] = (rgb[0] * inv255 - 0.406) / 0.225;
+      }
+    }
+
+    return {
+      data: out,
+      dims: [1, 3, dstH, dstW],
+      dstW: dstW,
+      dstH: dstH,
+      scaleX: scaleX,
+      scaleY: scaleY
+    };
+  }
+
+  function extractDetBoxes(probMap, dstW, dstH, scaleX, scaleY, srcW, srcH, opts) {
+    const cfg = opts || {};
+    const thresh = cfg.thresh !== undefined ? cfg.thresh : 0.3;
+    const boxThresh = cfg.boxThresh !== undefined ? cfg.boxThresh : 0.5;
+    const unclipRatio = cfg.unclipRatio !== undefined ? cfg.unclipRatio : 1.5;
+    const maxBoxes = cfg.maxBoxes || 8;
+
+    const total = dstW * dstH;
+    if (!probMap || probMap.length < total) return [];
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    const boxes = [];
+
+    for (let i = 0; i < total; i++) {
+      if (visited[i] || probMap[i] < thresh) continue;
+      visited[i] = 1;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = i;
+
+      let minX = dstW;
+      let minY = dstH;
+      let maxX = 0;
+      let maxY = 0;
+      let sumProb = 0;
+      let count = 0;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % dstW;
+        const cy = (cur - cx) / dstW;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        sumProb += probMap[cur];
+        count++;
+
+        if (cx > 0 && !visited[cur - 1] && probMap[cur - 1] >= thresh) {
+          visited[cur - 1] = 1;
+          queue[tail++] = cur - 1;
+        }
+        if (cx + 1 < dstW && !visited[cur + 1] && probMap[cur + 1] >= thresh) {
+          visited[cur + 1] = 1;
+          queue[tail++] = cur + 1;
+        }
+        if (cy > 0 && !visited[cur - dstW] && probMap[cur - dstW] >= thresh) {
+          visited[cur - dstW] = 1;
+          queue[tail++] = cur - dstW;
+        }
+        if (cy + 1 < dstH && !visited[cur + dstW] && probMap[cur + dstW] >= thresh) {
+          visited[cur + dstW] = 1;
+          queue[tail++] = cur + dstW;
+        }
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const meanProb = sumProb / count;
+      if (bw < 3 || bh < 3 || meanProb < boxThresh) continue;
+
+      const padY = Math.max(2, Math.round((bw * bh * unclipRatio) / (2 * (bw + bh))));
+      const padX = Math.max(padY, Math.round(bh * 0.35));
+      const x1 = Math.max(0, Math.floor((minX - padX) * scaleX));
+      const y1 = Math.max(0, Math.floor((minY - padY) * scaleY));
+      const x2 = Math.min(srcW, Math.ceil((maxX + 1 + padX) * scaleX));
+      const y2 = Math.min(srcH, Math.ceil((maxY + 1 + padY) * scaleY));
+      const w = x2 - x1;
+      const h = y2 - y1;
+      if (w < 8 || h < 8) continue;
+
+      boxes.push({ x: x1, y: y1, w: w, h: h, score: Number(meanProb.toFixed(4)) });
+    }
+
+    boxes.sort(function (a, b) {
+      const cyDiff = (a.y + a.h / 2) - (b.y + b.h / 2);
+      return Math.abs(cyDiff) > Math.max(a.h, b.h) * 0.5 ? cyDiff : (a.x - b.x);
+    });
+    return boxes.slice(0, maxBoxes);
+  }
+
+  function preprocessRecCrop(rgbaPixels, srcW, srcH, box, targetH, maxW) {
+    const tH = targetH || 48;
+    const mW = maxW || 320;
+    const bx = Math.max(0, Math.min(srcW - 1, Math.floor(box.x)));
+    const by = Math.max(0, Math.min(srcH - 1, Math.floor(box.y)));
+    const bw = Math.max(1, Math.min(srcW - bx, Math.round(box.w)));
+    const bh = Math.max(1, Math.min(srcH - by, Math.round(box.h)));
+
+    const dstW = Math.min(mW, Math.max(8, Math.round(tH * (bw / bh))));
+    const plane = dstW * tH;
+    const out = new Float32Array(3 * plane);
+    const scaleX = bw / dstW;
+    const scaleY = bh / tH;
+    const inv255 = 1 / 255;
+
+    for (let y = 0; y < tH; y++) {
+      const sy = by + Math.min(bh - 1, Math.max(0, (y + 0.5) * scaleY - 0.5));
+      for (let x = 0; x < dstW; x++) {
+        const sx = bx + Math.min(bw - 1, Math.max(0, (x + 0.5) * scaleX - 0.5));
+        const rgb = bilinearSampleRgb(rgbaPixels, srcW, srcH, sx, sy);
+        const idx = y * dstW + x;
+        out[idx] = (rgb[2] * inv255 - 0.5) * 2;
+        out[plane + idx] = (rgb[1] * inv255 - 0.5) * 2;
+        out[2 * plane + idx] = (rgb[0] * inv255 - 0.5) * 2;
+      }
+    }
+
+    return {
+      data: out,
+      dims: [1, 3, tH, dstW]
+    };
+  }
+
+  function decodeCtcLogits(logits, seqLen, numClasses, charset) {
+    if (!logits || seqLen <= 0 || numClasses <= 1) {
+      return { text: '', score: 0 };
+    }
+    const chars = [];
+    let prevIdx = 0;
+    let sumProb = 0;
+    let hits = 0;
+
+    for (let t = 0; t < seqLen; t++) {
+      const offset = t * numClasses;
+      let bestIdx = 0;
+      let bestVal = logits[offset];
+      for (let c = 1; c < numClasses; c++) {
+        const v = logits[offset + c];
+        if (v > bestVal) {
+          bestVal = v;
+          bestIdx = c;
+        }
+      }
+      if (bestIdx !== 0 && bestIdx !== prevIdx) {
+        const ch = charset && charset[bestIdx] !== undefined ? charset[bestIdx] : '';
+        if (ch) {
+          chars.push(ch);
+          sumProb += bestVal;
+          hits++;
+        }
+      }
+      prevIdx = bestIdx;
+    }
+
+    return {
+      text: chars.join('').trim(),
+      score: hits > 0 ? Number((sumProb / hits).toFixed(4)) : 0
+    };
+  }
+
+  function disposeTensor(tensor) {
+    if (tensor && typeof tensor.dispose === 'function') {
+      try { tensor.dispose(); } catch (e) {}
+    }
+  }
+
+  function defaultLoadOrtFromBytes(jsBytes, wasmBytes) {
+    if (!workerGlobal || typeof workerGlobal.importScripts !== 'function' || typeof Blob !== 'function' || !URL || typeof URL.createObjectURL !== 'function') {
+      throw new Error('Web Worker importScripts/Blob unavailable for onnxruntime-web');
+    }
+    const jsBlobUrl = URL.createObjectURL(new Blob([jsBytes], { type: 'application/javascript' }));
+    try {
+      workerGlobal.importScripts(jsBlobUrl);
+    } finally {
+      try { URL.revokeObjectURL(jsBlobUrl); } catch (e) {}
+    }
+    if (!workerGlobal.ort || !workerGlobal.ort.InferenceSession || !workerGlobal.ort.Tensor) {
+      throw new Error('onnxruntime-web failed to register inside worker');
+    }
+    const wasmBlobUrl = URL.createObjectURL(new Blob([wasmBytes], { type: 'application/wasm' }));
+    const ortObj = workerGlobal.ort;
+    ortObj.env.wasm.numThreads = 1;
+    ortObj.env.wasm.simd = true;
+    ortObj.env.wasm.proxy = false;
+    ortObj.env.wasm.wasmPaths = {
+      'ort-wasm-simd.wasm': wasmBlobUrl,
+      'ort-wasm.wasm': wasmBlobUrl
+    };
+    return {
+      ort: ortObj,
+      revoke: function () {
+        try { URL.revokeObjectURL(wasmBlobUrl); } catch (e) {}
+      }
+    };
+  }
+
   function createScannerWorkerCore(coreOpts) {
     const opts = coreOpts || {};
     const loadZxingFromBytes =
       typeof opts.loadZxingFromBytes === 'function' ? opts.loadZxingFromBytes : defaultLoadZxingFromBytes;
+    const loadOrtFromBytes =
+      typeof opts.loadOrtFromBytes === 'function' ? opts.loadOrtFromBytes : defaultLoadOrtFromBytes;
     let wasmInstance = null;
     let zxingApi = null;
     let barcodeEngine = 'manual-only';
+    let ortRuntime = null;
+    let ortRevokeFn = null;
+    let detSession = null;
+    let recSession = null;
+    let ocrCharset = null;
+    let ocrEngine = 'none';
+    let ocrReady = false;
     let ready = false;
     let framesProcessed = 0;
+
+    async function releaseOcrState() {
+      if (detSession && typeof detSession.release === 'function') {
+        try { await detSession.release(); } catch (e) {}
+      }
+      if (recSession && typeof recSession.release === 'function') {
+        try { await recSession.release(); } catch (e) {}
+      }
+      if (typeof ortRevokeFn === 'function') {
+        ortRevokeFn();
+      }
+      detSession = null;
+      recSession = null;
+      ocrCharset = null;
+      ortRevokeFn = null;
+      ortRuntime = null;
+      ocrEngine = 'none';
+      ocrReady = false;
+    }
+
+    async function runOcrOnFrame(px, width, height) {
+      const prep = preprocessDetStrip(px, width, height, 480);
+      const detInName = detSession.inputNames[0];
+      const detOutName = detSession.outputNames[0];
+      const detTensor = new ortRuntime.Tensor('float32', prep.data, prep.dims);
+      let detOutputs = null;
+      let boxes = [];
+
+      try {
+        detOutputs = await detSession.run({ [detInName]: detTensor });
+        const probTensor = detOutputs[detOutName];
+        if (probTensor && probTensor.data) {
+          boxes = extractDetBoxes(probTensor.data, prep.dstW, prep.dstH, prep.scaleX, prep.scaleY, width, height);
+        }
+      } finally {
+        disposeTensor(detTensor);
+        if (detOutputs) {
+          Object.keys(detOutputs).forEach(function (k) { disposeTensor(detOutputs[k]); });
+        }
+      }
+
+      const recInName = recSession.inputNames[0];
+      const recOutName = recSession.outputNames[0];
+      const ocrBoxes = [];
+
+      for (let i = 0; i < boxes.length; i++) {
+        const box = boxes[i];
+        const recPrep = preprocessRecCrop(px, width, height, box, 48, 320);
+        const recTensor = new ortRuntime.Tensor('float32', recPrep.data, recPrep.dims);
+        let recOutputs = null;
+        try {
+          recOutputs = await recSession.run({ [recInName]: recTensor });
+          const outTensor = recOutputs[recOutName];
+          if (outTensor && outTensor.data) {
+            const seqLen = outTensor.dims[1];
+            const numClasses = outTensor.dims[2];
+            const decoded = decodeCtcLogits(outTensor.data, seqLen, numClasses, ocrCharset);
+            if (decoded.text) {
+              ocrBoxes.push({ text: decoded.text, score: decoded.score, box: box });
+            }
+          }
+        } finally {
+          disposeTensor(recTensor);
+          if (recOutputs) {
+            Object.keys(recOutputs).forEach(function (k) { disposeTensor(recOutputs[k]); });
+          }
+        }
+      }
+
+      return ocrBoxes;
+    }
 
     async function handleMessage(msg) {
       const data = msg && typeof msg === 'object' ? msg : {};
@@ -159,22 +498,74 @@
         };
       }
 
+      if (data.type === 'init-ocr') {
+        if (!ready) {
+          return { type: 'error', error: 'Scanner worker not initialized before init-ocr' };
+        }
+        const ortJs = toUint8Copy(data.ortJsBytes);
+        const ortWasm = toUint8Copy(data.ortWasmBytes);
+        const detBytes = toUint8Copy(data.detModelBytes);
+        const recBytes = toUint8Copy(data.recModelBytes);
+        if (!ortJs || !ortWasm || !detBytes || !recBytes || typeof data.dictText !== 'string') {
+          return { type: 'error', error: 'Missing required PP-OCRv4 or ONNX Runtime bytes' };
+        }
+        try {
+          await releaseOcrState();
+          const loadedOrt = await loadOrtFromBytes(ortJs, ortWasm);
+          const ortObj = loadedOrt && loadedOrt.ort ? loadedOrt.ort : loadedOrt;
+          if (!ortObj || !ortObj.InferenceSession || typeof ortObj.InferenceSession.create !== 'function') {
+            throw new Error('Invalid ONNX Runtime exports');
+          }
+          ortRuntime = ortObj;
+          ortRevokeFn = loadedOrt && typeof loadedOrt.revoke === 'function' ? loadedOrt.revoke : null;
+          detSession = await ortObj.InferenceSession.create(detBytes, { executionProviders: ['wasm'] });
+          recSession = await ortObj.InferenceSession.create(recBytes, { executionProviders: ['wasm'] });
+          ocrCharset = parseOcrDictText(data.dictText);
+          ocrEngine = 'ppocr-v4-onnx';
+          ocrReady = true;
+          return {
+            type: 'ocr-ready',
+            ocrEngine: ocrEngine,
+            provider: 'wasm',
+            dictSize: ocrCharset.length
+          };
+        } catch (ocrErr) {
+          await releaseOcrState();
+          return {
+            type: 'error',
+            error: 'Failed to initialize catno-ocr: ' + (ocrErr && ocrErr.message ? ocrErr.message : String(ocrErr))
+          };
+        }
+      }
+
       if (data.type === 'frame') {
         if (!ready) {
           return { type: 'error', error: 'Scanner worker not initialized' };
         }
         framesProcessed++;
         const luma = computeMeanLuma(data);
+        const mode = data.mode === 'spine' ? 'spine' : 'barcode';
         const matches = [];
+        let ocrBoxes = [];
 
-        if (
-          barcodeEngine === 'zxing-wasm' &&
-          zxingApi &&
-          typeof zxingApi.readBarcodes === 'function' &&
+        const hasValidPixels =
           data.pixels &&
           data.width > 0 &&
           data.height > 0 &&
-          data.pixels.length >= data.width * data.height * 4
+          data.pixels.length >= data.width * data.height * 4;
+
+        if (mode === 'spine') {
+          if (ocrReady && detSession && recSession && hasValidPixels) {
+            const px = data.pixels instanceof Uint8ClampedArray
+              ? data.pixels
+              : new Uint8ClampedArray(data.pixels.buffer, data.pixels.byteOffset || 0, data.pixels.byteLength || data.pixels.length);
+            ocrBoxes = await runOcrOnFrame(px, data.width, data.height);
+          }
+        } else if (
+          barcodeEngine === 'zxing-wasm' &&
+          zxingApi &&
+          typeof zxingApi.readBarcodes === 'function' &&
+          hasValidPixels
         ) {
           const px =
             data.pixels instanceof Uint8ClampedArray
@@ -206,12 +597,16 @@
           framesProcessed: framesProcessed,
           luma: Math.round(luma),
           hint: classifyFrameHint(luma),
+          mode: mode,
           barcodeEngine: barcodeEngine,
-          matches: matches
+          ocrEngine: ocrEngine,
+          matches: matches,
+          ocrBoxes: ocrBoxes
         };
       }
 
       if (data.type === 'shutdown') {
+        await releaseOcrState();
         if (zxingApi && typeof zxingApi.purgeZXingModule === 'function') {
           try { zxingApi.purgeZXingModule(); } catch (e) {}
         }
@@ -229,8 +624,10 @@
     return {
       handleMessage: handleMessage,
       isReady: function () { return ready; },
+      isOcrReady: function () { return ocrReady; },
       getFramesProcessed: function () { return framesProcessed; },
-      getBarcodeEngine: function () { return barcodeEngine; }
+      getBarcodeEngine: function () { return barcodeEngine; },
+      getOcrEngine: function () { return ocrEngine; }
     };
   }
 
@@ -261,7 +658,12 @@
       createScannerWorkerCore: createScannerWorkerCore,
       computeMeanLuma: computeMeanLuma,
       classifyFrameHint: classifyFrameHint,
-      normalizeDecodedBarcode: normalizeDecodedBarcode
+      normalizeDecodedBarcode: normalizeDecodedBarcode,
+      parseOcrDictText: parseOcrDictText,
+      preprocessDetStrip: preprocessDetStrip,
+      extractDetBoxes: extractDetBoxes,
+      preprocessRecCrop: preprocessRecCrop,
+      decodeCtcLogits: decodeCtcLogits
     };
   }
 })(typeof self !== 'undefined' ? self : typeof globalThis !== 'undefined' ? globalThis : null);

@@ -1,11 +1,12 @@
 # Phase 3 Design: Opt-In In-Browser Camera Scanner Engine (WASM)
 
 > [!IMPORTANT]
-> **Status: Phase 3a & Phase 3b Tier 1 Completed; Phase 3b Tier 2 & Phase 3c Planned (Not Yet Implemented)**
+> **Status: Phase 3a & Phase 3b (Tier 1 Barcode + Tier 2 Spine CatNo OCR) Completed; Phase 3c Planned (Not Yet Implemented)**
 > Phase 3 adds a continuous live-viewfinder scanner prioritizing **rapid at-home cataloging** into the Owned Collection while supporting **occasional quick in-shop Hunt/Owned lookups**. Normal page loads download **0 bytes** of scanner or WASM code until explicitly confirmed by the user.
 > - **Completed (Phase 3a):** Zero-cost lazy UI (`js/scanner-ui.js`, `css/scanner.css`), manifest + SHA-256 Cache Storage pack manager + 1-click Wipe (`js/scanner-manager.js`), single-threaded WASM Web Worker lifecycle + luminance telemetry (`js/scanner-worker.js`), local manual code fallback, and GitHub Releases → GitHub Actions (`.github/workflows/deploy-pages.yml`) → GitHub Pages asset hosting.
-> - **Completed (Phase 3b Tier 1):** Live continuous EAN-13/JAN-13/EAN-8/UPC-A barcode decoding via zero-download native `BarcodeDetector` on supported browsers or pinned `zxing-wasm@3.1.8` single-threaded WASM pack (`barcode-wasm` on `scanner-assets-v2`), GS1 check-digit validation (`js/scanner-decoders.js`), 2s per-code cooldown + audio/haptic feedback, online MusicBrainz/iTunes HUD enrichment, 1-click Hunt `Mark Acquired`, and rapid Batch Queue Tray committing in one IndexedDB + `/api/collection/batch` push.
-> - **Planned (Phase 3b Tier 2 & Phase 3c):** Stage 3b Tier 2 spine CatNo OCR (`catno-ocr`) and Stage 3c optional front-cover embedding matcher (`cover-embed`) remain planned and are not yet implemented.
+> - **Completed (Phase 3b Tier 1):** Live continuous EAN-13/JAN-13/EAN-8/UPC-A barcode decoding via zero-download native `BarcodeDetector` on supported browsers or pinned `zxing-wasm@3.1.8` single-threaded WASM pack (`barcode-wasm` on `scanner-assets-v3`), GS1 check-digit validation (`js/scanner-decoders.js`), 2s per-code cooldown + audio/haptic feedback, online MusicBrainz/iTunes HUD enrichment, 1-click Hunt `Mark Acquired`, and rapid Batch Queue Tray committing in one IndexedDB + `/api/collection/batch` push.
+> - **Completed (Phase 3b Tier 2):** On-demand Spine Catalog Number OCR (`onnx-runtime` `onnxruntime-web@1.18.0` single-threaded SIMD + `catno-ocr` PP-OCRv4 detector/recognizer/dict on `scanner-assets-v3`), explicit **`Barcode | Spine`** mode toggle with Horizontal (`↔`) / Vertical (`↕` auto-flip `-90°`/`+90°`) tight strip reticle, multi-format catalog extraction (standard/suffixed JP, 2-line stacked JP, Western spaced/hyphenated, indie/doujin), 1-frame local Hunt/Owned hit or 2-frame consensus for unknown codes, and Spotlight-only HUD lookup + manual input pre-fill (never auto-enqueues into the Batch Queue).
+> - **Planned (Phase 3c):** Stage 3c optional front-cover embedding matcher (`cover-embed`) remains planned and is not yet implemented.
 
 ---
 
@@ -36,8 +37,9 @@ The scanner reads a small versioned manifest (`/scanner-assets/v1/manifest.json`
 
 | Pack ID | Role | Typical Size | Trigger / Required? |
 | --- | --- | --- | --- |
-| `barcode-wasm` | `zxing-wasm` fallback reader for EAN/JAN-13 | ~0.4–0.6 MB | **Skipped completely** when native `BarcodeDetector` supports `ean_13` (Chromium/Android). Needed on Safari/Firefox. |
-| `catno-ocr` | Compact alphanumeric WASM OCR (`A-Z0-9-~`) for spine & back catalog numbers | ~3–5 MB | Optional Stage 3b pack; no 20–40 MB JP dictionary needed. |
+| `barcode-wasm` | `zxing-wasm` fallback reader for EAN/JAN-13 | ~962 KB | **Skipped completely** when native `BarcodeDetector` supports `ean_13` (Chromium/Android). Needed on Safari/Firefox. |
+| `onnx-runtime` | Single-threaded `onnxruntime-web@1.18.0` WASM SIMD runtime | ~10.2 MB | Shared runtime dependency for `catno-ocr` (and future Stage 3c `cover-embed`). |
+| `catno-ocr` | PP-OCRv4 neural text detector & `en` alphanumeric recognizer (`dependsOn: ['onnx-runtime']`) | ~11.8 MB (~22.1 MB combined) | On-demand Stage 3b Tier 2 pack downloaded when user opts into Spine OCR mode. |
 | `cover-embed` | Optional Stage 3c quantized `int8` vision embedding model (`onnxruntime-web`) | ~10–20 MB | Optional Stage 3c closed-set front-cover matcher. |
 
 Each pack entry in `manifest.json` pins exact file paths, `bytes` (for honest pre-download prompts), `version`, and lowercase hex `sha256` digests.
@@ -118,15 +120,16 @@ flowchart LR
 - **Viewfinder Overlay:** Guide reticle tailored to barcodes/spines (horizontal guide band + optional full-square guide for Stage 3c), live status pill, online/offline indicator, and explicit permission-denied / no-camera manual-entry fallback.
 - **Engine Manager UI:** Shows pack sizes, download/ready/error status, SHA-256 verification status, offline cache footprint, **Pre-Download All**, and **Wipe Scanner Engine & Cache**.
 
-### 4.2 Stage 3b — Tier 1 (Barcode ✅) + Tier 2 (Catalog Number OCR *Planned*)
+### 4.2 Stage 3b — Tier 1 (Barcode ✅) + Tier 2 (Catalog Number OCR ✅)
 - **Tier 1 — Barcode / JAN-13 *(Completed)*:**
-  - Feature-detects `window.BarcodeDetector` (`BarcodeDetector.getSupportedFormats()` containing `'ean_13'`). When supported natively, skips downloading `barcode-wasm` (`0 MB` barcode download); otherwise fetches and SHA-256 verifies `barcode-wasm` (`zxing-wasm@3.1.8` single-threaded WASM pack from `scanner-assets-v2`) via `downloadRequiredPacks`.
+  - Feature-detects `window.BarcodeDetector` (`BarcodeDetector.getSupportedFormats()` containing `'ean_13'`). When supported natively, skips downloading `barcode-wasm` (`0 MB` barcode download); otherwise fetches and SHA-256 verifies `barcode-wasm` (`zxing-wasm@3.1.8` single-threaded WASM pack from `scanner-assets-v3`) via `downloadRequiredPacks`.
   - Validates GS1 modulo-10 check digits and normalizes `JAN-13` (`45`/`49` prefixes), `EAN-13`, `UPC-A`, and `EAN-8` codes (`js/scanner-decoders.js` + `js/scanner-worker.js`).
   - Matches locally against `owned_releases.barcode` + active Hunt `items[].barcode` (plus 1-click Hunt `Mark Acquired`), and enriches unknown scans online via MusicBrainz `barcode:<ean>` (`+ inc=recordings`) & iTunes lookup (`lookupReleaseOnline`) directly in the scanner HUD.
-- **Tier 2 — Spine / Back Catalog Number OCR *(Planned)*:**
-  - Japanese CDs almost universally print `PREFIX-DIGITS` (`LACM-24156`, `SRCL-13050`, `CPCA-1043~4`) on spines and back inserts — essential when Book-Off/Suruga-ya price stickers obscure the barcode or when MusicBrainz lacks `barcode` metadata.
-  - Restrict the OCR recognizer strictly to `[A-Z0-9-~]` with high-contrast ROI preprocessing and extract matches via `/\b([A-Z]{2,6}-\d{3,6}(?:[~～〜]\d+)?)\b/` (aligning with `SHEET_CAT_CODE_REGEX` in [`worker/index.js`](../../worker/index.js)), normalizing fullwidth tildes and resolving base-disc prefixes.
-  - Match locally against normalized `regCatNo`, `mbEditions[].catno`, and `owned_releases.catNo`, then fall back online to MusicBrainz `catno:` + iTunes lookup.
+- **Tier 2 — Spine / Back Catalog Number OCR *(Completed)*:**
+  - Switches explicitly via the **`Barcode | Spine`** viewfinder toggle with a tight strip reticle and Horizontal (`↔`) / Vertical (`↕` auto-flip `-90°`/`+90°` after 2 empty vertical frames) orientation toggle.
+  - Downloads and SHA-256 verifies `onnx-runtime` (`onnxruntime-web@1.18.0`, single-threaded `ort-wasm-simd.wasm`) + `catno-ocr` (PP-OCRv4 `ch_PP-OCRv4_det_infer.onnx` + `en_PP-OCRv4_rec_infer.onnx` + `en_dict.txt`, `dependsOn: ['onnx-runtime']`) on demand via an explicit opt-in overlay, disposing tensors via `try/finally` and calling `session.release()` on shutdown.
+  - Supports Japanese (`LACM-24156`, `CPCA-1043~4`, `AKCY-58074/B`), 2-line stacked JP (`SRCL` over `13050`), Western spaced/hyphenated (`CDP 7 46447 2`, `07599-24200-2`, `479 456-2`), and doujin/indie (`M3-2024`, `STCD0012`) codes via slot-aware OCR repair and boilerplate filtering (`extractSpineCatalogCandidates`).
+  - Uses 1-frame immediate matching when the code matches local `regCatNo`, `mbEditions[].catno`, or `owned_releases.catNo`, and 2-frame consensus (`createSpineConsensusBuffer`) before resolving online via MusicBrainz `catno:` (with base fallback) & iTunes directly into the **Spotlight HUD** + pre-filling `#scannerManualInput` (**never auto-enqueues into the Batch Queue** even when Batch Mode is On).
 - **Batch Queue UX (At-Home Speed *(Completed)*):**
   - Maintains a **2-second per-code cooldown** so holding a CD steady does not queue duplicates, with optional audio/haptic confirmation.
   - Shows a compact scrolling **Scan Tray** (`N queued · M already owned`) with shared Shop/Date/Category defaults, optional duplicate inclusion toggle, row removal, and 1-click **Add All to Collection** (one `db.putOwnedReleasesBatch` transaction + one `/api/collection/batch` cloud push).

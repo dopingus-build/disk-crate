@@ -27,6 +27,8 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.txt': 'text/plain; charset=utf-8',
+  '.onnx': 'application/octet-stream',
   '.wasm': 'application/wasm'
 };
 
@@ -401,6 +403,41 @@ async function attachExternalRoutes(context, appOrigin, workerBaseUrl, opts = {}
           });
           return;
         }
+        if (reqUrl.pathname === '/ws/2/release/' && queryParam.includes('SRCL-13050')) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              releases: [
+                {
+                  id: '13050000-0000-4000-8000-000000000006',
+                  title: 'Spine OCR Album',
+                  status: 'Official',
+                  country: 'JP',
+                  'artist-credit': [{ name: 'Spine OCR Artist' }],
+                  'label-info': [{ 'catalog-number': 'SRCL-13050' }]
+                }
+              ]
+            })
+          });
+          return;
+        }
+        if (reqUrl.pathname === '/ws/2/release/13050000-0000-4000-8000-000000000006') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Access-Control-Allow-Origin': '*' },
+            body: JSON.stringify({
+              id: '13050000-0000-4000-8000-000000000006',
+              title: 'Spine OCR Album',
+              'artist-credit': [{ name: 'Spine OCR Artist' }],
+              'label-info': [{ 'catalog-number': 'SRCL-13050' }],
+              media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Spine Track One', length: 205000 }] }]
+            })
+          });
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -481,6 +518,7 @@ function installFakeBarcodeCamera(opts) {
   window.__e2eCamTracks = [];
   window.__e2eDenyCamera = false;
   window.__e2eBarcode = null;
+  window.__e2eSpine = null;
   const L_CODES = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
   const G_CODES = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
   const R_CODES = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
@@ -510,6 +548,27 @@ function installFakeBarcodeCamera(opts) {
       if (bits[b] === '1') ctx.fillRect(startX + b * barW, topY, barW, barH);
     }
   }
+  function drawCameraFrame(ctx, barcode, spine, w, h) {
+    if (spine && Array.isArray(spine.lines) && spine.lines.length) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.save();
+      ctx.translate(w / 2, h / 2);
+      if (spine.vertical) ctx.rotate(Math.PI / 2);
+      ctx.fillStyle = '#111111';
+      ctx.font = 'bold 34px Arial, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      const lineGap = 48;
+      const startY = -((spine.lines.length - 1) * lineGap) / 2;
+      spine.lines.forEach((line, idx) => {
+        ctx.fillText(line, 0, startY + idx * lineGap);
+      });
+      ctx.restore();
+      return;
+    }
+    drawEan13OnCanvas(ctx, barcode, w, h);
+  }
   const fakeDevices = {
     async getUserMedia() {
       if (window.__e2eDenyCamera) {
@@ -521,9 +580,9 @@ function installFakeBarcodeCamera(opts) {
       canvas.width = 640;
       canvas.height = 360;
       const ctx = canvas.getContext('2d');
-      drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+      drawCameraFrame(ctx, window.__e2eBarcode, window.__e2eSpine, canvas.width, canvas.height);
       const redrawTimer = setInterval(() => {
-        drawEan13OnCanvas(ctx, window.__e2eBarcode, canvas.width, canvas.height);
+        drawCameraFrame(ctx, window.__e2eBarcode, window.__e2eSpine, canvas.width, canvas.height);
       }, 120);
       const stream = canvas.captureStream(15);
       stream.getTracks().forEach((tr) => {
@@ -1982,10 +2041,65 @@ async function main() {
       await pageD.click('#modeCollectionBtn');
       await pageD.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('4 releases'));
 
+      // Stage 3b Tier 2: Spine OCR E2E — opt-in on-demand ORT + PP-OCRv4, vertical ↕ 2-line stitch SRCL/13050 -> Spotlight HUD only (never Batch Queue)
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      assert.equal(scannerRequestLog.some((p) => p.includes('onnx-runtime') || p.includes('catno-ocr')), false, 'Spine OCR packs must not fetch before Spine opt-in');
+
+      if ((await pageD.textContent('#scannerBatchToggleBtn')) === 'Batch: Off') {
+        await pageD.click('#scannerBatchToggleBtn');
+      }
+      await pageD.waitForSelector('#scannerBatchTray:not(.hidden)');
+      assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All (0)'));
+
+      await pageD.click('#scannerModeSpineBtn');
+      await pageD.waitForSelector('#scannerSpineOptInOverlay:not(.hidden)');
+      const optInTxt = await pageD.textContent('#scannerSpineOptInText');
+      assert.ok(optInTxt.includes('MB') && optInTxt.includes('SHA-256'), `Unexpected Spine opt-in text: ${optInTxt}`);
+      await pageD.waitForSelector('#scannerSpineOrientBtn:not(.hidden)');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↔');
+      assert.equal(scannerRequestLog.some((p) => p.includes('onnx-runtime') || p.includes('catno-ocr')), false, 'Spine packs must wait for explicit download confirmation');
+
+      await pageD.click('#scannerEnableSpineOcrBtn');
+      await pageD.waitForSelector('#scannerSpineOptInOverlay', { state: 'hidden', timeout: 25000 });
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('Spine OCR'), { timeout: 25000 });
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('ort.wasm.min.js')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('ort-wasm-simd.wasm')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('ch_PP-OCRv4_det_infer.onnx')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('en_PP-OCRv4_rec_infer.onnx')), true);
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('en_dict.txt')), true);
+
+      await pageD.evaluate(() => { window.__e2eSpine = { lines: ['SRCL', '13050'], vertical: true }; });
+      await pageD.waitForTimeout(160);
+      await pageD.click('#scannerSpineOrientBtn');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↕');
+
+      await pageD.waitForFunction(() => (document.getElementById('scannerManualInput')?.value || '') === 'SRCL-13050', { timeout: 25000 });
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Spine OCR Album'), { timeout: 10000 });
+      const batchHtmlAfterSpine = await pageD.innerHTML('#scannerBatchList');
+      assert.equal(batchHtmlAfterSpine.includes('SRCL-13050') || batchHtmlAfterSpine.includes('Spine OCR Album'), false, 'Spine scans must never auto-enqueue into Batch Queue');
+      assert.equal(await pageD.isDisabled('#scannerCommitBatchBtn'), true);
+      assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All (0)'));
+
+      await pageD.evaluate(() => { window.__e2eSpine = null; });
+      await pageD.fill('#scannerManualInput', 'CPCA-1004');
+      await pageD.click('#scannerManualSubmitBtn');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Breath of Fire III OST'));
+
+      await pageD.setViewportSize({ width: 375, height: 812 });
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode');
+      await pageD.setViewportSize({ width: 1280, height: 800 });
+
+      await pageD.click('#scannerModeBarcodeBtn');
+      await pageD.waitForSelector('#scannerSpineOrientBtn', { state: 'hidden' });
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+
       // Engine Manager partial pack deletion (barcode-wasm) -> Back to Scanner returns to Gate; then Wipe removes Cache Storage
       await pageD.click('#openScannerBtn');
       await pageD.click('#scannerViewManagerBtn');
       await pageD.waitForSelector('#scannerManagerPanel:not(.hidden)');
+      await pageD.waitForSelector('[data-scanner-del="catno-ocr"]');
       await pageD.click('[data-scanner-del="barcode-wasm"]');
       await pageD.waitForSelector('[data-scanner-dl="barcode-wasm"]');
       await pageD.click('#scannerBackToScanBtn');
@@ -2058,7 +2172,7 @@ async function main() {
       await ctxD2.close();
     }
 
-    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, & Phase 3a/3b Opt-In Barcode Scanner + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
+    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, & Phase 3a/3b Opt-In Barcode Scanner + Spine CatNo OCR + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
   } finally {
     await browser.close();
     fs.rmSync(tmpScannerDir, { recursive: true, force: true });

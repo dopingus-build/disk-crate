@@ -1633,4 +1633,110 @@ describe('Smart Paste Parser & Variant-Aware Track Matcher (js/track-resolver.js
     });
     assert.deepEqual(exhausted503, []);
   });
+
+  it('broadens lookupReleaseCandidates for slash-suffixed JP, spaced/hyphenated Western, doujin catnos, and US iTunes fallback', async () => {
+    const queue = { schedule(fn) { return fn(); } };
+
+    // 1) Slash suffix ("AKCY-58074/B") -> quotes catno:"AKCY-58074/B" then falls back to catno:AKCY-58074
+    const seenSlash = [];
+    const slashRes = await trackResolver.lookupReleaseCandidates('AKCY-58074/B', {
+      queue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org/ws/2/release/?query=')) {
+          seenSlash.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+          if (seenSlash.length === 1) return { ok: true, status: 200, async json() { return { releases: [] }; } };
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { releases: [{ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', title: 'Start!', 'artist-credit': [{ name: 'Rico Sasaki' }] }] };
+            }
+          };
+        }
+        return { ok: false, status: 404 };
+      }
+    });
+    assert.equal(seenSlash[0], 'catno:"AKCY-58074/B"');
+    assert.equal(seenSlash[1], 'catno:AKCY-58074');
+    assert.equal(slashRes.length, 1);
+
+    // 2) Spaced Western ("CDP 7 46447 2") -> quotes catno:"CDP 7 46447 2", compact fallback catno:CDP7464472, then US iTunes fallback
+    const seenWest = [];
+    const itCountries = [];
+    const westRes = await trackResolver.lookupReleaseCandidates('CDP 7 46447 2', {
+      queue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org/ws/2/release/?query=')) {
+          seenWest.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+          return { ok: true, status: 200, async json() { return { releases: [] }; } };
+        }
+        if (s.includes('itunes.apple.com/search')) {
+          const c = s.includes('country=us') ? 'us' : 'jp';
+          itCountries.push(c);
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { results: c === 'us' ? [{ collectionId: 888, collectionName: 'Western Album', artistName: 'Act', artworkUrl100: 'https://img/100x100bb.jpg' }] : [] };
+            }
+          };
+        }
+        return { ok: false, status: 404 };
+      }
+    });
+    assert.equal(seenWest[0], 'catno:"CDP 7 46447 2"');
+    assert.equal(seenWest[1], 'catno:CDP7464472');
+    assert.deepEqual(itCountries, ['jp', 'us']);
+    assert.equal(westRes[0].catNo, 'CDP 7 46447 2');
+
+    // 3) Western numeric ("07599-24200-2") stays catno, never barcode:07599242002; forced codeType handles doujin/valid GS1 digits
+    const seenNum = [];
+    await trackResolver.lookupReleaseCandidates('07599-24200-2', {
+      queue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org/ws/2/release/?query=')) {
+          seenNum.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+        }
+        return { ok: true, status: 200, async json() { return { releases: [] }; } };
+      }
+    });
+    assert.equal(seenNum[0], 'catno:07599-24200-2');
+
+    const seenValidSepBc = [];
+    await trackResolver.lookupReleaseCandidates('4547-36661-139-7', {
+      queue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org')) seenValidSepBc.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+        return { ok: true, status: 200, async json() { return { releases: [] }; } };
+      }
+    });
+    assert.equal(seenValidSepBc[0], 'barcode:4547366611397');
+
+    const seenForced = [];
+    await trackResolver.lookupReleaseCandidates('STCD0012', {
+      queue,
+      codeType: 'catno',
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org')) seenForced.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+        return { ok: false, status: 500 };
+      }
+    });
+    assert.equal(seenForced[0], 'catno:STCD0012');
+
+    const seenM3 = [];
+    await trackResolver.lookupReleaseCandidates('M3-2024', {
+      queue,
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('musicbrainz.org')) seenM3.push(decodeURIComponent(s.split('query=')[1].split('&')[0]));
+        return { ok: false, status: 500 };
+      }
+    });
+    assert.equal(seenM3[0], 'catno:M3-2024');
+  });
 });

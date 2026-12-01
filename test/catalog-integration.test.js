@@ -7540,4 +7540,43 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(await capturedOpts.resolveLocalCover('hunt', 'h-y'), 'https://cov.ex/hunt-seed.jpg');
     assert.equal(capturedOpts.getLocalCoverUrl('hunt', 'h-q'), 'https://cov.ex/quick-seeded.jpg');
   });
+
+  it('matches slash-suffixed and space-collapsed spine catalog numbers in app lookupCodeLocally and forwards lookupOpts', async () => {
+    const dbBacking = {
+      stores: new Map([
+        ['owned_releases', {
+          keyPath: 'id',
+          rows: new Map([
+            ['own-slash', { id: 'own-slash', artist: 'S', title: 'Slash Album', catNo: 'AKCY-58074/B', clientUpdatedAt: 10, deletedAt: null }],
+            ['own-west', { id: 'own-west', artist: 'W', title: 'West Album', catNo: 'CDP 7 46447 2', clientUpdatedAt: 10, deletedAt: null }]
+          ])
+        }]
+      ])
+    };
+    const seenUrls = [];
+    const app = await bootApp({
+      catalogObject: {
+        schemaVersion: 1,
+        meta: { title: 'SpineMatchTest' },
+        items: [{ id: 'h-slash', category: 'Game', artist: 'G', title: 'GT', regCatNo: 'CPCA-1043~4', catalog: 'CPCA-1043~4', kana: 'あ', filing: 'F', price: '¥1' }]
+      },
+      indexedDBImpl: makeLocalIdb(dbBacking),
+      fetchImpl: async (url) => {
+        seenUrls.push(String(url));
+        return new Response(JSON.stringify({ releases: [], results: [] }), { status: 200 });
+      }
+    });
+
+    let capturedOpts = null;
+    app.window.DiskCrate.scannerManager = {};
+    app.window.DiskCrate.scannerDecoders = {};
+    app.window.DiskCrate.scannerUI = { async open(o) { capturedOpts = o; } };
+    await app.clickElement('openScannerBtn');
+
+    assert.equal(capturedOpts.lookupCodeLocally('AKCY-58074').status, 'owned');
+    assert.equal(capturedOpts.lookupCodeLocally('CDP7464472').status, 'owned');
+    assert.equal(capturedOpts.lookupCodeLocally('CPCA-1043').status, 'hunt');
+    await capturedOpts.lookupReleaseOnline('07599-24200-2', { codeType: 'catno' });
+    assert.ok(seenUrls.some((u) => u.includes('catno%3A07599-24200-2')));
+  });
 });

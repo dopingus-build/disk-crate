@@ -967,7 +967,57 @@
     };
   }
 
-  const CATALOG_NUMBER_QUERY_REGEX = /^[A-Z]{2,6}-\d{3,6}(?:[~～〜]\d+)?$/i;
+  const CATALOG_NUMBER_QUERY_REGEX = /^(?:[A-Z]{2,6}-\d{3,6}(?:[~～〜\/][A-Z0-9]{1,4})?|[A-Z]{1,5}\s+\d[\d\s-]{2,14}\d|\d{3,6}[\s-]\d{3,6}(?:[\s-]\d{1,3})?|[A-Z0-9]{1,6}[-/][A-Z0-9]{2,6}|[A-Z]{2,6}\d{3,6})$/i;
+
+  function hasValidGs1CheckDigit(digits) {
+    if (!/^(?:\d{8}|\d{12}|\d{13})$/.test(digits)) return false;
+    let sum = 0;
+    for (let i = digits.length - 2, pos = 0; i >= 0; i--, pos++) {
+      sum += Number(digits[i]) * (pos % 2 === 0 ? 3 : 1);
+    }
+    return digits[digits.length - 1] === String((10 - (sum % 10)) % 10);
+  }
+
+  function isWesternNumericCatalog(query) {
+    return /^\d{4,6}-\d{4,6}-\d{1,2}$/.test(query) || /^\d{3,4}\s+\d{3,4}(?:-\d{1,2})?$/.test(query);
+  }
+
+  function cleanSingleSpineCatalogQuery(raw) {
+    const cleaned = String(raw || '')
+      .normalize('NFKC')
+      .replace(/[～〜]/g, '~')
+      .replace(/[–—−]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toUpperCase();
+    if (!cleaned || PLACEHOLDER_CAT_REGEX.test(cleaned) || /^DIGITAL/i.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
+  }
+
+  function formatMbCatQuery(code) {
+    return /[\s\/]/.test(code) ? 'catno:"' + code + '"' : 'catno:' + code;
+  }
+
+  function buildCatalogMbQueries(normCat) {
+    const out = [];
+    function pushUnique(q) {
+      if (q && out.indexOf(q) === -1) out.push(q);
+    }
+    pushUnique(formatMbCatQuery(normCat));
+    if (normCat.indexOf('/') !== -1) {
+      pushUnique(formatMbCatQuery(normCat.split('/')[0].trim()));
+    }
+    if (normCat.indexOf('~') !== -1) {
+      pushUnique(formatMbCatQuery(normCat.split('~')[0].trim()));
+    }
+    if (normCat.indexOf(' ') !== -1) {
+      const compact = normCat.replace(/\s+/g, '');
+      if (compact && compact !== normCat) pushUnique(formatMbCatQuery(compact));
+    }
+    return out;
+  }
 
   function extractMbCatNos(rel, fallbackRel) {
     const out = [];
@@ -1081,19 +1131,19 @@
     }
 
     const digitsOnly = query.replace(/[\s-]+/g, '');
-    const isBarcode = VALID_BARCODE_REGEX.test(digitsOnly);
-    const isCatNo = !isBarcode && CATALOG_NUMBER_QUERY_REGEX.test(query.replace(/[～〜]/g, '~'));
+    const forcedCat = options && options.codeType === 'catno';
+    const hasSep = /[\s-]/.test(query);
+    const isBarcode = !forcedCat && VALID_BARCODE_REGEX.test(digitsOnly) && (
+      !hasSep || (hasValidGs1CheckDigit(digitsOnly) && !isWesternNumericCatalog(query))
+    );
+    const normCat = cleanSingleSpineCatalogQuery(query);
+    const isCatNo = !isBarcode && Boolean(normCat) && (forcedCat || CATALOG_NUMBER_QUERY_REGEX.test(normCat));
 
     const mbQueries = [];
     if (isBarcode) {
       mbQueries.push('barcode:' + digitsOnly);
     } else if (isCatNo) {
-      const normCat = cleanCatalogCode(query);
-      mbQueries.push('catno:' + normCat);
-      if (normCat.indexOf('~') !== -1) {
-        const base = normCat.split('~')[0].trim();
-        if (base) mbQueries.push('catno:' + base);
-      }
+      buildCatalogMbQueries(normCat).forEach(function (q) { mbQueries.push(q); });
     } else {
       mbQueries.push(query);
     }
@@ -1126,7 +1176,7 @@
           const artistCredit = formatArtistCredit(rel['artist-credit'] || summary['artist-credit']) || 'Unknown Artist';
           const titleStr = String(rel.title || summary.title || '').trim() || 'Untitled Release';
           const catNos = extractMbCatNos(rel, summary);
-          const catNoStr = catNos[0] || (isCatNo ? cleanCatalogCode(query) : '');
+          const catNoStr = catNos[0] || (isCatNo ? normCat : '');
           const barcodeDigits = cleanBarcodeDigits(rel.barcode) || cleanBarcodeDigits(summary.barcode) || (isBarcode ? digitsOnly : '');
           const tempItem = { artist: artistCredit, title: titleStr, regCatNo: catNoStr };
           const tracks = fullRel ? mapMbReleaseToTracks(fullRel, tempItem) : [];
@@ -1152,12 +1202,17 @@
     }
 
     if (candidates.length === 0 && !isBarcode) {
-      try {
-        const searchTerm = isCatNo ? cleanCatalogCode(query) : query;
-        const res = await fetchFn(
-          'https://itunes.apple.com/search?term=' + encodeURIComponent(searchTerm) + '&country=jp&entity=album&limit=' + maxCandidates
-        );
-        if (res.ok) {
+      const itunesCountries = isCatNo && (/\s/.test(normCat) || isWesternNumericCatalog(normCat))
+        ? ['jp', 'us']
+        : ['jp'];
+      const searchTerm = isCatNo ? normCat : query;
+      for (let ci = 0; ci < itunesCountries.length && candidates.length === 0; ci++) {
+        const country = itunesCountries[ci];
+        try {
+          const res = await fetchFn(
+            'https://itunes.apple.com/search?term=' + encodeURIComponent(searchTerm) + '&country=' + country + '&entity=album&limit=' + maxCandidates
+          );
+          if (!res || !res.ok) continue;
           const data = await res.json();
           const results = Array.isArray(data && data.results) ? data.results : [];
           for (let i = 0; i < results.length && candidates.length < maxCandidates; i++) {
@@ -1166,7 +1221,7 @@
             let tracks = [];
             try {
               const lookupRes = await fetchFn(
-                'https://itunes.apple.com/lookup?id=' + encodeURIComponent(String(album.collectionId)) + '&entity=song&country=jp'
+                'https://itunes.apple.com/lookup?id=' + encodeURIComponent(String(album.collectionId)) + '&entity=song&country=' + country
               );
               if (lookupRes.ok) {
                 const lookupData = await lookupRes.json();
@@ -1174,7 +1229,7 @@
               }
             } catch (err) {}
 
-            const itCatNo = isCatNo ? cleanCatalogCode(query) : '';
+            const itCatNo = isCatNo ? normCat : '';
             candidates.push({
               artist: String(album.artistName || 'Unknown Artist').trim(),
               artistJa: CJK_CHAR_REGEX.test(album.artistName || '') ? String(album.artistName).trim() : '',
@@ -1190,8 +1245,8 @@
               coverUrl: album.artworkUrl100 ? String(album.artworkUrl100).replace('100x100bb', '600x600bb') : ''
             });
           }
-        }
-      } catch (err) {}
+        } catch (err) {}
+      }
     }
 
     return candidates;

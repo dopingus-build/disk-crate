@@ -4035,9 +4035,19 @@
     }
 
     function codeListMatchesTarget(codes, targetNormCat) {
+      if (!targetNormCat) return false;
+      const targetBase = targetNormCat.split(/[~/]/)[0].trim();
+      const targetCompact = targetNormCat.replace(/[\s-]+/g, '');
       return codes.some(function (c) {
-        const nc = collectionMod ? collectionMod.normalizeCatNo(c) : String(c || '').trim().toUpperCase();
-        return nc && (nc === targetNormCat || nc.split('~')[0] === targetNormCat);
+        const nc = collectionMod
+          ? collectionMod.normalizeCatNo(c)
+          : String(c || '').trim().toUpperCase();
+        if (!nc) return false;
+        if (nc === targetNormCat || nc.split(/[~/]/)[0].trim() === targetNormCat || nc === targetBase) {
+          return true;
+        }
+        const ncCompact = nc.replace(/[\s-]+/g, '');
+        return targetCompact.length >= 6 && ncCompact === targetCompact;
       });
     }
 
@@ -4481,9 +4491,9 @@
             resolveLocalCover: resolveCoverForScanner,
             lookupCodeLocally: lookupCodeLocally,
             lookupCandidateLocally: lookupCandidateLocally,
-            lookupReleaseOnline: async function (code) {
+            lookupReleaseOnline: async function (code, lookupOpts) {
               if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
-              return trackResolver.lookupReleaseCandidates(code, { maxCandidates: 3 });
+              return trackResolver.lookupReleaseCandidates(code, Object.assign({ maxCandidates: 3 }, lookupOpts || {}));
             },
             onMarkHuntAcquired: function (huntId) {
               if (!huntId) return false;
