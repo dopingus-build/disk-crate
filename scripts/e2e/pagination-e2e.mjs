@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import {
+  attachExternalRoutes,
+  installFakeBarcodeCamera,
+  assertNoHorizontalOverflow
+} from './harness.mjs';
+
+export async function runPaginationE2e(env) {
+  const {
+    browser,
+    appOrigin,
+    workerBaseUrl,
+    appUrlWithSync,
+    db,
+    saBotEmail,
+    sheetBatchUpdates,
+    e2eOwnedSheetWrites,
+    e2eDupOwnedSheetWrites,
+    e2eHuntSheetAppends,
+    dupSheetTabs,
+    dupSheetRows,
+    dupSheetBatchUpdates,
+    e2eDupSheetCsv,
+    scannerRequestLog
+  } = env;
+
+    // ── Device E: Hunt & Collection Numbered Pagination, Per-Page Persistence, Crate Flip Sync, Independent Mode Pages, & Mobile 375px ──
+    const ctxE = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await attachExternalRoutes(ctxE, appOrigin, workerBaseUrl, { authCode: 'code_alice' });
+    const pageE = await ctxE.newPage();
+    const pageEErrors = [];
+    pageE.on('pageerror', (err) => pageEErrors.push(err.message));
+
+    try {
+      await pageE.goto(`${appOrigin}/index.html?catalog=${encodeURIComponent('https://custom.e2e.example/paged-catalog.json')}&syncApi=${encodeURIComponent(workerBaseUrl)}`);
+      await pageE.waitForSelector('#pagerTopBar:not(.hidden)');
+      await pageE.waitForSelector('#pagerBottomBar:not(.hidden)');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '1–30 of 65');
+      assert.equal(await pageE.textContent('#pagerTopPageText'), '1 / 3');
+      assert.equal(await pageE.locator('#albumGrid .cd-card').count(), 30);
+      assert.equal(await pageE.locator('#digitalGrid .cd-card').count(), 2);
+
+      const bottomPagerBox = await pageE.locator('#pagerBottomBar').boundingBox();
+      const digSectionBox = await pageE.locator('#digitalOnlySection').boundingBox();
+      assert.ok(
+        bottomPagerBox && digSectionBox && bottomPagerBox.y + bottomPagerBox.height <= digSectionBox.y,
+        `Expected #digitalOnlySection below #pagerBottomBar (${bottomPagerBox?.y} vs ${digSectionBox?.y})`
+      );
+
+      // Navigate Hunt to Page 2 -> open Crate Flip from Page 2 -> #lbPrevBtn syncs back to Page 1
+      await pageE.click('#pagerBottomBar [data-page="2"]');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '31–60 of 65');
+      const pg2Html = await pageE.innerHTML('#albumGrid');
+      assert.ok(pg2Html.includes('PG-031'));
+      assert.equal(pg2Html.includes('PG-001'), false);
+
+      await pageE.click('#openCrateFlipBtn');
+      await pageE.waitForSelector('#lightboxModal.open');
+      assert.equal(await pageE.textContent('#lbCounter'), '31 / 67');
+      await pageE.click('#lbPrevBtn');
+      assert.equal(await pageE.textContent('#lbCounter'), '30 / 67');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '1–30 of 65');
+      await pageE.click('#closeLightboxBtn');
+      await pageE.waitForSelector('#lightboxModal', { state: 'hidden' });
+
+      // Set Per page -> 20 & advance Hunt to Page 2 (21–40 of 65)
+      await pageE.selectOption('#pageSizeSelect', '20');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '1–20 of 65');
+      assert.equal(await pageE.textContent('#pagerTopPageText'), '1 / 4');
+      await pageE.click('#pagerBottomBar [data-page="2"]');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '21–40 of 65');
+
+      // Switch to Collection & import 45 owned releases -> independent Page 1 -> Page 2
+      await pageE.click('#modeCollectionBtn');
+      await pageE.click('#collectionBackupBtn');
+      await pageE.waitForSelector('#collectionBackupModal.open');
+      const colImportItems = Array.from({ length: 45 }, (_, idx) => {
+        const code = String(idx + 1).padStart(2, '0');
+        return {
+          id: `own-pg-${code}`,
+          artist: `Owned Paged Artist ${code}`,
+          title: `Owned Paged Album ${code}`,
+          category: idx < 25 ? 'Game' : 'Anime',
+          catNo: `OWN-PG-${code}`
+        };
+      });
+      await pageE.fill('#collectionBackupTextarea', JSON.stringify({ schemaVersion: 1, items: colImportItems }));
+      await pageE.click('#importCollectionMergeBtn');
+      await pageE.waitForSelector('#collectionBackupModal', { state: 'hidden' });
+
+      assert.equal(await pageE.textContent('#pagerTopRange'), '1–20 of 45');
+      assert.equal(await pageE.textContent('#pagerTopPageText'), '1 / 3');
+      await pageE.click('#pagerTopNextBtn');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '21–40 of 45');
+      assert.equal(await pageE.textContent('#pagerTopPageText'), '2 / 3');
+
+      // Independent mode pages: switching back to Hunt keeps Page 2 (21–40 of 65), returning to Collection keeps Page 2 (21–40 of 45)
+      await pageE.click('#modeHuntBtn');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '21–40 of 65');
+      await pageE.click('#modeCollectionBtn');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '21–40 of 45');
+
+      // Reload persists Per page = 20 in Collection mode
+      await pageE.reload({ waitUntil: 'domcontentloaded' });
+      await pageE.waitForSelector('#pagerTopBar:not(.hidden)');
+      assert.equal(await pageE.inputValue('#pageSizeSelect'), '20');
+      assert.equal(await pageE.textContent('#pagerTopRange'), '1–20 of 45');
+
+      // Mobile 375px layout checks (Collection & Hunt)
+      await pageE.setViewportSize({ width: 375, height: 812 });
+      await assertNoHorizontalOverflow(pageE, 'Mobile 375px paginated Collection view');
+      await pageE.click('#modeHuntBtn');
+      await pageE.waitForSelector('#pagerBottomBar:not(.hidden)');
+      await assertNoHorizontalOverflow(pageE, 'Mobile 375px paginated Hunt view');
+
+      assert.equal(pageEErrors.length, 0, `Unexpected Device E errors: ${pageEErrors.join('; ')}`);
+    } catch (err) {
+      console.error('Device E debug:', { url: pageE.url(), errors: pageEErrors });
+      throw err;
+    } finally {
+      await ctxE.close();
+    }
+}

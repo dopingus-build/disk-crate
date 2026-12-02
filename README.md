@@ -66,7 +66,8 @@ disk-crate/
 │   ├── build-scanner-assets.mjs   # Zero-dep builder for engine-shell.wasm, manifest.json & release tar.gz
 │   ├── fetch-scanner-assets.mjs   # Pinned SHA-256 downloader/verifier for local dev & Actions Pages deploy
 │   ├── smoke-live.mjs             # Live GitHub Pages + Cloudflare Worker HTTP/CORS/OAuth smoke tests
-│   └── e2e-browser.mjs            # Headless Chromium E2E suite (desktop + mobile 375px + multi-device)
+│   ├── e2e-browser.mjs            # Headless Chromium E2E entrypoint orchestrating scripts/e2e/*.mjs
+│   └── e2e/                       # Modular E2E harness + Hunt, Collection/Sheets, Scanner & Pagination scenarios
 ├── worker/
 │   ├── README.md                  # Worker API reference, deployment runbook, & Pages config
 │   ├── wrangler.toml              # Cloudflare Worker config, limits, & public [vars]
@@ -74,14 +75,25 @@ disk-crate/
 │   ├── index.mjs                  # ESM entrypoint re-exporting worker/index.js
 │   └── index.js                   # Zero-scope GitHub OAuth, JWT auth, D1 API & circuit breaker
 └── test/
+    ├── helpers/                   # Shared VM, scanner, full-stack SQLite & worker test harnesses
     ├── catalog-validation.test.js # Unit tests for validator, storage, cover resolver, & sync
     ├── tracks.test.js             # Unit tests for track schema, IndexedDB wrapper, resolver, & matcher
     ├── collection.test.js         # Unit tests for Owned Collection schema, CRUD, CSV/JSON I/O, sync, & cross-ref
-    ├── scanner.test.js            # Unit tests for Stage 3a manifest, SHA-256 verification, Cache Storage, Worker & Wipe
-    ├── catalog-integration.test.js # Integration tests for index.html, presets, tracks, scanner gate, UI & cloud sync
-    ├── cloud-sync-system.test.js  # Full-stack system tests (Frontend VM <-> HTTP Worker <-> SQLite)
-    ├── worker-sync.test.js        # Worker unit tests (JWT, CORS, OAuth, rate limits, pause guard)
-    └── worker-integration.test.js # End-to-end HTTP + node:sqlite Worker integration tests
+    ├── scanner-core.test.js       # Unit tests for Stage 3a manifest, SHA-256 verification, Cache Storage, Worker & Wipe
+    ├── scanner-barcode.test.js    # Unit tests for Phase 3b barcode decoders, cooldown, batch queue & ZXing worker
+    ├── scanner-spine-ocr.test.js  # Unit tests for Stage 3b Tier 2 spine catalog OCR & ONNX worker decoding
+    ├── scanner-cover.test.js      # Unit tests for Phase 3c MobileCLIP cover matcher, Google Lens fallback & v4 pack
+    ├── catalog-core-integration.test.js              # Integration tests: HTML entrypoint, presets, filters, covers & lightbox
+    ├── catalog-sync-sheets-integration.test.js       # Integration tests: GitHub cloud sync, Google Sheets & overlays
+    ├── catalog-tracks-collection-integration.test.js # Integration tests: Track lists, Owned collection & pagination
+    ├── catalog-edge-coverage-integration.test.js     # Integration tests: degraded VM boot & frontend error recovery sweeps
+    ├── catalog-scanner-integration.test.js           # Integration tests: Phase 3a/3b/3c scanner UI & IDB callbacks
+    ├── cloud-sync-hunt-system.test.js                # Full-stack system tests: Hunt sync, Sheets write-back, /api/share & covers
+    ├── cloud-sync-collection-system.test.js          # Full-stack system tests: Owned sync, LWW, Owned Sheets & scanner isolation
+    ├── worker-sync.test.js                           # Worker unit tests: OAuth, JWT, CORS, /api/state & rate limits
+    ├── worker-sheets-share.test.js                   # Worker unit tests: /api/share, RS256 Sheets write-back & /api/collection*
+    ├── worker-collection-sheets-edge.test.js         # Worker unit tests: branch sweeps, Hunt append & Owned 2nd-tab sync
+    └── worker-integration.test.js                    # End-to-end HTTP + node:sqlite Worker integration tests
 ```
 
 ## Optional Cloud Sync (Cloudflare Worker + D1)
