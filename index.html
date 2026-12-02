@@ -173,8 +173,39 @@
       <span id="visibleCountTextAlt" class="count-mono"></span>
     </div>
 
+    <!-- Top Compact Pagination Bar -->
+    <nav id="pagerTopBar" class="pager-bar pager-bar-top hidden" aria-label="Pagination top">
+      <div class="pager-summary">
+        <span id="pagerTopRange" class="count-mono"></span>
+      </div>
+      <div class="pager-controls">
+        <label class="pager-size-label" for="pageSizeSelect">
+          <span>Per page</span>
+          <select id="pageSizeSelect" class="drawer-select pager-size-select" aria-label="Items per page">
+            <option value="20">20</option>
+            <option value="30" selected>30</option>
+            <option value="60">60</option>
+            <option value="120">120</option>
+            <option value="all">All</option>
+          </select>
+        </label>
+        <div id="pagerTopNav" class="pager-nav-group">
+          <button id="pagerTopPrevBtn" type="button" class="btn pager-btn" data-action="page-prev" aria-label="Previous page">&lsaquo; Prev</button>
+          <span id="pagerTopPageText" class="pager-page-pill">1 / 1</span>
+          <button id="pagerTopNextBtn" type="button" class="btn pager-btn" data-action="page-next" aria-label="Next page">Next &rsaquo;</button>
+        </div>
+      </div>
+    </nav>
+
     <!-- Physical CD Grid / 1-Column Container -->
     <div id="albumGrid" class="cd-grid"></div>
+
+    <!-- Bottom Numbered Pagination Bar -->
+    <nav id="pagerBottomBar" class="pager-bar pager-bar-bottom hidden" aria-label="Pagination bottom">
+      <button id="pagerBottomPrevBtn" type="button" class="btn pager-btn" data-action="page-prev" aria-label="Previous page">&lsaquo; Prev</button>
+      <div id="pagerBottomNumbers" class="pager-numbers"></div>
+      <button id="pagerBottomNextBtn" type="button" class="btn pager-btn" data-action="page-next" aria-label="Next page">Next &rsaquo;</button>
+    </nav>
 
     <!-- Dedicated Digital-Only Section -->
     <section id="digitalOnlySection" class="digital-section">

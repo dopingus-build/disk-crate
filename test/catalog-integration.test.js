@@ -802,8 +802,12 @@ describe('Catalog Loader screen, dynamic presets, local file picker, and share l
 
     const physicalCards = app.elements.get('albumGrid').innerHTML.match(/<article class="cd-card/g) || [];
     const digitalCards = app.elements.get('digitalGrid').innerHTML.match(/<article class="cd-card/g) || [];
-    assert.equal(physicalCards.length, expectedPhysical);
+    assert.equal(physicalCards.length, Math.min(30, expectedPhysical));
     assert.equal(digitalCards.length, expectedDigital);
+    if (expectedPhysical > 30) {
+      assert.equal(app.elements.get('pagerTopRange').textContent, '1–30 of ' + expectedPhysical);
+      assert.equal(app.elements.get('pagerBottomBar').classList.contains('hidden'), false);
+    }
   });
 
   it('converts pasted GitHub blob URL, syncs ?catalog=, and copies share link via #copyShareLinkBtn', async () => {
@@ -7578,5 +7582,376 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     assert.equal(capturedOpts.lookupCodeLocally('CPCA-1043').status, 'hunt');
     await capturedOpts.lookupReleaseOnline('07599-24200-2', { codeType: 'catno' });
     assert.ok(seenUrls.some((u) => u.includes('catno%3A07599-24200-2')));
+  });
+});
+
+describe('Hunt & Collection Pagination', () => {
+  function makePagedHuntCatalog(physicalCount = 165, digitalCount = 2) {
+    const items = [];
+    for (let i = 1; i <= physicalCount; i++) {
+      const code = String(i).padStart(3, '0');
+      items.push({
+        id: 'p-' + code,
+        category: i <= 90 ? 'Game' : 'Anime',
+        artist: 'Artist ' + code,
+        title: 'Physical Disc ' + code,
+        regCatNo: 'PG-' + code,
+        catalog: 'PG-' + code,
+        kana: 'あ',
+        filing: 'Shelf ' + code,
+        price: '¥1000'
+      });
+    }
+    for (let j = 1; j <= digitalCount; j++) {
+      const code = String(j).padStart(3, '0');
+      items.push({
+        id: 'd-' + code,
+        category: 'Anime',
+        artist: 'Digital Artist ' + code,
+        title: 'Digital Drop ' + code,
+        regCatNo: 'DIG-' + code,
+        catalog: 'DIG-' + code,
+        kana: 'い',
+        filing: 'Streaming only',
+        price: 'Digital',
+        digitalOnly: true
+      });
+    }
+    return {
+      schemaVersion: 1,
+      meta: { title: 'Paged Hunt Catalog' },
+      items
+    };
+  }
+
+  function makeLocalIdb(backing) {
+    const state = backing || { stores: new Map() };
+    function makeReq(executor) {
+      const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        try { executor(req); } catch (err) { req.error = err; if (req.onerror) req.onerror({ target: req }); }
+      });
+      return req;
+    }
+    return {
+      open() {
+        const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+        queueMicrotask(() => {
+          const dbObj = {
+            objectStoreNames: { contains: (s) => state.stores.has(s) },
+            createObjectStore: (s, opts) => {
+              if (!state.stores.has(s)) state.stores.set(s, { keyPath: opts.keyPath, rows: new Map() });
+              return { indexNames: { contains: () => true }, createIndex: () => {} };
+            },
+            transaction: (storeName) => {
+              const storeMeta = state.stores.get(storeName);
+              const tx = { error: null, oncomplete: null, onerror: null, onabort: null };
+              const storeApi = {
+                get: (k) => makeReq((r) => { r.result = storeMeta.rows.has(k) ? JSON.parse(JSON.stringify(storeMeta.rows.get(k))) : undefined; if (r.onsuccess) r.onsuccess({ target: r }); }),
+                put: (v) => makeReq((r) => { storeMeta.rows.set(v[storeMeta.keyPath], JSON.parse(JSON.stringify(v))); r.result = v[storeMeta.keyPath]; if (r.onsuccess) r.onsuccess({ target: r }); }),
+                delete: (k) => makeReq((r) => { storeMeta.rows.delete(k); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                getAll: () => makeReq((r) => { r.result = Array.from(storeMeta.rows.values()).map((v) => JSON.parse(JSON.stringify(v))); if (r.onsuccess) r.onsuccess({ target: r }); }),
+                clear: () => makeReq((r) => { storeMeta.rows.clear(); if (r.onsuccess) r.onsuccess({ target: r }); })
+              };
+              tx.objectStore = () => storeApi;
+              setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+              return tx;
+            }
+          };
+          req.result = dbObj;
+          req.transaction = { objectStore: () => ({ indexNames: { contains: () => true }, createIndex: () => {} }) };
+          if (req.onupgradeneeded) req.onupgradeneeded({ target: { result: dbObj } });
+          if (req.onsuccess) req.onsuccess({ target: req });
+        });
+        return req;
+      }
+    };
+  }
+
+  function makeSeededOwnedMap(count = 45) {
+    const rows = new Map();
+    for (let i = 1; i <= count; i++) {
+      const code = String(i).padStart(2, '0');
+      const id = 'own-' + code;
+      const rec = {
+        id,
+        artist: 'Owned Artist ' + code,
+        title: 'Owned Title ' + code,
+        catNo: 'OWN-' + code,
+        category: i <= 25 ? 'Game' : 'Anime',
+        clientUpdatedAt: 100 + i,
+        deletedAt: null
+      };
+      if (i === 1) {
+        rec.tracks = [{ disc: 1, track: 1, title: 'Tracked Song One' }];
+        rec.notes = 'Obi included';
+      }
+      if (i === 42) {
+        rec.notes = 'Target 42';
+      }
+      rows.set(id, rec);
+    }
+    return rows;
+  }
+
+  it('paginates Hunt catalog with default 30/page, ellipsis collapse, pageSize persistence, and smooth scroll-to-top', async () => {
+    const catalogObj = makePagedHuntCatalog(165, 2);
+    const app = await bootApp({ catalogObject: catalogObj });
+    const scrollCalls = [];
+    app.window.scrollTo = (opts) => scrollCalls.push(opts);
+
+    // Default 30 per page: 6 pages, no ellipsis, Digital-Only rendered separately below
+    assert.equal(app.elements.get('pageSizeSelect').value, '30');
+    assert.equal(app.elements.get('pagerTopBar').classList.contains('hidden'), false);
+    assert.equal(app.elements.get('pagerBottomBar').classList.contains('hidden'), false);
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–30 of 165');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 6');
+    assert.equal(app.elements.get('pagerTopPrevBtn').disabled, true);
+    assert.equal(app.elements.get('pagerBottomPrevBtn').disabled, true);
+    assert.equal(app.elements.get('pagerTopNextBtn').disabled, false);
+    assert.equal(app.elements.get('pagerBottomNextBtn').disabled, false);
+    assert.equal(app.elements.get('pagerBottomNumbers').innerHTML.includes('pager-ellipsis'), false);
+    assert.ok(app.elements.get('pagerBottomNumbers').innerHTML.includes('data-page="6"'));
+
+    const page1Cards = app.elements.get('albumGrid').innerHTML.match(/<article class="cd-card/g) || [];
+    assert.equal(page1Cards.length, 30);
+    assert.ok(app.elements.get('albumGrid').innerHTML.includes('p-001'));
+    assert.ok(app.elements.get('albumGrid').innerHTML.includes('p-030'));
+    assert.equal(app.elements.get('albumGrid').innerHTML.includes('p-031'), false);
+    assert.equal((app.elements.get('digitalGrid').innerHTML.match(/<article class="cd-card/g) || []).length, 2);
+
+    // Prev on Page 1 is a no-op (no scroll)
+    app.triggerDocumentClick('page-prev');
+    await app.flush();
+    assert.equal(scrollCalls.length, 0);
+
+    // Next -> Page 2 scrolls smoothly to top and renders p-031..p-060
+    app.triggerDocumentClick('page-next');
+    await app.flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(scrollCalls)), [{ top: 0, behavior: 'smooth' }]);
+    assert.equal(app.elements.get('pagerTopRange').textContent, '31–60 of 165');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 6');
+    assert.ok(app.elements.get('albumGrid').innerHTML.includes('p-031'));
+    assert.equal(app.elements.get('albumGrid').innerHTML.includes('p-001'), false);
+
+    // Prev -> Page 1
+    app.triggerDocumentClick('page-prev');
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 6');
+    assert.equal(scrollCalls.length, 2);
+
+    // Change pageSizeSelect -> '20' (9 pages -> ellipsis branches: start, middle, end)
+    const sizeSelect = app.elements.get('pageSizeSelect');
+    sizeSelect.value = '20';
+    sizeSelect.dispatchEvent({ type: 'change', target: sizeSelect });
+    await app.flush();
+    assert.equal(app.localStorage.getItem('disk_crate_page_size_v1'), '20');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–20 of 165');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 9');
+    let numsHtml = app.elements.get('pagerBottomNumbers').innerHTML;
+    assert.equal((numsHtml.match(/pager-ellipsis/g) || []).length, 1);
+    assert.ok(numsHtml.includes('data-page="2"') && numsHtml.includes('data-page="9"'));
+
+    // Middle page 5 -> both ellipses (1, ..., 4, 5, 6, ..., 9)
+    app.triggerDocumentClick('page-set', { 'data-page': '5' });
+    await app.flush();
+    numsHtml = app.elements.get('pagerBottomNumbers').innerHTML;
+    assert.equal((numsHtml.match(/pager-ellipsis/g) || []).length, 2);
+    assert.ok(numsHtml.includes('data-page="4"') && numsHtml.includes('data-page="6"'));
+    assert.equal(app.elements.get('pagerTopRange').textContent, '81–100 of 165');
+
+    // Clicking active page 5 again is a no-op
+    const scrollBeforeNoop = scrollCalls.length;
+    app.triggerDocumentClick('page-set', { 'data-page': '5' });
+    await app.flush();
+    assert.equal(scrollCalls.length, scrollBeforeNoop);
+
+    // Final page 9 -> leading ellipsis only (1, ..., 8, 9) and partial tail 161-165
+    app.triggerDocumentClick('page-set', { 'data-page': '9' });
+    await app.flush();
+    numsHtml = app.elements.get('pagerBottomNumbers').innerHTML;
+    assert.equal((numsHtml.match(/pager-ellipsis/g) || []).length, 1);
+    assert.ok(numsHtml.includes('data-page="8"') && numsHtml.includes('data-page="9"'));
+    assert.equal(app.elements.get('pagerTopRange').textContent, '161–165 of 165');
+    assert.equal(app.elements.get('pagerTopNextBtn').disabled, true);
+    assert.equal(app.elements.get('pagerBottomNextBtn').disabled, true);
+
+    // page-set without data-page falls back cleanly to Page 1
+    app.triggerDocumentClick('page-set', {});
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 9');
+
+    // Change pageSizeSelect -> 'all' (renders all 165 physical cards, keeps pagerTopBar range, hides nav & bottom bar)
+    sizeSelect.value = 'all';
+    sizeSelect.dispatchEvent({ type: 'change', target: sizeSelect });
+    await app.flush();
+    assert.equal(app.localStorage.getItem('disk_crate_page_size_v1'), 'all');
+    assert.equal(app.elements.get('pagerTopBar').classList.contains('hidden'), false);
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–165 of 165');
+    assert.equal(app.elements.get('pagerTopNav').classList.contains('hidden'), true);
+    assert.equal(app.elements.get('pagerBottomBar').classList.contains('hidden'), true);
+    assert.equal((app.elements.get('albumGrid').innerHTML.match(/<article class="cd-card/g) || []).length, 165);
+
+    // Opening Lightbox while in 'all' mode leaves pagination unchanged
+    await app.clickElement('openCrateFlipBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '1 / 167');
+
+    // Reload with 'all' persisted in localStorage
+    const allBoot = await bootApp({
+      catalogObject: makePagedHuntCatalog(45, 0),
+      initialStorage: { disk_crate_page_size_v1: 'all' }
+    });
+    assert.equal(allBoot.elements.get('pageSizeSelect').value, 'all');
+    assert.equal((allBoot.elements.get('albumGrid').innerHTML.match(/<article class="cd-card/g) || []).length, 45);
+
+    // Reload with invalid saved page size falls back to default 30 & works without window.scrollTo defined
+    const fallbackBoot = await bootApp({
+      catalogObject: makePagedHuntCatalog(45, 0),
+      initialStorage: { disk_crate_page_size_v1: '999' }
+    });
+    assert.equal(fallbackBoot.elements.get('pageSizeSelect').value, '30');
+    fallbackBoot.triggerDocumentClick('page-next');
+    await fallbackBoot.flush();
+    assert.equal(fallbackBoot.elements.get('pagerTopRange').textContent, '31–45 of 45');
+  });
+
+  it('syncs Crate Flip Lightbox across page boundaries, clamps filtered pages, and handles digital-only & catalog loader visibility', async () => {
+    const app = await bootApp({ catalogObject: makePagedHuntCatalog(62, 2) });
+
+    // Page 2 -> #openCrateFlipBtn opens item #31 (31 / 64), #lbPrevBtn crosses boundary back to Page 1
+    app.triggerDocumentClick('page-set', { 'data-page': '2' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 3');
+
+    await app.clickElement('openCrateFlipBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '31 / 64');
+    await app.clickElement('lbPrevBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '30 / 64');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 3');
+    await app.clickElement('closeLightboxBtn');
+
+    // Opening a Digital-Only item in Lightbox does not alter physical grid page
+    app.triggerDocumentClick('page-set', { 'data-page': '2' });
+    await app.flush();
+    app.triggerDocumentClick('open-lb', { 'data-lb-idx': '62' });
+    await app.flush();
+    assert.equal(app.elements.get('lbCounter').textContent, '63 / 64');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 3');
+    await app.clickElement('closeLightboxBtn');
+
+    // Category filter resets to Page 1; restoring All allows searching Digital-Only items
+    app.triggerDocumentClick('set-cat', { 'data-cat': 'Game' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 3');
+    app.triggerDocumentClick('set-cat', { 'data-cat': 'All' });
+    await app.flush();
+
+    // Search matching only Digital-Only items: pager hides & #openCrateFlipBtn falls back to index 0 (slice.length === 0)
+    await app.inputText('searchInput', 'DIG-001');
+    assert.equal(app.elements.get('pagerTopBar').classList.contains('hidden'), true);
+    assert.equal(app.elements.get('pagerBottomBar').classList.contains('hidden'), true);
+    await app.clickElement('openCrateFlipBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '1 / 1');
+    await app.clickElement('closeLightboxBtn');
+
+    // Search matching 0 items hides both pager bars; clear & reset restore grid
+    await app.inputText('searchInput', 'no-such-release-xyz');
+    assert.equal(app.elements.get('pagerTopBar').classList.contains('hidden'), true);
+    assert.equal(app.elements.get('emptyState').classList.contains('hidden'), false);
+    await app.clickElement('resetFiltersBtn');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 3');
+
+    // Toggling acquired on Page 3 items under Hunting Only clamps back cleanly to Page 2
+    await app.clickElement('huntingOnlyBtn');
+    app.triggerDocumentClick('page-set', { 'data-page': '3' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '61–62 of 62');
+    app.triggerDocumentClick('toggle-acq', { 'data-id': 'p-061' });
+    await app.flush();
+    app.triggerDocumentClick('toggle-acq', { 'data-id': 'p-062' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '31–60 of 60');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 2');
+
+    // Opening Catalog Loader hides both pager bars
+    await app.clickElement('openCatalogLoaderBtn');
+    assert.equal(app.elements.get('pagerTopBar').classList.contains('hidden'), true);
+    assert.equal(app.elements.get('pagerBottomBar').classList.contains('hidden'), true);
+  });
+
+  it('paginates Collection independently per mode, syncs Lightbox & scanner jumps, and clamps on delete', async () => {
+    const dbBacking = {
+      stores: new Map([
+        ['owned_releases', { keyPath: 'id', rows: makeSeededOwnedMap(45) }]
+      ])
+    };
+    const app = await bootApp({
+      catalogObject: makePagedHuntCatalog(65, 0),
+      indexedDBImpl: makeLocalIdb(dbBacking),
+      initialStorage: { disk_crate_page_size_v1: '20' }
+    });
+
+    // Advance Hunt mode to Page 2
+    app.triggerDocumentClick('page-next');
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 65');
+
+    // Switch to Collection -> starts independently on Page 1 (1–20 of 45)
+    await app.clickElement('modeCollectionBtn');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–20 of 45');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '1 / 3');
+
+    // Advance Collection to Page 2 (21–40 of 45)
+    app.triggerDocumentClick('page-next');
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 45');
+    assert.ok(app.elements.get('albumGrid').innerHTML.includes('own-21'));
+    assert.equal(app.elements.get('albumGrid').innerHTML.includes('own-01'), false);
+
+    // Switch to Hunt -> Hunt is still on Page 2; switch back to Collection -> Collection is still on Page 2
+    await app.clickElement('modeHuntBtn');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 65');
+    await app.clickElement('modeCollectionBtn');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 45');
+
+    // #openCrateFlipBtn in Collection opens first item of Page 2 (21 / 45); #lbPrevBtn syncs back to Page 1
+    await app.clickElement('openCrateFlipBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '21 / 45');
+    await app.clickElement('lbPrevBtn');
+    assert.equal(app.elements.get('lbCounter').textContent, '20 / 45');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–20 of 45');
+    await app.clickElement('closeLightboxBtn');
+
+    // Collection quick filter resets Collection page to 1
+    app.triggerDocumentClick('page-set', { 'data-page': '3' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '41–45 of 45');
+    app.triggerDocumentClick('set-col-filter', { 'data-filter': 'has-tracks' });
+    await app.flush();
+    assert.equal(app.elements.get('pagerTopRange').textContent, '1–1 of 1');
+    await app.clickElement('resetFiltersBtn');
+
+    // Delete all 5 releases on Page 3 -> auto-clamps cleanly to Page 2 (21–40 of 40)
+    app.triggerDocumentClick('page-set', { 'data-page': '3' });
+    await app.flush();
+    for (const delId of ['own-41', 'own-42', 'own-43', 'own-44', 'own-45']) {
+      app.triggerDocumentClick('delete-owned', { 'data-id': delId });
+      await app.flush();
+    }
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 40');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 2');
+
+    // Scanner onJumpToItem from Hunt into owned item #38 jumps to Lightbox 38 / 40 & syncs Collection Page 2
+    let capturedScannerOpts = null;
+    app.window.DiskCrate.scannerManager = {};
+    app.window.DiskCrate.scannerDecoders = {};
+    app.window.DiskCrate.scannerUI = { async open(o) { capturedScannerOpts = o; } };
+    await app.clickElement('modeHuntBtn');
+    await app.clickElement('openScannerBtn');
+    capturedScannerOpts.onJumpToItem('owned', 'own-38');
+    await app.flush();
+    assert.equal(app.elements.get('lbCounter').textContent, '38 / 40');
+    assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 2');
+    assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 40');
   });
 });

@@ -450,6 +450,8 @@
       if (gridEl) gridEl.classList.add('hidden');
       if (digSection) digSection.classList.add('hidden');
       if (emptyBox) emptyBox.classList.add('hidden');
+      document.getElementById('pagerTopBar').classList.add('hidden');
+      document.getElementById('pagerBottomBar').classList.add('hidden');
       if (closeBtn) closeBtn.classList.toggle('hidden', !hasLoadedCatalog);
       if (shareBtn) shareBtn.classList.toggle('hidden', !activeCatalogUrl);
       if (urlInput) {
@@ -612,6 +614,7 @@
     state.acquiredMap = {};
     state.coverCache = {};
     state.lightboxIndex = 0;
+    pageByMode.hunt = 1;
     pendingQueue.length = 0;
     queuedIds.clear();
     inFlightIds.clear();
@@ -1235,15 +1238,170 @@
     }
   }
 
+  const PAGE_SIZE_KEY = 'disk_crate_page_size_v1';
+  const DEFAULT_PAGE_SIZE = 30;
+  const PAGE_SIZE_OPTIONS = [20, 30, 60, 120, 0];
+  const pageByMode = { hunt: 1, collection: 1 };
+
   const state = {
     search: '',
     category: 'All',
     huntingOnly: false,
     viewMode: 'grid',
+    pageSize: DEFAULT_PAGE_SIZE,
     acquiredMap: {},
     coverCache: {},
     lightboxIndex: 0
   };
+
+  function parsePageSize(raw) {
+    if (raw === 'all') return 0;
+    const n = parseInt(raw, 10);
+    return PAGE_SIZE_OPTIONS.indexOf(n) !== -1 ? n : DEFAULT_PAGE_SIZE;
+  }
+
+  function getCurrentPage() {
+    return isCollectionMode() ? pageByMode.collection : pageByMode.hunt;
+  }
+
+  function setCurrentPage(page) {
+    if (isCollectionMode()) pageByMode.collection = page;
+    else pageByMode.hunt = page;
+  }
+
+  function paginateList(items, rawPage, pageSize) {
+    const totalItems = items.length;
+    const isUnpaged = pageSize <= 0;
+    const perPage = isUnpaged ? Math.max(1, totalItems) : pageSize;
+    const totalPages = totalItems === 0 || isUnpaged ? 1 : Math.ceil(totalItems / perPage);
+    const page = Math.max(1, Math.min(rawPage, totalPages));
+    const startIdx = totalItems === 0 ? 0 : (page - 1) * perPage;
+    const endIdx = isUnpaged ? totalItems : Math.min(totalItems, startIdx + perPage);
+    return {
+      totalItems: totalItems,
+      totalPages: totalPages,
+      page: page,
+      perPage: perPage,
+      startIdx: startIdx,
+      endIdx: endIdx,
+      slice: items.slice(startIdx, endIdx)
+    };
+  }
+
+  function buildPageSequence(currentPage, totalPages) {
+    if (totalPages <= 7) {
+      const all = [];
+      for (let i = 1; i <= totalPages; i++) all.push(i);
+      return all;
+    }
+    const pages = [1];
+    const winStart = Math.max(2, currentPage - 1);
+    const winEnd = Math.min(totalPages - 1, currentPage + 1);
+    if (winStart > 2) pages.push('...');
+    for (let p = winStart; p <= winEnd; p++) pages.push(p);
+    if (winEnd < totalPages - 1) pages.push('...');
+    pages.push(totalPages);
+    return pages;
+  }
+
+  function renderPager(pageInfo) {
+    const topBar = document.getElementById('pagerTopBar');
+    const bottomBar = document.getElementById('pagerBottomBar');
+    const topRange = document.getElementById('pagerTopRange');
+    const topNav = document.getElementById('pagerTopNav');
+    const topPrevBtn = document.getElementById('pagerTopPrevBtn');
+    const topNextBtn = document.getElementById('pagerTopNextBtn');
+    const topPageText = document.getElementById('pagerTopPageText');
+    const bottomPrevBtn = document.getElementById('pagerBottomPrevBtn');
+    const bottomNextBtn = document.getElementById('pagerBottomNextBtn');
+    const bottomNumbers = document.getElementById('pagerBottomNumbers');
+    const pageSizeSelect = document.getElementById('pageSizeSelect');
+
+    pageSizeSelect.value = state.pageSize === 0 ? 'all' : String(state.pageSize);
+
+    if (pageInfo.totalItems === 0) {
+      topBar.classList.add('hidden');
+      bottomBar.classList.add('hidden');
+      bottomNumbers.innerHTML = '';
+      return;
+    }
+
+    topBar.classList.remove('hidden');
+    topRange.textContent = (pageInfo.startIdx + 1) + '–' + pageInfo.endIdx + ' of ' + pageInfo.totalItems;
+
+    const multiPage = pageInfo.totalPages > 1;
+    topNav.classList.toggle('hidden', !multiPage);
+    bottomBar.classList.toggle('hidden', !multiPage);
+    topPageText.textContent = pageInfo.page + ' / ' + pageInfo.totalPages;
+
+    const atStart = pageInfo.page <= 1;
+    const atEnd = pageInfo.page >= pageInfo.totalPages;
+    topPrevBtn.disabled = atStart;
+    bottomPrevBtn.disabled = atStart;
+    topNextBtn.disabled = atEnd;
+    bottomNextBtn.disabled = atEnd;
+
+    if (!multiPage) {
+      bottomNumbers.innerHTML = '';
+      return;
+    }
+
+    bottomNumbers.innerHTML = buildPageSequence(pageInfo.page, pageInfo.totalPages).map(function (entry) {
+      if (entry === '...') {
+        return '<span class="pager-ellipsis" aria-hidden="true">…</span>';
+      }
+      const isCur = entry === pageInfo.page;
+      return (
+        '<button type="button" class="btn pager-num-btn' + (isCur ? ' active' : '') + '" data-action="page-set" data-page="' + entry + '"' +
+        (isCur ? ' aria-current="page"' : '') + '>' + entry + '</button>'
+      );
+    }).join('');
+  }
+
+  function scrollToGridTop() {
+    if (typeof window.scrollTo === 'function') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function getActivePaginatedSource() {
+    const filtered = getFilteredAlbums();
+    return isCollectionMode() ? filtered : filtered.filter(function (a) { return !a.digitalOnly; });
+  }
+
+  function goToPage(nextPage) {
+    const info = paginateList(getActivePaginatedSource(), nextPage, state.pageSize);
+    if (info.page === getCurrentPage()) return;
+    setCurrentPage(info.page);
+    pendingQueue.length = 0;
+    queuedIds.clear();
+    renderAll();
+    scrollToGridTop();
+  }
+
+  function getCurrentPageFirstLightboxIndex(filtered) {
+    if (isCollectionMode()) {
+      return paginateList(filtered, getCurrentPage(), state.pageSize).startIdx;
+    }
+    const phys = filtered.filter(function (a) { return !a.digitalOnly; });
+    const pageInfo = paginateList(phys, getCurrentPage(), state.pageSize);
+    return pageInfo.slice.length > 0 ? filtered.indexOf(pageInfo.slice[0]) : 0;
+  }
+
+  function syncPageToLightboxItem(filtered, lightboxIdx) {
+    if (state.pageSize <= 0) return;
+    const item = filtered[lightboxIdx];
+    let itemPos = lightboxIdx;
+    if (!isCollectionMode()) {
+      if (item.digitalOnly) return;
+      itemPos = filtered.filter(function (a) { return !a.digitalOnly; }).indexOf(item);
+    }
+    const targetPage = Math.floor(itemPos / state.pageSize) + 1;
+    if (targetPage !== getCurrentPage()) {
+      setCurrentPage(targetPage);
+      renderAll();
+    }
+  }
 
   const pendingQueue = [];
   const queuedIds = new Set();
@@ -2389,6 +2547,10 @@
         totalTracks + (totalTracks === 1 ? ' track' : ' tracks');
 
       const filtered = getFilteredAlbums();
+      const pageInfo = paginateList(filtered, getCurrentPage(), state.pageSize);
+      setCurrentPage(pageInfo.page);
+      renderPager(pageInfo);
+
       const countLabel = 'Showing ' + filtered.length + ' of ' + totalReleases + ' owned releases';
       document.getElementById('visibleCountText').textContent = countLabel;
       document.getElementById('visibleCountTextAlt').textContent = countLabel;
@@ -2405,8 +2567,8 @@
       emptyBox.classList.add('hidden');
       gridEl.classList.remove('hidden');
       gridEl.className = layoutClass;
-      gridEl.innerHTML = filtered.map(function (item, idx) {
-        return buildCardHTML(item, idx);
+      gridEl.innerHTML = pageInfo.slice.map(function (item, idx) {
+        return buildCardHTML(item, pageInfo.startIdx + idx);
       }).join('');
       attachImageErrorHandlers(document);
       observeCards();
@@ -2421,6 +2583,9 @@
     const filtered = getFilteredAlbums();
     const physicalFiltered = filtered.filter(function (a) { return !a.digitalOnly; });
     const digitalFiltered = filtered.filter(function (a) { return !!a.digitalOnly; });
+    const pageInfo = paginateList(physicalFiltered, getCurrentPage(), state.pageSize);
+    setCurrentPage(pageInfo.page);
+    renderPager(pageInfo);
 
     const countLabel = digitalFiltered.length > 0
       ? 'Showing ' + physicalFiltered.length + ' physical + ' + digitalFiltered.length + ' digital-only'
@@ -2439,8 +2604,8 @@
     if (physicalFiltered.length > 0) {
       gridEl.classList.remove('hidden');
       gridEl.className = layoutClass;
-      gridEl.innerHTML = physicalFiltered.map(function (item) {
-        const lbIdx = filtered.findIndex(function (f) { return f.id === item.id; });
+      gridEl.innerHTML = pageInfo.slice.map(function (item) {
+        const lbIdx = filtered.indexOf(item);
         return buildCardHTML(item, lbIdx);
       }).join('');
     } else {
@@ -2474,6 +2639,7 @@
     const prevIdx = state.lightboxIndex;
     const nextIdx = Math.max(0, Math.min(idx, filtered.length - 1));
     state.lightboxIndex = nextIdx;
+    syncPageToLightboxItem(filtered, nextIdx);
     modal.classList.add('open');
     const direction = isAlreadyOpen && nextIdx !== prevIdx
       ? (nextIdx > prevIdx ? 'next' : 'prev')
@@ -2489,6 +2655,7 @@
     const filtered = getFilteredAlbums();
     if (filtered.length === 0) return;
     state.lightboxIndex = (state.lightboxIndex + delta + filtered.length) % filtered.length;
+    syncPageToLightboxItem(filtered, state.lightboxIndex);
     renderLightbox(delta >= 0 ? 'next' : 'prev');
   }
 
@@ -2733,6 +2900,7 @@
         } else {
           state.category = chosenCat;
         }
+        setCurrentPage(1);
         renderCategoryPills();
         renderAll();
       } else if (action === 'set-col-filter') {
@@ -2744,7 +2912,17 @@
             btn.classList.toggle('active', btn.getAttribute('data-filter') === collectionQuickFilter);
           });
         }
+        pageByMode.collection = 1;
         renderAll();
+      } else if (action === 'page-prev') {
+        e.stopPropagation();
+        goToPage(getCurrentPage() - 1);
+      } else if (action === 'page-next') {
+        e.stopPropagation();
+        goToPage(getCurrentPage() + 1);
+      } else if (action === 'page-set') {
+        e.stopPropagation();
+        goToPage(parseInt(target.getAttribute('data-page'), 10) || 1);
       } else if (action === 'toggle-acq') {
         e.stopPropagation();
         toggleAcquired(target.getAttribute('data-id'));
@@ -2821,9 +2999,20 @@
       if (!isCollectionMode()) scheduleCloudPush();
     });
 
+    const pageSizeSelect = document.getElementById('pageSizeSelect');
+    pageSizeSelect.addEventListener('change', function () {
+      state.pageSize = parsePageSize(pageSizeSelect.value);
+      safeSetItem(PAGE_SIZE_KEY, state.pageSize === 0 ? 'all' : String(state.pageSize));
+      setCurrentPage(1);
+      pendingQueue.length = 0;
+      queuedIds.clear();
+      renderAll();
+    });
+
     document.getElementById('huntingOnlyBtn').addEventListener('click', function () {
       state.huntingOnly = !state.huntingOnly;
       this.classList.toggle('btn-active-filter', state.huntingOnly);
+      pageByMode.hunt = 1;
       renderAll();
     });
 
@@ -2841,7 +3030,7 @@
     });
 
     document.getElementById('openCrateFlipBtn').addEventListener('click', function () {
-      openLightbox(0);
+      openLightbox(getCurrentPageFirstLightboxIndex(getFilteredAlbums()));
     });
 
     const searchInput = document.getElementById('searchInput');
@@ -2849,6 +3038,8 @@
     searchInput.addEventListener('input', function () {
       state.search = searchInput.value.trim().toLowerCase();
       clearBtn.classList.toggle('visible', !!state.search);
+      pageByMode.hunt = 1;
+      pageByMode.collection = 1;
       renderAll();
     });
 
@@ -2856,6 +3047,8 @@
       searchInput.value = '';
       state.search = '';
       clearBtn.classList.remove('visible');
+      pageByMode.hunt = 1;
+      pageByMode.collection = 1;
       renderAll();
     });
 
@@ -2877,6 +3070,7 @@
         state.huntingOnly = false;
         document.getElementById('huntingOnlyBtn').classList.remove('btn-active-filter');
       }
+      setCurrentPage(1);
       renderCategoryPills();
       renderAll();
     });
@@ -4514,6 +4708,8 @@
               state.search = '';
               const si = document.getElementById('searchInput');
               if (si) si.value = '';
+              pageByMode.hunt = 1;
+              pageByMode.collection = 1;
               renderCategoryPills();
               renderAll();
               const visible = getFilteredAlbums();
@@ -4545,6 +4741,7 @@
   async function initApp() {
     setupIntersectionObserver();
     bindEvents();
+    state.pageSize = parsePageSize(safeGetItem(PAGE_SIZE_KEY));
 
     const ns = window.DiskCrate || window.CDHunt || {};
     const cfg = ns.config || {};
