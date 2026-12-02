@@ -48,6 +48,15 @@
     let spineDebugOpen = false;
     let lastSpineCropMeta = null;
     let lastSpineDebugImg = null;
+    const ZOOM_STORAGE_BARCODE = 'disk_crate_scanner_zoom_barcode';
+    const ZOOM_STORAGE_SPINE = 'disk_crate_scanner_zoom_spine';
+    let zoomEngine = 'digital';
+    let zoomMin = 1;
+    let zoomMax = 3;
+    let zoomStep = 0.1;
+    let currentZoom = 1;
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
     let pendingInitResolve = null;
     let pendingOcrResolve = null;
     let spineConsensus = null;
@@ -161,10 +170,16 @@
       activeStream = null;
       activeVideoTrack = null;
       torchEnabled = false;
+      zoomEngine = 'digital';
+      zoomMin = 1;
+      zoomMax = 3;
+      zoomStep = 0.1;
+      pinchStartDist = 0;
 
       const videoEl = getEl('scannerVideo');
       if (videoEl) {
         try { videoEl.srcObject = null; } catch (e) {}
+        if (videoEl.style) videoEl.style.transform = '';
       }
       const torchBtn = getEl('scannerTorchBtn');
       if (torchBtn) {
@@ -269,9 +284,9 @@
       }
       const pre = getEl('scannerDebugText');
       if (!pre) return;
-      const meta = lastSpineCropMeta || { vw: 0, vh: 0, visW: 0, visH: 0, srcW: 0, srcH: 0, frameW: 0, frameH: 0, angle: 0 };
+      const meta = lastSpineCropMeta || { vw: 0, vh: 0, visW: 0, visH: 0, srcW: 0, srcH: 0, frameW: 0, frameH: 0, angle: 0, zoom: currentZoom, zoomMode: 'dig' };
       const lines = [
-        'ocr:' + (workerOcrReady ? 'ready' : 'off') + ' orient:' + spineOrientation + ' rot:' + meta.angle + '° luma:' + luma + ' ms:' + dbg.ms,
+        'ocr:' + (workerOcrReady ? 'ready' : 'off') + ' orient:' + spineOrientation + ' rot:' + meta.angle + '° zoom:' + meta.zoom + 'x(' + meta.zoomMode + ') luma:' + luma + ' ms:' + dbg.ms,
         'crop vid:' + meta.vw + 'x' + meta.vh + ' vis:' + meta.visW + 'x' + meta.visH + ' src:' + meta.srcW + 'x' + meta.srcH + ' strip:' + meta.frameW + 'x' + meta.frameH + ' det:' + dbg.detW + 'x' + dbg.detH,
         'detMax:' + dbg.detMaxProb + ' rawBoxes:' + dbg.rawBoxCount + ' recBoxes:' + dbg.recBoxCount,
         'OCR: ' + (ocrBoxes.length
@@ -323,6 +338,86 @@
       if (el.classList) el.classList.toggle('hidden', !text);
       const lbl = getEl('scannerReticleLabel');
       if (lbl && lbl.classList) lbl.classList.toggle('hidden', !!text);
+    }
+
+    function readSavedZoom(mode) {
+      const key = mode === 'spine' ? ZOOM_STORAGE_SPINE : ZOOM_STORAGE_BARCODE;
+      const st = currentContext.storage;
+      try {
+        const valStr = st && typeof st.safeGetItem === 'function'
+          ? st.safeGetItem(key)
+          : st && typeof st.getItem === 'function'
+            ? st.getItem(key)
+            : (root && root.localStorage ? root.localStorage.getItem(key) : null);
+        const raw = parseFloat(valStr);
+        return Number.isFinite(raw) && raw > 0 ? raw : 1;
+      } catch (e) {
+        return 1;
+      }
+    }
+
+    function writeSavedZoom(mode, val) {
+      const key = mode === 'spine' ? ZOOM_STORAGE_SPINE : ZOOM_STORAGE_BARCODE;
+      const st = currentContext.storage;
+      try {
+        const str = val.toFixed(1);
+        if (st && typeof st.safeSetItem === 'function') st.safeSetItem(key, str);
+        else if (st && typeof st.setItem === 'function') st.setItem(key, str);
+        else if (root && root.localStorage) root.localStorage.setItem(key, str);
+      } catch (e) {}
+    }
+
+    function formatZoomLabel(val) {
+      return Number(val.toFixed(1)) + '×';
+    }
+
+    function clampZoom(val) {
+      const n = Number.isFinite(val) ? val : 1;
+      return Math.max(zoomMin, Math.min(zoomMax, Math.round(n * 10) / 10));
+    }
+
+    function updateZoomUi() {
+      const label = formatZoomLabel(currentZoom);
+      const zoomBtn = getEl('scannerZoomBtn');
+      if (zoomBtn) {
+        zoomBtn.textContent = label;
+        zoomBtn.classList.toggle('btn-active-filter', currentZoom !== 1);
+      }
+      const valEl = getEl('scannerZoomValue');
+      if (valEl) valEl.textContent = label;
+      const sliderEl = getEl('scannerZoomSlider');
+      if (sliderEl) {
+        sliderEl.min = String(zoomMin);
+        sliderEl.max = String(zoomMax);
+        sliderEl.step = String(zoomStep);
+        sliderEl.value = String(currentZoom);
+      }
+      const outBtn = getEl('scannerZoomOutBtn');
+      if (outBtn) outBtn.disabled = currentZoom <= zoomMin + 0.01;
+      const inBtn = getEl('scannerZoomInBtn');
+      if (inBtn) inBtn.disabled = currentZoom >= zoomMax - 0.01;
+    }
+
+    function applyZoomLevel(rawLevel, opts) {
+      currentZoom = clampZoom(rawLevel);
+      if (!opts || opts.persist !== false) {
+        writeSavedZoom(scanMode, currentZoom);
+      }
+      const videoEl = getEl('scannerVideo');
+      if (zoomEngine === 'hardware' && activeVideoTrack && typeof activeVideoTrack.applyConstraints === 'function') {
+        if (videoEl && videoEl.style) videoEl.style.transform = '';
+        Promise.resolve(activeVideoTrack.applyConstraints({ advanced: [{ zoom: currentZoom }] })).catch(function () {});
+      } else if (videoEl && videoEl.style) {
+        videoEl.style.transform = currentZoom > 1 ? 'scale(' + currentZoom + ')' : '';
+      }
+      updateZoomUi();
+    }
+
+    function cycleZoomPreset() {
+      const presets = [1, 2, 3].filter(function (p) { return p >= zoomMin && p <= zoomMax; });
+      const list = presets.length >= 2 ? presets : [zoomMin, zoomMax];
+      const next = list.find(function (p) { return p > currentZoom + 0.05; });
+      applyZoomLevel(next !== undefined ? next : list[0]);
     }
 
     function setReticleState(kind, autoClearMs) {
@@ -871,6 +966,7 @@
       spineEmptyVerticalCount = 0;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
       updateScanModeUi();
+      applyZoomLevel(readSavedZoom(mode), { persist: false });
 
       if (mode === 'barcode') {
         spineOptInPending = false;
@@ -1000,10 +1096,15 @@
               visX = (vw - visW) / 2;
               visY = (vh - visH) / 2;
             }
+            const digitalZoom = zoomEngine === 'digital' && currentZoom > 1 ? currentZoom : 1;
+            if (digitalZoom > 1) {
+              visW = visW / digitalZoom;
+              visH = visH / digitalZoom;
+              visX = (vw - visW) / 2;
+              visY = (vh - visH) / 2;
+            }
             let srcW;
             let srcH;
-            let srcX;
-            let srcY;
             const angleDeg = scanMode === 'spine' ? getActiveSpineAngle() : 0;
             if (scanMode === 'spine') {
               if (spineOrientation === 'auto') {
@@ -1025,8 +1126,15 @@
                 frameW = Math.min(640, Math.max(128, srcW));
                 frameH = Math.min(224, Math.max(64, Math.round(frameW * (srcH / srcW))));
               }
-              srcX = Math.max(0, Math.min(vw - srcW, Math.round(visX + (visW - srcW) / 2)));
-              srcY = Math.max(0, Math.min(vh - srcH, Math.round(visY + (visH - srcH) / 2)));
+            } else {
+              srcW = Math.min(vw, Math.max(48, squareReticle ? Math.round(Math.min(visW, visH) * 0.8) : Math.round(visW * 0.85)));
+              srcH = Math.min(vh, Math.max(48, squareReticle ? srcW : Math.round(visH * 0.55)));
+              frameW = squareReticle ? Math.min(480, Math.max(64, srcW)) : Math.min(640, Math.max(64, srcW));
+              frameH = squareReticle ? frameW : Math.min(360, Math.max(48, srcH));
+            }
+            const srcX = Math.max(0, Math.min(vw - srcW, Math.round(visX + (visW - srcW) / 2)));
+            const srcY = Math.max(0, Math.min(vh - srcH, Math.round(visY + (visH - srcH) / 2)));
+            if (scanMode === 'spine') {
               lastSpineCropMeta = {
                 vw: vw,
                 vh: vh,
@@ -1036,15 +1144,10 @@
                 srcH: srcH,
                 frameW: frameW,
                 frameH: frameH,
-                angle: angleDeg
+                angle: angleDeg,
+                zoom: currentZoom,
+                zoomMode: zoomEngine === 'hardware' ? 'hw' : 'dig'
               };
-            } else {
-              srcW = squareReticle ? Math.round(Math.min(vw, vh) * 0.8) : Math.round(vw * 0.85);
-              srcH = squareReticle ? srcW : Math.round(vh * 0.55);
-              frameW = squareReticle ? Math.min(480, Math.max(64, srcW)) : Math.min(640, Math.max(64, srcW));
-              frameH = squareReticle ? frameW : Math.min(360, Math.max(48, srcH));
-              srcX = Math.max(0, Math.round((vw - srcW) / 2));
-              srcY = Math.max(0, Math.round((vh - srcH) / 2));
             }
             canvasEl.width = frameW;
             canvasEl.height = frameH;
@@ -1157,8 +1260,8 @@
           audio: false,
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
           }
         });
 
@@ -1189,11 +1292,19 @@
             if (Array.isArray(trackCaps.focusMode) && trackCaps.focusMode.indexOf('continuous') !== -1 && typeof activeVideoTrack.applyConstraints === 'function') {
               Promise.resolve(activeVideoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] })).catch(function () {});
             }
+            const zCap = trackCaps.zoom;
+            if (zCap && typeof zCap.max === 'number' && zCap.max > (Number(zCap.min) || 1)) {
+              zoomEngine = 'hardware';
+              zoomMin = Math.max(0.5, Number(zCap.min) || 1);
+              zoomMax = Math.min(5, Math.max(zoomMin, Number(zCap.max)));
+              zoomStep = zCap.step > 0 && zCap.step <= 0.5 ? zCap.step : 0.1;
+            }
           } catch (e) {
             if (torchBtn) torchBtn.classList.add('hidden');
           }
         }
 
+        applyZoomLevel(readSavedZoom(scanMode), { persist: false });
         setLivePill(isNavigatorOnline() ? 'live' : 'offline');
         startFrameSamplingLoop();
         return true;
@@ -1956,7 +2067,7 @@
 
             '<!-- Continuous Live Viewfinder -->' +
             '<section id="scannerViewfinderPanel" class="scanner-panel hidden">' +
-              '<div class="scanner-viewfinder-wrap">' +
+              '<div id="scannerViewfinderWrap" class="scanner-viewfinder-wrap">' +
                 '<video id="scannerVideo" autoplay playsinline muted></video>' +
                 '<div class="scanner-mode-switch" role="tablist" aria-label="Scan mode">' +
                   '<button id="scannerModeBarcodeBtn" type="button" class="scanner-mode-tab active">Barcode</button>' +
@@ -1967,6 +2078,7 @@
                 '</div>' +
                 '<div id="scannerLightHint" class="scanner-vf-pill scanner-vf-pill--top-left hidden"></div>' +
                 '<div class="scanner-vf-controls">' +
+                  '<button id="scannerZoomBtn" type="button" class="scanner-vf-btn" title="Cycle Zoom (1× / 2× / 3×)" aria-label="Cycle camera zoom">1×</button>' +
                   '<button id="scannerSpineOrientBtn" type="button" class="scanner-vf-btn hidden" title="Auto-rotate text (0° / ±90°)" aria-label="Auto-rotate text (0° / ±90°)">⟳</button>' +
                   '<button id="scannerTorchBtn" type="button" class="scanner-vf-btn hidden" title="Toggle Flashlight" aria-label="Toggle flashlight">⚡</button>' +
                   '<button id="scannerSwitchCamBtn" type="button" class="scanner-vf-btn" title="Switch Camera" aria-label="Switch camera">🔄</button>' +
@@ -1981,6 +2093,12 @@
                   '</div>' +
                 '</div>' +
                 '<canvas id="scannerCanvas" style="display:none;"></canvas>' +
+              '</div>' +
+              '<div id="scannerZoomBar" class="scanner-zoom-bar">' +
+                '<button id="scannerZoomOutBtn" type="button" class="btn scanner-zoom-step-btn" aria-label="Zoom out">−</button>' +
+                '<input id="scannerZoomSlider" class="scanner-zoom-slider" type="range" min="1" max="3" step="0.1" value="1" aria-label="Camera zoom" />' +
+                '<button id="scannerZoomInBtn" type="button" class="btn scanner-zoom-step-btn" aria-label="Zoom in">+</button>' +
+                '<span id="scannerZoomValue" class="scanner-zoom-val">1×</span>' +
               '</div>' +
               '<div id="scannerSpineLiveBar" class="scanner-spine-live-bar hidden">' +
                 '<span id="scannerSpineLiveText" class="scanner-spine-live-text">Spine OCR ready</span>' +
@@ -2103,6 +2221,45 @@
 
       const torchBtn = getEl('scannerTorchBtn');
       if (torchBtn) torchBtn.addEventListener('click', toggleTorch);
+
+      const zoomBtn = getEl('scannerZoomBtn');
+      if (zoomBtn) zoomBtn.addEventListener('click', cycleZoomPreset);
+      const zoomOutBtn = getEl('scannerZoomOutBtn');
+      if (zoomOutBtn) zoomOutBtn.addEventListener('click', function () { applyZoomLevel(currentZoom - 0.5); });
+      const zoomInBtn = getEl('scannerZoomInBtn');
+      if (zoomInBtn) zoomInBtn.addEventListener('click', function () { applyZoomLevel(currentZoom + 0.5); });
+      const zoomSlider = getEl('scannerZoomSlider');
+      if (zoomSlider) {
+        zoomSlider.addEventListener('input', function () { applyZoomLevel(parseFloat(zoomSlider.value)); });
+      }
+      const vfWrap = getEl('scannerViewfinderWrap');
+      if (vfWrap) {
+        const pinchDist = function (touches) {
+          return Math.hypot(touches[1].clientX - touches[0].clientX, touches[1].clientY - touches[0].clientY);
+        };
+        vfWrap.addEventListener('touchstart', function (ev) {
+          const t = ev && ev.touches;
+          if (t && t.length === 2) {
+            pinchStartDist = pinchDist(t);
+            pinchStartZoom = currentZoom;
+          }
+        });
+        vfWrap.addEventListener('touchmove', function (ev) {
+          const t = ev && ev.touches;
+          if (t && t.length === 2 && pinchStartDist > 10) {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            applyZoomLevel(pinchStartZoom * (pinchDist(t) / pinchStartDist), { persist: false });
+          }
+        });
+        const finishPinch = function () {
+          if (pinchStartDist > 0) {
+            pinchStartDist = 0;
+            writeSavedZoom(scanMode, currentZoom);
+          }
+        };
+        vfWrap.addEventListener('touchend', finishPinch);
+        vfWrap.addEventListener('touchcancel', finishPinch);
+      }
 
       const batchToggleBtn = getEl('scannerBatchToggleBtn');
       if (batchToggleBtn) {
@@ -2433,6 +2590,8 @@
       setLightHint('');
       setReticleState('idle');
       setLivePill(isNavigatorOnline() ? 'idle' : 'offline', isNavigatorOnline() ? 'Idle' : 'Offline');
+      currentZoom = clampZoom(readSavedZoom('barcode'));
+      updateZoomUi();
       updateModeToggleButtons();
 
       activeManager =

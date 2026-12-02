@@ -4229,6 +4229,7 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         const el = {
           id, tagName: 'DIV', value: '', textContent: '', innerHTML: '', disabled: false,
           width: 0, height: 0, readyState: 2, videoWidth: 1280, videoHeight: 720,
+          style: {},
           classList: {
             add: (...c) => c.forEach((k) => classes.add(k)),
             remove: (...c) => c.forEach((k) => classes.delete(k)),
@@ -4269,7 +4270,9 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         'scannerModeBarcodeBtn', 'scannerModeSpineBtn', 'scannerSpineOrientBtn',
         'scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', 'scannerCancelSpineOcrBtn',
         'scannerSpineLiveBar', 'scannerSpineLiveText', 'scannerDebugToggleBtn', 'scannerDebugPanel',
-        'scannerDebugCanvas', 'scannerDebugText'
+        'scannerDebugCanvas', 'scannerDebugText',
+        'scannerViewfinderWrap', 'scannerZoomBtn', 'scannerZoomBar', 'scannerZoomOutBtn',
+        'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue'
       ].forEach((id) => domMap.set(id, makeEl(id)));
 
       const dbgDrawCalls = [];
@@ -4482,6 +4485,53 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         domMap.get('scannerManualInput').value = '';
         await domMap.get('scannerManualSubmitBtn').trigger('click');
         assert.equal(domMap.get('scannerReticleLabel').classList.contains('hidden'), false);
+
+        // Digital sensor-crop zoom fallback + preset pill + slider + -/+ + pinch-to-zoom + separate Barcode vs Spine persistence
+        await domMap.get('scannerZoomBtn').trigger('click'); // 1× -> 2×
+        assert.equal(domMap.get('scannerZoomBtn').textContent, '2×');
+        assert.equal(domMap.get('scannerZoomValue').textContent, '2×');
+        assert.equal(domMap.get('scannerVideo').style.transform, 'scale(2)');
+        assert.equal(domMap.get('scannerZoomBtn').classList.contains('btn-active-filter'), true);
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('vis:360x200'));
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('zoom:2x(dig)'));
+
+        await domMap.get('scannerZoomBtn').trigger('click'); // 2× -> 3×
+        assert.equal(domMap.get('scannerZoomBtn').textContent, '3×');
+        await domMap.get('scannerZoomBtn').trigger('click'); // 3× -> 1×
+        assert.equal(domMap.get('scannerZoomBtn').textContent, '1×');
+        await domMap.get('scannerZoomInBtn').trigger('click'); // 1× -> 1.5×
+        assert.equal(domMap.get('scannerZoomValue').textContent, '1.5×');
+        await domMap.get('scannerZoomOutBtn').trigger('click'); // 1.5× -> 1×
+        assert.equal(domMap.get('scannerZoomValue').textContent, '1×');
+        domMap.get('scannerZoomSlider').value = '2.5';
+        await domMap.get('scannerZoomSlider').trigger('input');
+        assert.equal(domMap.get('scannerZoomValue').textContent, '2.5×');
+
+        let pinchPrevented = false;
+        await domMap.get('scannerViewfinderWrap').trigger('touchstart', { touches: [{ clientX: 0, clientY: 0 }] }); // 1-finger ignored
+        await domMap.get('scannerViewfinderWrap').trigger('touchend'); // no-op when pinch not started
+        await domMap.get('scannerViewfinderWrap').trigger('touchstart', {
+          touches: [{ clientX: 0, clientY: 0 }, { clientX: 100, clientY: 0 }]
+        });
+        await domMap.get('scannerViewfinderWrap').trigger('touchmove', {
+          touches: [{ clientX: 0, clientY: 0 }, { clientX: 120, clientY: 0 }],
+          preventDefault: () => { pinchPrevented = true; }
+        });
+        assert.equal(pinchPrevented, true);
+        assert.equal(domMap.get('scannerZoomValue').textContent, '3×');
+        await domMap.get('scannerViewfinderWrap').trigger('touchend');
+
+        // Independent Barcode vs Spine persistence
+        await ui.switchScanMode('barcode');
+        assert.equal(domMap.get('scannerZoomValue').textContent, '1×');
+        await ui.processFrameTick(); // exercise Barcode crop under default zoom
+        await domMap.get('scannerZoomInBtn').trigger('click'); // Barcode 1.5×
+        await ui.processFrameTick(); // exercise Barcode digital zoom crop!
+        assert.equal(domMap.get('scannerZoomValue').textContent, '1.5×');
+        await ui.switchScanMode('spine');
+        assert.equal(domMap.get('scannerZoomValue').textContent, '3×'); // Spine kept 3×!
+        await domMap.get('scannerZoomOutBtn').trigger('click');
 
         // Toggle Debug off
         await domMap.get('scannerDebugToggleBtn').trigger('click');
@@ -4850,12 +4900,16 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
       ui.close();
 
       // Custom manager returning { ok: false } without error message on downloadPack + readCachedFileBytes null guard
+      const hwZoomCalls = [];
       await ui.open({
         appMode: 'hunt',
         baseUrl: 'https://cdn.example/scanner-assets/v1/',
         cachesImpl: makeMockCacheStorage(),
         cryptoImpl: crypto.webcrypto,
-        storage: makeMemoryStorage(),
+        storage: {
+          getItem: () => { throw new Error('storage disabled'); },
+          setItem: () => { throw new Error('storage full'); }
+        },
         manager: {
           fetchManifest: async () => mfV3,
           getPackStatus: async () => ({
@@ -4866,12 +4920,64 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
           downloadPack: async () => ({ ok: false })
         },
         WorkerCtor: SpineMockWorker,
-        navigatorImpl: { onLine: true, mediaDevices: null },
+        navigatorImpl: {
+          onLine: true,
+          mediaDevices: {
+            async getUserMedia() {
+              const hwTrack = {
+                getCapabilities: () => ({ zoom: { min: 1, max: 4, step: 0.2 } }),
+                applyConstraints: async (c) => { hwZoomCalls.push(c); },
+                stop() {}
+              };
+              return { getTracks: () => [hwTrack], getVideoTracks: () => [hwTrack] };
+            }
+          }
+        },
         globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
       });
+      await domMap.get('scannerZoomBtn').trigger('click'); // 1× -> 2× hardware zoom
+      assert.equal(domMap.get('scannerVideo').style.transform, '');
+      assert.ok(hwZoomCalls.some((c) => c.advanced && c.advanced[0].zoom === 2));
       await ui.switchScanMode('spine');
+      assert.equal(domMap.get('scannerSpineLiveText').classList.contains('scanner-spine-live-err'), false);
       await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
       assert.equal(domMap.get('scannerSpineOptInText').textContent, 'Spine OCR download failed');
+      ui.close();
+
+      // Narrow hardware zoom range [1, 1.5] with DiskCrate.storage (safeGetItem/safeSetItem) + applyConstraints rejection
+      const safeMem = new Map();
+      await ui.open({
+        appMode: 'hunt',
+        baseUrl: 'https://cdn.example/scanner-assets/v1/',
+        cachesImpl: makeMockCacheStorage(),
+        cryptoImpl: crypto.webcrypto,
+        storage: {
+          safeGetItem: (k) => (safeMem.has(k) ? safeMem.get(k) : null),
+          safeSetItem: (k, v) => { safeMem.set(k, v); }
+        },
+        manager: {
+          fetchManifest: async () => mfV3,
+          getPackStatus: async () => ({ ready: true, requiredBytes: 0, installedBytes: 0, packs: mfV3.packs.map((p) => Object.assign({}, p, { installed: true, dependenciesInstalled: true, effectiveBytes: 0 })) }),
+          readCachedFileBytes: async () => shellWasm
+        },
+        WorkerCtor: SpineMockWorker,
+        navigatorImpl: {
+          onLine: true,
+          mediaDevices: {
+            async getUserMedia() {
+              const narrowTrack = {
+                getCapabilities: () => ({ zoom: { min: 1, max: 1.5 } }),
+                applyConstraints: async () => { throw new Error('zoom apply boom'); },
+                stop() {}
+              };
+              return { getTracks: () => [narrowTrack], getVideoTracks: () => [narrowTrack] };
+            }
+          }
+        },
+        globalObj: { navigator: { onLine: true }, Worker: SpineMockWorker, WebAssembly, caches: makeMockCacheStorage() }
+      });
+      await domMap.get('scannerZoomBtn').trigger('click');
+      assert.equal(domMap.get('scannerZoomValue').textContent, '1.5×');
       ui.close();
 
       await ui.open({

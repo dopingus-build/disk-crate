@@ -2102,21 +2102,39 @@ async function main() {
       await pageD.click('#scannerSpineOrientBtn');
       assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '⟳');
 
+      // Verify Viewfinder Zoom controls & independent Barcode vs Spine zoom persistence
+      assert.equal(await pageD.textContent('#scannerZoomBtn'), '1×');
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '1×');
+      await pageD.click('#scannerZoomBtn');
+      assert.equal(await pageD.textContent('#scannerZoomBtn'), '2×');
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '2×');
+      assert.equal(await pageD.inputValue('#scannerZoomSlider'), '2');
+      await pageD.click('#scannerZoomInBtn');
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '2.5×');
+      const spineDebugAfterZoom = await pageD.textContent('#scannerDebugText');
+      assert.ok(spineDebugAfterZoom.includes('zoom:'), `Expected zoom in debug text: ${spineDebugAfterZoom}`);
+
       await pageD.evaluate(() => { window.__e2eSpine = null; });
       await pageD.fill('#scannerManualInput', 'CPCA-1004');
       await pageD.click('#scannerManualSubmitBtn');
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Breath of Fire III OST'));
 
       await pageD.setViewportSize({ width: 375, height: 812 });
-      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode with Debug panel');
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode with Zoom & Debug panel');
       await pageD.setViewportSize({ width: 1280, height: 800 });
 
       await pageD.click('#scannerDebugToggleBtn');
       await pageD.waitForSelector('#scannerDebugPanel', { state: 'hidden' });
 
+      // Switching back to Barcode uses Barcode's independent zoom (1×), then switching back to Spine restores 2.5×
       await pageD.click('#scannerModeBarcodeBtn');
       await pageD.waitForSelector('#scannerSpineOrientBtn', { state: 'hidden' });
       await pageD.waitForSelector('#scannerSpineLiveBar', { state: 'hidden' });
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '1×');
+      await pageD.click('#scannerModeSpineBtn');
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '2.5×');
+      await pageD.click('#scannerModeBarcodeBtn');
+      assert.equal(await pageD.textContent('#scannerZoomValue'), '1×');
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
 

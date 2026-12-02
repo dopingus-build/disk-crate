@@ -119,6 +119,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  touch-action: none;
 }
 
 #scannerVideo {
@@ -127,6 +128,7 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transform-origin: center center;
   display: block;
   z-index: 1;
 }
@@ -764,6 +766,52 @@
   .scanner-batch-defaults {
     grid-template-columns: 1fr;
   }
+  .scanner-vf-controls {
+    gap: 4px;
+  }
+  .scanner-vf-btn {
+    min-width: 30px;
+    height: 30px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+}
+
+.scanner-zoom-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  min-width: 0;
+}
+
+.scanner-zoom-step-btn {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.scanner-zoom-slider {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.scanner-zoom-val {
+  flex: 0 0 auto;
+  min-width: 34px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: #7dd3fc;
 }
 
 .scanner-spine-live-bar {
