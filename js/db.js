@@ -7,11 +7,12 @@
   'use strict';
 
   const DB_NAME = 'disk_crate_db_v1';
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
   const STORE_TRACK_CACHE = 'track_cache';
   const STORE_MANUAL_TRACKS = 'manual_tracks';
   const STORE_OWNED_RELEASES = 'owned_releases';
   const STORE_SYNC_META = 'sync_meta';
+  const STORE_SCANNER_COVER_INDEX = 'scanner_cover_index';
 
   function normalizeCatNo(raw) {
     return String(raw || '').trim().replace(/[～〜]/g, '~').toUpperCase();
@@ -73,7 +74,8 @@
       [STORE_TRACK_CACHE]: new Map(),
       [STORE_MANUAL_TRACKS]: new Map(),
       [STORE_OWNED_RELEASES]: new Map(),
-      [STORE_SYNC_META]: new Map()
+      [STORE_SYNC_META]: new Map(),
+      [STORE_SCANNER_COVER_INDEX]: new Map()
     };
 
     let usingFallback = !idbFactory || typeof idbFactory.open !== 'function';
@@ -134,6 +136,9 @@
           }
           if (!db.objectStoreNames.contains(STORE_SYNC_META)) {
             db.createObjectStore(STORE_SYNC_META, { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains(STORE_SCANNER_COVER_INDEX)) {
+            db.createObjectStore(STORE_SCANNER_COVER_INDEX, { keyPath: 'entryKey' });
           }
         };
 
@@ -213,7 +218,8 @@
     }
 
     function putRecord(storeName, record) {
-      if (!record || !record.releaseKey) {
+      const keyField = storeName === STORE_SCANNER_COVER_INDEX ? 'entryKey' : 'releaseKey';
+      if (!record || !record[keyField]) {
         return Promise.resolve(null);
       }
       const clean = cloneRecord(record);
@@ -222,8 +228,8 @@
         'readwrite',
         function (store) { return store.put(clean); },
         function (map) {
-          map.set(clean.releaseKey, clean);
-          return clean.releaseKey;
+          map.set(clean[keyField], clean);
+          return clean[keyField];
         }
       ).then(function () {
         return clean;
@@ -498,6 +504,10 @@
       deleteManualTracks: function (releaseKey) { return deleteRecord(STORE_MANUAL_TRACKS, releaseKey); },
       getAllManualTracks: function () { return getAllRecords(STORE_MANUAL_TRACKS); },
       clearTrackStores: clearTrackStores,
+      getScannerCoverEntry: function (entryKey) { return getRecord(STORE_SCANNER_COVER_INDEX, entryKey); },
+      putScannerCoverEntry: function (record) { return putRecord(STORE_SCANNER_COVER_INDEX, record); },
+      deleteScannerCoverEntry: function (entryKey) { return deleteRecord(STORE_SCANNER_COVER_INDEX, entryKey); },
+      getAllScannerCoverEntries: function () { return getAllRecords(STORE_SCANNER_COVER_INDEX); },
       clearScannerCoverIndex: clearScannerCoverIndex,
       getOwnedRelease: getOwnedRelease,
       putOwnedRelease: putOwnedRelease,
@@ -524,6 +534,7 @@
       STORE_MANUAL_TRACKS: STORE_MANUAL_TRACKS,
       STORE_OWNED_RELEASES: STORE_OWNED_RELEASES,
       STORE_SYNC_META: STORE_SYNC_META,
+      STORE_SCANNER_COVER_INDEX: STORE_SCANNER_COVER_INDEX,
       createDbClient: createDbClient
     },
     defaultClient

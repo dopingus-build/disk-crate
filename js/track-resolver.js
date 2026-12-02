@@ -1229,27 +1229,125 @@
               }
             } catch (err) {}
 
-            const itCatNo = isCatNo ? normCat : '';
-            candidates.push({
-              artist: String(album.artistName || 'Unknown Artist').trim(),
-              artistJa: CJK_CHAR_REGEX.test(album.artistName || '') ? String(album.artistName).trim() : '',
-              title: String(album.collectionName).trim(),
-              titleJa: CJK_CHAR_REGEX.test(album.collectionName || '') ? String(album.collectionName).trim() : '',
-              catNo: itCatNo,
-              catNos: itCatNo ? [itCatNo] : [],
-              editionLabel: classifyItunesEdition(album.collectionName, false).label,
-              barcode: '',
-              mbid: '',
-              tracks: tracks,
-              trackSource: tracks.length > 0 ? 'itunes' : null,
-              coverUrl: album.artworkUrl100 ? String(album.artworkUrl100).replace('100x100bb', '600x600bb') : ''
-            });
+            candidates.push(buildItunesAlbumCandidate(album, tracks, isCatNo ? normCat : ''));
           }
         } catch (err) {}
       }
     }
 
     return candidates;
+  }
+
+  function resolveFetchImpl(options) {
+    if (options && options.fetchImpl !== undefined) return options.fetchImpl;
+    if (root && typeof root.fetch === 'function') return root.fetch;
+    return typeof fetch === 'function' ? fetch : null;
+  }
+
+  function buildItunesAlbumCandidate(album, tracks, fallbackCat) {
+    const itCatNo = fallbackCat || '';
+    const art = album.artworkUrl100 ? String(album.artworkUrl100).replace('100x100bb', '600x600bb') : '';
+    return {
+      artist: String(album.artistName || 'Unknown Artist').trim(),
+      artistJa: CJK_CHAR_REGEX.test(album.artistName || '') ? String(album.artistName).trim() : '',
+      title: String(album.collectionName || '').trim(),
+      titleJa: CJK_CHAR_REGEX.test(album.collectionName || '') ? String(album.collectionName).trim() : '',
+      catNo: itCatNo,
+      catNos: itCatNo ? [itCatNo] : [],
+      editionLabel: classifyItunesEdition(album.collectionName, false).label,
+      barcode: '',
+      mbid: '',
+      tracks: tracks,
+      trackSource: tracks.length > 0 ? 'itunes' : null,
+      coverUrl: art
+    };
+  }
+
+  async function lookupReleaseByMbid(mbid, opts) {
+    const id = String(mbid || '').trim().toLowerCase();
+    if (!VALID_UUID_REGEX.test(id)) return [];
+    const options = opts || {};
+    const fetchFn = resolveFetchImpl(options);
+    if (!fetchFn) return [];
+    const queue = options.queue || defaultMbQueue;
+    try {
+      const url = 'https://musicbrainz.org/ws/2/release/' + encodeURIComponent(id) + '?inc=recordings+artist-credits+media+labels&fmt=json';
+      const res = await queue.schedule(async function () {
+        return fetchFn(url, { headers: { Accept: 'application/json' } });
+      });
+      if (!res || !res.ok) return [];
+      const rel = await res.json();
+      if (!rel || !rel.id) return [];
+      const artistCredit = formatArtistCredit(rel['artist-credit']) || 'Unknown Artist';
+      const titleStr = String(rel.title || '').trim() || 'Untitled Release';
+      const catNos = extractMbCatNos(rel);
+      const catNoStr = catNos[0] || '';
+      const tracks = mapMbReleaseToTracks(rel, { artist: artistCredit, title: titleStr, regCatNo: catNoStr });
+      return [{
+        artist: artistCredit,
+        artistJa: CJK_CHAR_REGEX.test(artistCredit) ? artistCredit : '',
+        title: titleStr,
+        titleJa: CJK_CHAR_REGEX.test(titleStr) ? titleStr : '',
+        catNo: catNoStr,
+        catNos: catNos,
+        editionLabel: extractMbEditionLabel(rel),
+        barcode: cleanBarcodeDigits(rel.barcode),
+        mbid: String(rel.id),
+        tracks: tracks,
+        trackSource: tracks.length > 0 ? 'musicbrainz' : null,
+        coverUrl: 'https://coverartarchive.org/release/' + encodeURIComponent(String(rel.id)) + '/front-500'
+      }];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  async function lookupReleaseByItunesId(itunesId, opts) {
+    const id = String(itunesId || '').replace(/[^\d]/g, '');
+    if (!id) return [];
+    const options = opts || {};
+    const fetchFn = resolveFetchImpl(options);
+    if (!fetchFn) return [];
+    const country = options.country || 'jp';
+    try {
+      const res = await fetchFn(
+        'https://itunes.apple.com/lookup?id=' + encodeURIComponent(id) + '&country=' + encodeURIComponent(country) + '&entity=song'
+      );
+      if (!res || !res.ok) return [];
+      const data = await res.json();
+      const rows = Array.isArray(data && data.results) ? data.results : [];
+      const album = rows.find(function (r) { return r && (r.wrapperType === 'collection' || r.collectionName); });
+      if (!album || !album.collectionName) return [];
+      const tracks = mapItunesSongsToTracks(rows, { artist: album.artistName || '' }, false);
+      return [buildItunesAlbumCandidate(album, tracks, '')];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  async function lookupExternalReleaseReference(parsedRef, opts) {
+    const ref = parsedRef && typeof parsedRef === 'object' ? parsedRef : null;
+    if (!ref || !ref.kind || ref.kind === 'empty' || ref.kind === 'opaque-url') return [];
+    if (ref.kind === 'mbid') return lookupReleaseByMbid(ref.mbid, opts);
+    if (ref.kind === 'itunes') return lookupReleaseByItunesId(ref.itunesId, Object.assign({ country: ref.country || 'jp' }, opts || {}));
+    if (ref.kind === 'spotify') {
+      const options = opts || {};
+      const fetchFn = resolveFetchImpl(options);
+      if (!fetchFn || !ref.url) return [];
+      try {
+        const res = await fetchFn('https://open.spotify.com/oembed?url=' + encodeURIComponent(ref.url));
+        if (!res || !res.ok) return [];
+        const data = await res.json();
+        const title = data && data.title ? String(data.title).trim() : '';
+        return title ? lookupReleaseCandidates(title, opts) : [];
+      } catch (err) {
+        return [];
+      }
+    }
+    if (ref.kind === 'barcode') return lookupReleaseCandidates(ref.code, opts);
+    if (ref.kind === 'catno') return lookupReleaseCandidates(ref.code, Object.assign({ codeType: 'catno' }, opts || {}));
+    if (ref.kind === 'text') return lookupReleaseCandidates(ref.query, opts);
+    return [];
   }
 
   const trackResolverApi = {
@@ -1263,6 +1361,9 @@
     tryItunesTracks: tryItunesTracks,
     fetchTracksForItem: fetchTracksForItem,
     lookupReleaseCandidates: lookupReleaseCandidates,
+    lookupReleaseByMbid: lookupReleaseByMbid,
+    lookupReleaseByItunesId: lookupReleaseByItunesId,
+    lookupExternalReleaseReference: lookupExternalReleaseReference,
     parseTracklistText: parseTracklistText,
     formatTracklistForEdit: formatTracklistForEdit,
     classifyTrackVariant: classifyTrackVariant,

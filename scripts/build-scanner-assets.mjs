@@ -26,6 +26,10 @@ export const PPOCR_REC_SHA256 = '5ca59a096cf493d5fd5044b9ccc1bdea9229fbcf656bd76
 export const PPOCR_DICT_URL = 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/en_dict.txt';
 export const PPOCR_DICT_SHA256 = '5662df9d2d03f0e8ca0d3b0649d6acbab904b6a14b3d3521463c71c37c668ce3';
 
+export const MOBILECLIP_VERSION = 'mobileclip-s0-fp16';
+export const MOBILECLIP_VISION_URL = 'https://huggingface.co/Xenova/mobileclip_s0/resolve/main/onnx/vision_model_fp16.onnx';
+export const MOBILECLIP_VISION_SHA256 = '22b1d36ecc6837e8205aee05003440a25e1c1ee0c7e2945dbb9dd597211c59dc';
+
 /**
  * Encode an unsigned integer as LEB128 bytes.
  * @param {number} value
@@ -317,6 +321,42 @@ export async function extractCatnoOcrPack(options = {}) {
   };
 }
 
+/**
+ * Fetch (or read from `coverDir`) pinned MobileCLIP-S0 fp16 vision encoder ONNX model, verifying SHA-256 digest.
+ * @param {object} [options]
+ */
+export async function extractCoverEmbedPack(options = {}) {
+  const fetchFn = options.fetchImpl !== undefined
+    ? options.fetchImpl
+    : (typeof fetch === 'function' ? fetch : null);
+  const expectedSha = options.expectedSha256 || MOBILECLIP_VISION_SHA256;
+  let buf;
+  if (options.coverDir) {
+    const dirPath = path.resolve(options.coverDir);
+    const primaryPath = path.join(dirPath, 'mobileclip_s0_vision_fp16.onnx');
+    const filePath = fs.existsSync(primaryPath) ? primaryPath : path.join(dirPath, 'vision_model_fp16.onnx');
+    buf = fs.readFileSync(filePath);
+  } else {
+    buf = await resolveFetchBytes(fetchFn, options.modelUrl || MOBILECLIP_VISION_URL, 'mobileclip_s0_vision_fp16.onnx');
+  }
+  const sha = sha256HexSync(buf);
+  if (options.verifyFileDigests !== false && sha !== expectedSha) {
+    throw new Error(`mobileclip_s0_vision_fp16.onnx SHA-256 mismatch: expected ${expectedSha}, got ${sha}`);
+  }
+  return {
+    version: options.version || MOBILECLIP_VERSION,
+    files: [
+      {
+        path: 'cover-embed/mobileclip_s0_vision_fp16.onnx',
+        contentType: 'application/octet-stream',
+        bytes: buf.length,
+        sha256: sha,
+        data: buf
+      }
+    ]
+  };
+}
+
 function mapPackFiles(pack) {
   const files = Array.isArray(pack && pack.files) ? pack.files : [];
   return {
@@ -347,6 +387,9 @@ export function buildScannerManifest(wasmBytes, options = {}) {
     : null;
   const ocrPack = options.catnoOcrPack && Array.isArray(options.catnoOcrPack.files) && options.catnoOcrPack.files.length > 0
     ? options.catnoOcrPack
+    : null;
+  const coverEmbedPack = options.coverEmbedPack && Array.isArray(options.coverEmbedPack.files) && options.coverEmbedPack.files.length > 0
+    ? options.coverEmbedPack
     : null;
 
   const bcMeta = mapPackFiles(barcodePack);
@@ -438,21 +481,37 @@ export function buildScannerManifest(wasmBytes, options = {}) {
     });
   }
 
-  packs.push({
-    id: 'cover-embed',
-    title: 'Front-Cover Visual Matcher Pack',
-    description: 'Closed-set int8 vision embeddings with dual full/obi-crop index (Planned Stage 3c).',
-    stage: '3c',
-    required: false,
-    available: false,
-    version: 'planned-3c',
-    totalBytes: 0,
-    files: []
-  });
+  if (coverEmbedPack) {
+    const coverMeta = mapPackFiles(coverEmbedPack);
+    packs.push({
+      id: 'cover-embed',
+      title: 'Front-Cover Visual Matcher Pack (MobileCLIP-S0)',
+      description: 'Closed-set MobileCLIP-S0 fp16 embedder with adaptive 3-crop matching for obis, stickers & glare.',
+      stage: '3c',
+      required: false,
+      dependsOn: ['onnx-runtime'],
+      available: true,
+      version: coverEmbedPack.version || MOBILECLIP_VERSION,
+      totalBytes: coverMeta.totalBytes,
+      files: coverMeta.files
+    });
+  } else {
+    packs.push({
+      id: 'cover-embed',
+      title: 'Front-Cover Visual Matcher Pack',
+      description: 'Closed-set int8 vision embeddings with dual full/obi-crop index (Planned Stage 3c).',
+      stage: '3c',
+      required: false,
+      available: false,
+      version: 'planned-3c',
+      totalBytes: 0,
+      files: []
+    });
+  }
 
   return {
     schemaVersion: 1,
-    releaseTag: options.releaseTag || (ocrPack ? 'scanner-assets-v3' : barcodePack ? 'scanner-assets-v2' : 'scanner-assets-v1'),
+    releaseTag: options.releaseTag || (coverEmbedPack ? 'scanner-assets-v4' : ocrPack ? 'scanner-assets-v3' : barcodePack ? 'scanner-assets-v2' : 'scanner-assets-v1'),
     packs: packs
   };
 }
@@ -478,6 +537,11 @@ function parseArgs(argv) {
     } else if (arg === '--ocr-dir' && argv[i + 1]) {
       out.ocrDir = argv[++i];
       out.includeCatnoOcr = true;
+    } else if (arg === '--include-cover-embed') {
+      out.includeCoverEmbed = true;
+    } else if (arg === '--cover-dir' && argv[i + 1]) {
+      out.coverDir = argv[++i];
+      out.includeCoverEmbed = true;
     } else if (arg === '--release-tag' && argv[i + 1]) {
       out.releaseTag = argv[++i];
     }
@@ -486,9 +550,9 @@ function parseArgs(argv) {
 }
 
 export async function runCli(argv = process.argv.slice(2), cliOpts = {}) {
-  const { outDir, tarPath, includeBarcodeWasm, barcodeTgz, includeCatnoOcr, ortTgz, ocrDir, releaseTag } = parseArgs(argv);
+  const { outDir, tarPath, includeBarcodeWasm, barcodeTgz, includeCatnoOcr, ortTgz, ocrDir, includeCoverEmbed, coverDir, releaseTag } = parseArgs(argv);
   if (!outDir) {
-    throw new Error('Usage: node scripts/build-scanner-assets.mjs --out <dir> [--tar <tarPath>] [--include-barcode-wasm] [--include-catno-ocr]');
+    throw new Error('Usage: node scripts/build-scanner-assets.mjs --out <dir> [--tar <tarPath>] [--include-barcode-wasm] [--include-catno-ocr] [--include-cover-embed]');
   }
 
   const resolvedOut = path.resolve(outDir);
@@ -515,7 +579,8 @@ export async function runCli(argv = process.argv.slice(2), cliOpts = {}) {
 
   let onnxRuntimePack = null;
   let catnoOcrPack = null;
-  if (includeCatnoOcr) {
+  let coverEmbedPack = null;
+  if (includeCatnoOcr || includeCoverEmbed) {
     onnxRuntimePack = await extractOnnxRuntimePack({
       tarballPath: ortTgz,
       fetchImpl: cliOpts.fetchImpl,
@@ -523,8 +588,17 @@ export async function runCli(argv = process.argv.slice(2), cliOpts = {}) {
       verifyFileDigests: cliOpts.verifyFileDigests,
       skipWasmValidate: cliOpts.skipWasmValidate
     });
+  }
+  if (includeCatnoOcr) {
     catnoOcrPack = await extractCatnoOcrPack({
       ocrDir: ocrDir,
+      fetchImpl: cliOpts.fetchImpl,
+      verifyFileDigests: cliOpts.verifyFileDigests
+    });
+  }
+  if (includeCoverEmbed) {
+    coverEmbedPack = await extractCoverEmbedPack({
+      coverDir: coverDir,
       fetchImpl: cliOpts.fetchImpl,
       verifyFileDigests: cliOpts.verifyFileDigests
     });
@@ -534,6 +608,7 @@ export async function runCli(argv = process.argv.slice(2), cliOpts = {}) {
     barcodePack: barcodePack,
     onnxRuntimePack: onnxRuntimePack,
     catnoOcrPack: catnoOcrPack,
+    coverEmbedPack: coverEmbedPack,
     releaseTag: releaseTag
   });
   const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
@@ -560,6 +635,7 @@ export async function runCli(argv = process.argv.slice(2), cliOpts = {}) {
   writePackFiles(barcodePack, 'barcode-wasm');
   writePackFiles(onnxRuntimePack, 'onnx-runtime');
   writePackFiles(catnoOcrPack, 'catno-ocr');
+  writePackFiles(coverEmbedPack, 'cover-embed');
 
   fs.writeFileSync(path.join(resolvedOut, 'SHA256SUMS.txt'), checksumLines.join('\n') + '\n', 'utf8');
 

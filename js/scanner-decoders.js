@@ -726,6 +726,228 @@
     };
   }
 
+  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function encodeInt8Base64(int8Arr) {
+    if (!int8Arr || !int8Arr.length) return '';
+    const bytes = new Uint8Array(int8Arr.buffer, int8Arr.byteOffset, int8Arr.byteLength);
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const b0 = bytes[i];
+      const has1 = i + 1 < bytes.length;
+      const has2 = i + 2 < bytes.length;
+      const b1 = has1 ? bytes[i + 1] : 0;
+      const b2 = has2 ? bytes[i + 2] : 0;
+      out += B64_CHARS[b0 >> 2];
+      out += B64_CHARS[((b0 & 3) << 4) | (b1 >> 4)];
+      out += has1 ? B64_CHARS[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+      out += has2 ? B64_CHARS[b2 & 63] : '=';
+    }
+    return out;
+  }
+
+  function decodeInt8Base64(b64) {
+    const clean = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '');
+    if (!clean) return new Int8Array(0);
+    const outLen = Math.floor((clean.length * 3) / 4);
+    const bytes = new Uint8Array(outLen);
+    let bi = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const c0 = B64_CHARS.indexOf(clean[i]);
+      const c1 = B64_CHARS.indexOf(clean[i + 1]);
+      const c2 = i + 2 < clean.length ? B64_CHARS.indexOf(clean[i + 2]) : 0;
+      const c3 = i + 3 < clean.length ? B64_CHARS.indexOf(clean[i + 3]) : 0;
+      const triplet = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+      if (bi < bytes.length) bytes[bi++] = (triplet >> 16) & 255;
+      if (bi < bytes.length) bytes[bi++] = (triplet >> 8) & 255;
+      if (bi < bytes.length) bytes[bi++] = triplet & 255;
+    }
+    return new Int8Array(bytes.buffer);
+  }
+
+  function toInt8Vec(val) {
+    if (!val) return null;
+    if (typeof val === 'string') return decodeInt8Base64(val);
+    return val;
+  }
+
+  function cosineInt8(a, b) {
+    if (!a || !b || !a.length || a.length !== b.length) return 0;
+    let dot = 0;
+    let na = 0;
+    let nb = 0;
+    for (let i = 0; i < a.length; i++) {
+      const av = a[i];
+      const bv = b[i];
+      dot += av * bv;
+      na += av * av;
+      nb += bv * bv;
+    }
+    const denom = Math.sqrt(na * nb);
+    return denom > 0 ? dot / denom : 0;
+  }
+
+  const COVER_CROPS = ['full', 'right80', 'top75'];
+
+  /**
+   * Rank closed-set cover embeddings using adaptive multi-crop similarity and release-level deduplication.
+   * @param {{ full?: Int8Array|string, right80?: Int8Array|string, top75?: Int8Array|string }} queryVectors
+   * @param {Array<object>} indexEntries
+   * @param {{ maxResults?: number }} [opts]
+   */
+  function rankCoverMatches(queryVectors, indexEntries, opts) {
+    const qRaw = queryVectors || {};
+    const qVecs = {};
+    COVER_CROPS.forEach(function (crop) {
+      const v = toInt8Vec(qRaw[crop]);
+      if (v && v.length > 0) qVecs[crop] = v;
+    });
+
+    const list = Array.isArray(indexEntries) ? indexEntries : [];
+    const byRelease = new Map();
+
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      const eVecs = entry && entry.vectors;
+      if (!eVecs) continue;
+      let bestScore = -1;
+      let bestCrop = '';
+      for (let c = 0; c < COVER_CROPS.length; c++) {
+        const crop = COVER_CROPS[c];
+        const qv = qVecs[crop];
+        if (!qv || !eVecs[crop]) continue;
+        const ev = toInt8Vec(eVecs[crop]);
+        const s = cosineInt8(qv, ev);
+        if (s > bestScore) {
+          bestScore = s;
+          bestCrop = crop;
+        }
+      }
+      if (!bestCrop) continue;
+      const relKey = (entry.scope || 'hunt') + ':' + entry.itemId;
+      const prev = byRelease.get(relKey);
+      if (!prev || bestScore > prev.score) {
+        byRelease.set(relKey, {
+          entryKey: entry.entryKey,
+          scope: entry.scope || 'hunt',
+          itemId: entry.itemId,
+          title: entry.title || '',
+          artist: entry.artist || '',
+          catNo: entry.catNo || '',
+          variantLabel: entry.variantLabel || '',
+          coverUrl: entry.coverUrl || '',
+          matchedCrop: bestCrop,
+          score: Number(bestScore.toFixed(4))
+        });
+      }
+    }
+
+    const sorted = Array.from(byRelease.values()).sort(function (a, b) {
+      return b.score - a.score;
+    });
+    const limit = opts && opts.maxResults > 0 ? opts.maxResults : 3;
+    const topMatches = sorted.slice(0, limit);
+    const bestScore = topMatches[0] ? topMatches[0].score : 0;
+    const secondScore = topMatches[1] ? topMatches[1].score : 0;
+    const margin = Number((bestScore - secondScore).toFixed(4));
+    const hasMultiQuery = !!(qVecs.right80 || qVecs.top75);
+    const needsMultiCrop = !hasMultiQuery && !(bestScore >= 0.72 && margin >= 0.08);
+    const confidence =
+      (bestScore >= 0.68 && margin >= 0.06) || (bestScore >= 0.76 && margin >= 0.03)
+        ? 'high'
+        : bestScore >= 0.56
+          ? 'medium'
+          : 'low';
+
+    return {
+      topMatches: topMatches,
+      bestScore: bestScore,
+      secondScore: secondScore,
+      margin: margin,
+      confidence: confidence,
+      needsMultiCrop: needsMultiCrop
+    };
+  }
+
+  /**
+   * Parse URLs, "Title + URL" pastes, catalog numbers, or titles pasted back from Google Lens.
+   * @param {string} rawInput
+   */
+  function parseExternalReleaseInput(rawInput) {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return { kind: 'empty', raw: '' };
+
+    const mbMatch = raw.match(/musicbrainz\.org\/release\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    if (mbMatch) {
+      return { kind: 'mbid', mbid: mbMatch[1].toLowerCase(), raw: raw };
+    }
+
+    const itunesMatch = raw.match(/(?:music|itunes)\.apple\.com\/(?:([a-z]{2})\/)?album\/(?:[^/?#]+\/)?(?:id)?(\d{5,})/i);
+    if (itunesMatch) {
+      return {
+        kind: 'itunes',
+        itunesId: itunesMatch[2],
+        country: (itunesMatch[1] || 'jp').toLowerCase(),
+        raw: raw
+      };
+    }
+
+    const spotifyMatch = raw.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?album\/([a-zA-Z0-9]+)/i);
+    if (spotifyMatch) {
+      return {
+        kind: 'spotify',
+        url: 'https://open.spotify.com/album/' + spotifyMatch[1],
+        raw: raw
+      };
+    }
+
+    const barcodeRe = /(?:^|[^\d])((?:45|49)\d{11}|\d{13})(?=[^\d]|$)/g;
+    let bcMatch;
+    while ((bcMatch = barcodeRe.exec(raw)) !== null) {
+      if (validateBarcodeChecksum(bcMatch[1])) {
+        return { kind: 'barcode', code: bcMatch[1], raw: raw };
+      }
+    }
+
+    const catMatch = raw.match(/(?:^|[^A-Z0-9])([A-Z]{2,6}-\d{3,6}(?:[~～〜\/][A-Z0-9]{1,4})?)(?=[^A-Z0-9]|$)/i);
+    if (catMatch) {
+      return {
+        kind: 'catno',
+        code: catMatch[1].replace(/[～〜]/g, '~').toUpperCase(),
+        raw: raw
+      };
+    }
+
+    const discogsMatch = raw.match(/discogs\.com\/(?:[a-z]{2}\/)?(?:release|master)\/\d+-([^/?#]+)/i);
+    if (discogsMatch) {
+      let decodedSlug = discogsMatch[1];
+      try { decodedSlug = decodeURIComponent(decodedSlug); } catch (e) {}
+      const slugQuery = decodedSlug.replace(/[-_+]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return { kind: 'text', query: slugQuery, sourceHint: 'discogs', raw: raw };
+    }
+
+    const cleanedText = raw
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .replace(/\s*[-|｜]\s*(?:Tower Records.*|Amazon\.co\.jp.*|HMV.*|CDJapan.*|Surugaya.*|駿河屋.*|楽天ブックス.*|Discogs.*)$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleanedText.length >= 2) {
+      return { kind: 'text', query: cleanedText, raw: raw };
+    }
+
+    if (/^https?:\/\//i.test(raw)) {
+      const host = raw.replace(/^https?:\/\/([^/?#]+).*$/i, '$1');
+      return {
+        kind: 'opaque-url',
+        host: host,
+        message: 'That store link hides the title/catalog # — copy the album title or catalog # from the page, or pick a MusicBrainz, Apple Music, Spotify, CDJapan, or Discogs link in Google Lens.',
+        raw: raw
+      };
+    }
+
+    return { kind: 'text', query: raw, raw: raw };
+  }
+
   const exported = {
     computeGs1CheckDigit: computeGs1CheckDigit,
     validateBarcodeChecksum: validateBarcodeChecksum,
@@ -734,7 +956,12 @@
     extractSpineCatalogCandidates: extractSpineCatalogCandidates,
     createSpineConsensusBuffer: createSpineConsensusBuffer,
     createScanCooldown: createScanCooldown,
-    createScanBatchQueue: createScanBatchQueue
+    createScanBatchQueue: createScanBatchQueue,
+    encodeInt8Base64: encodeInt8Base64,
+    decodeInt8Base64: decodeInt8Base64,
+    cosineInt8: cosineInt8,
+    rankCoverMatches: rankCoverMatches,
+    parseExternalReleaseInput: parseExternalReleaseInput
   };
 
   if (root) {

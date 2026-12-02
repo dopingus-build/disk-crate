@@ -1740,3 +1740,272 @@ describe('Smart Paste Parser & Variant-Aware Track Matcher (js/track-resolver.js
     assert.equal(seenM3[0], 'catno:M3-2024');
   });
 });
+
+describe('Phase 3c External Release Lookup (MBID, iTunes ID, Spotify oEmbed, External Ref)', () => {
+  it('resolves direct MusicBrainz release UUIDs and handles invalid/failing responses', async () => {
+    const queue = trackResolver.createRateLimitedQueue(0);
+    assert.deepEqual(await trackResolver.lookupReleaseByMbid(null), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByMbid('not-a-uuid'), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByMbid('11111111-1111-4111-8111-111111111111', { fetchImpl: null, queue }), []);
+
+    const errHttp = await trackResolver.lookupReleaseByMbid('11111111-1111-4111-8111-111111111111', {
+      queue,
+      fetchImpl: async () => ({ ok: false, status: 404 })
+    });
+    assert.deepEqual(errHttp, []);
+
+    const missingId = await trackResolver.lookupReleaseByMbid('11111111-1111-4111-8111-111111111111', {
+      queue,
+      fetchImpl: async () => ({ ok: true, json: async () => ({}) })
+    });
+    assert.deepEqual(missingId, []);
+
+    const threw = await trackResolver.lookupReleaseByMbid('11111111-1111-4111-8111-111111111111', {
+      queue,
+      fetchImpl: async () => { throw new Error('network'); }
+    });
+    assert.deepEqual(threw, []);
+
+    const cjkRes = await trackResolver.lookupReleaseByMbid('22222222-2222-4222-8222-222222222222', {
+      queue,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          id: '22222222-2222-4222-8222-222222222222',
+          title: '蒼の旋律',
+          barcode: '4988002-526055',
+          disambiguation: '初回生産限定盤',
+          'artist-credit': [{ name: '藍井エイル' }],
+          'label-info': [{ 'catalog-number': 'VVCL-2656' }],
+          media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: 'Track 1', length: 200000 }] }]
+        })
+      })
+    });
+    assert.equal(cjkRes.length, 1);
+    assert.equal(cjkRes[0].artistJa, '藍井エイル');
+    assert.equal(cjkRes[0].titleJa, '蒼の旋律');
+    assert.equal(cjkRes[0].catNo, 'VVCL-2656');
+    assert.equal(cjkRes[0].barcode, '4988002526055');
+    assert.equal(cjkRes[0].trackSource, 'musicbrainz');
+    assert.ok(cjkRes[0].coverUrl.includes('22222222-2222-4222-8222-222222222222'));
+
+    const minMbRes = await trackResolver.lookupReleaseByMbid('22222222-2222-4222-8222-222222222223', {
+      queue,
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          id: '22222222-2222-4222-8222-222222222223',
+          title: 'ASCII Album',
+          'artist-credit': [{ name: 'ASCII Artist' }],
+          'label-info': [{ 'catalog-number': '[none]' }, null],
+          media: [{ position: 1, format: 'CD', tracks: [{ position: 1, title: '' }] }]
+        })
+      })
+    });
+    assert.equal(minMbRes[0].artist, 'ASCII Artist');
+    assert.equal(minMbRes[0].artistJa, '');
+    assert.equal(minMbRes[0].titleJa, '');
+    assert.equal(minMbRes[0].catNo, '');
+    assert.equal(minMbRes[0].trackSource, null);
+
+    const emptyMbRes = await trackResolver.lookupReleaseByMbid('22222222-2222-4222-8222-222222222224', {
+      queue,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ id: '22222222-2222-4222-8222-222222222224' }) })
+    });
+    assert.equal(emptyMbRes[0].artist, 'Unknown Artist');
+    assert.equal(emptyMbRes[0].title, 'Untitled Release');
+  });
+
+  it('resolves iTunes collection IDs and delegates external reference kinds cleanly', async () => {
+    const queue = trackResolver.createRateLimitedQueue(0);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId(null), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('abc'), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345', { fetchImpl: null }), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345', { fetchImpl: async () => ({ ok: false, status: 500 }) }), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345', { fetchImpl: async () => ({ ok: true, json: async () => ({ results: null }) }) }), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345', { fetchImpl: async () => ({ ok: true, json: async () => ({ results: [null, { wrapperType: 'artist' }] }) }) }), []);
+    assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345', { fetchImpl: async () => { throw new Error('boom'); } }), []);
+
+    const minIt = await trackResolver.lookupReleaseByItunesId('888', {
+      country: '',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          results: [
+            { wrapperType: 'collection', collectionId: 888, collectionName: 'Min Album', artworkUrl100: 'https://img/plain.jpg' },
+            { wrapperType: 'track', discNumber: 1, trackNumber: 1, trackName: '' },
+            { wrapperType: 'track', discNumber: 1, trackNumber: 2, trackName: 'Bonus' }
+          ]
+        })
+      })
+    });
+    assert.equal(minIt[0].artist, 'Unknown Artist');
+    assert.equal(minIt[0].artistJa, '');
+    assert.equal(minIt[0].titleJa, '');
+    assert.equal(minIt[0].coverUrl, 'https://img/plain.jpg');
+    assert.equal(minIt[0].tracks.length, 1);
+
+    const emptyItName = await trackResolver.lookupReleaseByItunesId('889', {
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ results: [{ wrapperType: 'collection', collectionId: 889 }] })
+      })
+    });
+    assert.deepEqual(emptyItName, []);
+
+    const itRes = await trackResolver.lookupReleaseByItunesId('999888777', {
+      country: 'jp',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          results: [
+            { wrapperType: 'collection', collectionId: 999888777, collectionName: 'MAGICAL DESTROYER', artistName: '愛美', artworkUrl100: 'https://img/100x100bb.jpg' },
+            { wrapperType: 'track', trackNumber: 1, trackName: 'MAGICAL DESTROYER', trackTimeMillis: 195000 }
+          ]
+        })
+      })
+    });
+    assert.equal(itRes.length, 1);
+    assert.equal(itRes[0].coverUrl, 'https://img/600x600bb.jpg');
+    assert.equal(itRes[0].tracks.length, 1);
+    assert.equal(itRes[0].trackSource, 'itunes');
+
+    // lookupExternalReleaseReference across all kinds
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference(null), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'empty' }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'opaque-url' }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'unknown-kind' }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/abc' }, { fetchImpl: null }), []);
+
+    const seenUrls = [];
+    const fetchAll = async (url) => {
+      const s = String(url);
+      seenUrls.push(s);
+      if (s.includes('open.spotify.com/oembed')) {
+        if (s.includes('fail')) return { ok: false, status: 404 };
+        if (s.includes('throw')) throw new Error('oembed fail');
+        if (s.includes('empty')) return { ok: true, json: async () => ({}) };
+        return { ok: true, json: async () => ({ title: 'SCOPE - EP' }) };
+      }
+      if (s.includes('musicbrainz.org/ws/2/release/33333333')) {
+        return { ok: true, json: async () => ({ id: '33333333-3333-4333-8333-333333333333', title: 'MB Direct', 'artist-credit': [{ name: 'Act' }], media: [] }) };
+      }
+      if (s.includes('itunes.apple.com/lookup')) {
+        return { ok: true, json: async () => ({ results: [{ wrapperType: 'collection', collectionId: 555, collectionName: 'IT Album', artistName: 'IT Act' }] }) };
+      }
+      if (s.includes('musicbrainz.org/ws/2/release/?query=')) {
+        return { ok: true, json: async () => ({ releases: [{ id: '44444444-4444-4444-8444-444444444444', title: 'Matched Title', 'artist-credit': [{ name: 'Act' }], 'label-info': [{ 'catalog-number': 'VVCL-2656' }] }] }) };
+      }
+      if (s.includes('musicbrainz.org/ws/2/release/44444444')) {
+        return { ok: true, json: async () => ({ id: '44444444-4444-4444-8444-444444444444', title: 'Matched Title', 'artist-credit': [{ name: 'Act' }], media: [] }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const mbRef = await trackResolver.lookupExternalReleaseReference({ kind: 'mbid', mbid: '33333333-3333-4333-8333-333333333333' }, { queue, fetchImpl: fetchAll });
+    assert.equal(mbRef[0].title, 'MB Direct');
+
+    const itRef = await trackResolver.lookupExternalReleaseReference({ kind: 'itunes', itunesId: '555' }, { queue, fetchImpl: fetchAll });
+    assert.equal(itRef[0].title, 'IT Album');
+
+    const spRef = await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/ok' }, { queue, fetchImpl: fetchAll });
+    assert.equal(spRef[0].title, 'Matched Title');
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/fail' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/throw' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/empty' }, { queue, fetchImpl: fetchAll }), []);
+
+    const bcRef = await trackResolver.lookupExternalReleaseReference({ kind: 'barcode', code: '4988002526055' }, { queue, fetchImpl: fetchAll });
+    assert.equal(bcRef[0].title, 'Matched Title');
+
+    const catRef = await trackResolver.lookupExternalReleaseReference({ kind: 'catno', code: 'VVCL-2656' }, { queue, fetchImpl: fetchAll });
+    assert.equal(catRef[0].title, 'Matched Title');
+
+    const txtRef = await trackResolver.lookupExternalReleaseReference({ kind: 'text', query: 'Aimer SCOPE' }, { queue, fetchImpl: fetchAll });
+    assert.equal(txtRef[0].title, 'Matched Title');
+
+    const spAuthorRef = await trackResolver.lookupExternalReleaseReference(
+      { kind: 'spotify', url: 'https://open.spotify.com/album/authorOnly' },
+      {
+        queue,
+        fetchImpl: async (u) => {
+          if (String(u).includes('open.spotify.com/oembed')) {
+            return { ok: true, json: async () => ({ title: 'SCOPE', author_name: 'Aimer' }) };
+          }
+          return fetchAll(u);
+        }
+      }
+    );
+    assert.equal(spAuthorRef[0].title, 'Matched Title');
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'mbid' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'itunes' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'barcode' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'catno' }, { queue, fetchImpl: fetchAll }), []);
+    assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'text' }, { queue, fetchImpl: fetchAll }), []);
+
+    // Extra branch coverage: missing retry-after header, Pseudo barcode dedup, JP Promotion scoring, sparse media, omitted opts & parseTracklistText
+    let promoAttempt = 0;
+    const dedupRes = await trackResolver.lookupReleaseCandidates('4988002526055', {
+      queue,
+      respectRetryAfter: true,
+      retryDelayMs: 0,
+      sleepFn: async () => {},
+      fetchImpl: async (u) => {
+        const s = String(u);
+        if (s.includes('/ws/2/release/?query=') && promoAttempt === 0) {
+          promoAttempt++;
+          return { ok: false, status: 503 };
+        }
+        if (s.includes('/ws/2/release/?query=')) {
+          return {
+            ok: true,
+            json: async () => ({
+              releases: [
+                { id: 'aaaa0000-0000-4000-8000-000000000001', title: 'OffUS', status: 'Official', country: 'US', barcode: '4988002526055', 'artist-credit': [{ name: 'A' }] },
+                { id: 'aaaa0000-0000-4000-8000-000000000002', title: 'PseudoDup', status: 'Pseudo-Release', country: 'JP', barcode: '4988002526055', 'artist-credit': [{ name: 'A' }] },
+                { id: 'aaaa0000-0000-4000-8000-000000000003', title: 'PromoJP', status: 'Promotion', country: 'JP', barcode: '4988002526056', 'artist-credit': [{ name: 'A' }] }
+              ]
+            })
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            id: s.split('/release/')[1].split('?')[0],
+            title: 'Detailed',
+            media: [null, { format: '' }, { format: 'CD', tracks: [{ position: 1, title: 'T1' }] }]
+          })
+        };
+      }
+    });
+    assert.equal(dedupRes.some((r) => r.mbid === 'aaaa0000-0000-4000-8000-000000000002'), false);
+    assert.equal(dedupRes.length, 2);
+
+    const origGlobalFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+    try {
+      assert.deepEqual(await trackResolver.lookupReleaseByMbid('11111111-1111-4111-8111-111111111111'), []);
+      assert.deepEqual(await trackResolver.lookupReleaseByItunesId('12345'), []);
+      assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'itunes', itunesId: '555', country: 'us' }), []);
+      assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'spotify', url: 'https://open.spotify.com/album/ok' }), []);
+      assert.deepEqual(await trackResolver.lookupExternalReleaseReference({ kind: 'catno', code: 'VVCL-2656' }), []);
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+    }
+
+    const parsedLong = trackResolver.parseTracklistText('Disc 2\n1. Long Jam 1:02:03\nCD:\n2. Song [Live Version]\n3. Song（Acoustic）');
+    assert.equal(parsedLong.length, 3);
+    assert.equal(parsedLong[0].disc, 2);
+    assert.equal(parsedLong[0].durationMs, 3723000);
+    const cmpVar = trackResolver.compareTrackLists(
+      [{ title: '' }, { title: 'Song [Live Version]' }, { title: 'Track', titleJa: '青 空' }],
+      [{ title: 'Song（Acoustic）' }, { title: 'Song [Live Version]' }, { title: 'Other', titleJa: '青空' }]
+    );
+    assert.equal(cmpVar.exactCount, 2);
+    assert.equal(cmpVar.variantCount, 0);
+    const cmpOnlyVar = trackResolver.compareTrackLists(
+      [{ title: 'Song [Live Version]' }],
+      [{ title: 'Song (Instrumental)' }]
+    );
+    assert.equal(cmpOnlyVar.variantCount, 1);
+  });
+});

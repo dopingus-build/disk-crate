@@ -48,8 +48,18 @@
     let spineDebugOpen = false;
     let lastSpineCropMeta = null;
     let lastSpineDebugImg = null;
+    let workerCoverReady = false;
+    let workerCoverPromise = null;
+    let coverOptInPending = false;
+    let lastCoverCapturedDataUrl = '';
+    let lastCoverCapturedRgba = null;
+    let lastCoverMatchResult = null;
+    let coverIndexEntries = [];
+    let coverSyncInFlight = false;
+    const COVER_MODEL_VERSION = 'mobileclip-s0-fp16';
     const ZOOM_STORAGE_BARCODE = 'disk_crate_scanner_zoom_barcode';
     const ZOOM_STORAGE_SPINE = 'disk_crate_scanner_zoom_spine';
+    const ZOOM_STORAGE_COVER = 'disk_crate_scanner_zoom_cover';
     let zoomEngine = 'digital';
     let zoomMin = 1;
     let zoomMax = 3;
@@ -59,6 +69,9 @@
     let pinchStartZoom = 1;
     let pendingInitResolve = null;
     let pendingOcrResolve = null;
+    let pendingCoverResolve = null;
+    const pendingEmbedResolvers = new Map();
+    let embedRequestSeq = 0;
     let spineConsensus = null;
     let batchMode = false;
     let soundEnabled = false;
@@ -191,6 +204,13 @@
       setLivePill(online ? 'idle' : 'offline', online ? 'Idle' : 'Offline');
     }
 
+    function rejectPendingEmbeds() {
+      pendingEmbedResolvers.forEach(function (resFn) {
+        resFn(null);
+      });
+      pendingEmbedResolvers.clear();
+    }
+
     function teardownWorkerAndCamera() {
       stopCameraOnly();
       nativeDetector = null;
@@ -198,6 +218,9 @@
       workerOcrReady = false;
       workerOcrPromise = null;
       spineOptInPending = false;
+      workerCoverReady = false;
+      workerCoverPromise = null;
+      coverOptInPending = false;
       spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       spineVerticalFlip = false;
@@ -214,6 +237,12 @@
         pendingOcrResolve = null;
         resOcr(false);
       }
+      if (pendingCoverResolve) {
+        const resCov = pendingCoverResolve;
+        pendingCoverResolve = null;
+        resCov(false);
+      }
+      rejectPendingEmbeds();
       if (activeWorker) {
         try {
           if (typeof activeWorker.postMessage === 'function') {
@@ -340,8 +369,28 @@
       if (lbl && lbl.classList) lbl.classList.toggle('hidden', !!text);
     }
 
+    function setCoverStatus(text, isError) {
+      const el = getEl('scannerCoverIndexSummary');
+      if (!el) return;
+      el.textContent = text;
+      if (el.classList) el.classList.toggle('scanner-spine-live-err', !!isError);
+    }
+
+    function setLensHint(text) {
+      const el = getEl('scannerLensHint');
+      if (!el) return;
+      el.textContent = text || '';
+      if (el.classList) el.classList.toggle('hidden', !text);
+    }
+
+    function getZoomStorageKey(mode) {
+      if (mode === 'spine') return ZOOM_STORAGE_SPINE;
+      if (mode === 'cover') return ZOOM_STORAGE_COVER;
+      return ZOOM_STORAGE_BARCODE;
+    }
+
     function readSavedZoom(mode) {
-      const key = mode === 'spine' ? ZOOM_STORAGE_SPINE : ZOOM_STORAGE_BARCODE;
+      const key = getZoomStorageKey(mode);
       const st = currentContext.storage;
       try {
         const valStr = st && typeof st.safeGetItem === 'function'
@@ -357,7 +406,7 @@
     }
 
     function writeSavedZoom(mode, val) {
-      const key = mode === 'spine' ? ZOOM_STORAGE_SPINE : ZOOM_STORAGE_BARCODE;
+      const key = getZoomStorageKey(mode);
       const st = currentContext.storage;
       try {
         const str = val.toFixed(1);
@@ -479,8 +528,10 @@
     function updateScanModeUi() {
       const bcBtn = getEl('scannerModeBarcodeBtn');
       const spBtn = getEl('scannerModeSpineBtn');
+      const covBtn = getEl('scannerModeCoverBtn');
       if (bcBtn && bcBtn.classList) bcBtn.classList.toggle('active', scanMode === 'barcode');
       if (spBtn && spBtn.classList) spBtn.classList.toggle('active', scanMode === 'spine');
+      if (covBtn && covBtn.classList) covBtn.classList.toggle('active', scanMode === 'cover');
 
       const orientBtn = getEl('scannerSpineOrientBtn');
       if (orientBtn) {
@@ -502,14 +553,17 @@
       const lbl = getEl('scannerReticleLabel');
       if (ret && ret.classList) {
         ret.classList.toggle('scanner-reticle--square', scanMode === 'barcode' && squareReticle);
+        ret.classList.toggle('scanner-reticle--cover', scanMode === 'cover');
         ret.classList.toggle('scanner-reticle--spine-auto', scanMode === 'spine' && spineOrientation === 'auto');
         ret.classList.toggle('scanner-reticle--spine-h', scanMode === 'spine' && spineOrientation === 'horizontal');
         ret.classList.toggle('scanner-reticle--spine-v', scanMode === 'spine' && spineOrientation === 'vertical');
       }
       if (lbl) {
-        lbl.textContent = scanMode === 'spine'
-          ? (spineOrientation === 'auto' ? 'Align Catalog #' : spineOrientation === 'horizontal' ? 'Horizontal Text (0°)' : 'Vertical Text (±90°)')
-          : (squareReticle ? 'Align Front Cover (Square Guide)' : 'Align Barcode');
+        lbl.textContent = scanMode === 'cover'
+          ? 'TOP · Align Front Cover'
+          : scanMode === 'spine'
+            ? (spineOrientation === 'auto' ? 'Align Catalog #' : spineOrientation === 'horizontal' ? 'Horizontal Text (0°)' : 'Vertical Text (±90°)')
+            : (squareReticle ? 'Align Front Cover (Square Guide)' : 'Align Barcode');
         const codePill = getEl('scannerCodePill');
         if (lbl.classList) {
           lbl.classList.toggle('hidden', !!(codePill && codePill.classList && !codePill.classList.contains('hidden')));
@@ -517,6 +571,12 @@
       }
       const liveBar = getEl('scannerSpineLiveBar');
       if (liveBar && liveBar.classList) liveBar.classList.toggle('hidden', scanMode !== 'spine');
+      const coverBar = getEl('scannerCoverActionBar');
+      if (coverBar && coverBar.classList) coverBar.classList.toggle('hidden', scanMode !== 'cover');
+      const coverRes = getEl('scannerCoverResultsBox');
+      if (coverRes && coverRes.classList) {
+        coverRes.classList.toggle('hidden', scanMode !== 'cover' || !lastCoverCapturedDataUrl);
+      }
       const dbgPanel = getEl('scannerDebugPanel');
       if (dbgPanel && dbgPanel.classList) dbgPanel.classList.toggle('hidden', scanMode !== 'spine' || !spineDebugOpen);
       const dbgBtn = getEl('scannerDebugToggleBtn');
@@ -779,6 +839,25 @@
               pendingOcrResolve = null;
               fnOcr(true);
             }
+          } else if (msg.type === 'cover-ready') {
+            workerCoverReady = true;
+            setHudStatus('MobileCLIP-S0 Cover Matcher Ready (' + (msg.provider || 'wasm') + ')');
+            setCoverStatus(coverIndexEntries.length + ' indexed — tap Scan Cover');
+            if (pendingCoverResolve) {
+              const fnCov = pendingCoverResolve;
+              pendingCoverResolve = null;
+              fnCov(true);
+            }
+          } else if (msg.type === 'cover-embedded') {
+            const embResolve = pendingEmbedResolvers.get(msg.requestId);
+            if (embResolve) {
+              pendingEmbedResolvers.delete(msg.requestId);
+              embResolve({
+                vectors: msg.vectors || {},
+                dims: msg.dims || 0,
+                ms: msg.ms || 0
+              });
+            }
           } else if (msg.type === 'frame-result') {
             frameInFlight = false;
             const cntEl = getEl('scannerFrameCounter');
@@ -857,25 +936,13 @@
             frameInFlight = false;
             const errTxt = msg.error || 'Unknown error';
             setHudStatus('Worker Error: ' + errTxt);
-            if (scanMode === 'spine') setSpineLiveStatus('Worker error: ' + errTxt, true);
-            if (pendingInitResolve) {
-              const fnErr = pendingInitResolve;
-              pendingInitResolve = null;
-              fnErr(false);
-            }
-            if (pendingOcrResolve) {
-              const fnOcrErr = pendingOcrResolve;
-              pendingOcrResolve = null;
-              fnOcrErr(false);
-            }
+            rejectPendingWorkerOps(errTxt, 'Worker error: ');
           }
         };
 
-        worker.onerror = function (err) {
-          frameInFlight = false;
-          const failTxt = err && err.message ? err.message : 'Load error';
-          setHudStatus('Worker Failed: ' + failTxt);
-          if (scanMode === 'spine') setSpineLiveStatus('Worker failed: ' + failTxt, true);
+        function rejectPendingWorkerOps(errTxt, prefix) {
+          if (scanMode === 'spine') setSpineLiveStatus(prefix + errTxt, true);
+          else if (scanMode === 'cover') setCoverStatus(prefix + errTxt, true);
           if (pendingInitResolve) {
             const fnErr = pendingInitResolve;
             pendingInitResolve = null;
@@ -886,6 +953,19 @@
             pendingOcrResolve = null;
             fnOcrErr(false);
           }
+          if (pendingCoverResolve) {
+            const fnCovErr = pendingCoverResolve;
+            pendingCoverResolve = null;
+            fnCovErr(false);
+          }
+          rejectPendingEmbeds();
+        }
+
+        worker.onerror = function (err) {
+          frameInFlight = false;
+          const failTxt = err && err.message ? err.message : 'Load error';
+          setHudStatus('Worker Failed: ' + failTxt);
+          rejectPendingWorkerOps(failTxt, 'Worker failed: ');
         };
 
         const initMsg = {
@@ -901,44 +981,54 @@
       });
     }
 
+    async function readOrtRuntimeBytes(packs) {
+      const ortPack = packs.find(function (p) { return p && p.id === 'onnx-runtime' && p.available !== false; });
+      if (!ortPack) return null;
+      const ortFiles = ortPack.files;
+      const ortJsFile = ortFiles.find(function (f) { return String(f.path).endsWith('.js'); });
+      const ortWasmFile = ortFiles.find(function (f) { return String(f.path).endsWith('.wasm'); });
+      if (!ortJsFile || !ortWasmFile) return null;
+      const pair = await Promise.all([
+        activeManager.readCachedFileBytes(ortJsFile.path, ortJsFile.sha256),
+        activeManager.readCachedFileBytes(ortWasmFile.path, ortWasmFile.sha256)
+      ]);
+      if (!pair[0] || !pair[1]) return null;
+      return { ortJsBytes: pair[0], ortWasmBytes: pair[1] };
+    }
+
     async function initOcrInWorkerFromCache() {
       if (workerOcrReady) return true;
       if (workerOcrPromise) return workerOcrPromise;
       if (!activeManager || !activeManifest || !activeWorker) return false;
 
       const packs = activeManifest.packs;
-      const ortPack = packs.find(function (p) { return p && p.id === 'onnx-runtime' && p.available !== false; });
       const ocrPack = packs.find(function (p) { return p && p.id === 'catno-ocr' && p.available !== false; });
-      if (!ortPack || !ocrPack) return false;
+      if (!ocrPack) return false;
 
       workerOcrPromise = (async function () {
-        const ortFiles = ortPack.files;
+        const ort = await readOrtRuntimeBytes(packs);
         const ocrFiles = ocrPack.files;
-        const ortJsFile = ortFiles.find(function (f) { return String(f.path).endsWith('.js'); });
-        const ortWasmFile = ortFiles.find(function (f) { return String(f.path).endsWith('.wasm'); });
         const detFile = ocrFiles.find(function (f) { return String(f.path).indexOf('_det') !== -1; });
         const recFile = ocrFiles.find(function (f) { return String(f.path).indexOf('_rec') !== -1; });
         const dictFile = ocrFiles.find(function (f) { return String(f.path).endsWith('.txt'); });
-        if (!ortJsFile || !ortWasmFile || !detFile || !recFile || !dictFile) return false;
+        if (!ort || !detFile || !recFile || !dictFile) return false;
 
         const loaded = await Promise.all([
-          activeManager.readCachedFileBytes(ortJsFile.path, ortJsFile.sha256),
-          activeManager.readCachedFileBytes(ortWasmFile.path, ortWasmFile.sha256),
           activeManager.readCachedFileBytes(detFile.path, detFile.sha256),
           activeManager.readCachedFileBytes(recFile.path, recFile.sha256),
           activeManager.readCachedFileBytes(dictFile.path, dictFile.sha256)
         ]);
         if (loaded.some(function (b) { return !b; })) return false;
 
-        const dictText = new TextDecoder().decode(new Uint8Array(loaded[4]));
+        const dictText = new TextDecoder().decode(new Uint8Array(loaded[2]));
         return new Promise(function (resolve) {
           pendingOcrResolve = resolve;
           activeWorker.postMessage({
             type: 'init-ocr',
-            ortJsBytes: new Uint8Array(loaded[0].slice(0)),
-            ortWasmBytes: new Uint8Array(loaded[1].slice(0)),
-            detModelBytes: new Uint8Array(loaded[2].slice(0)),
-            recModelBytes: new Uint8Array(loaded[3].slice(0)),
+            ortJsBytes: new Uint8Array(ort.ortJsBytes.slice(0)),
+            ortWasmBytes: new Uint8Array(ort.ortWasmBytes.slice(0)),
+            detModelBytes: new Uint8Array(loaded[0].slice(0)),
+            recModelBytes: new Uint8Array(loaded[1].slice(0)),
             dictText: dictText
           });
         });
@@ -948,10 +1038,60 @@
       return workerOcrPromise;
     }
 
-    function setSpineOptInOverlay(visible, text, enableBtnVisible) {
-      const overlay = getEl('scannerSpineOptInOverlay');
-      const txtEl = getEl('scannerSpineOptInText');
-      const btnEl = getEl('scannerEnableSpineOcrBtn');
+    async function initCoverInWorkerFromCache() {
+      if (workerCoverReady) return true;
+      if (workerCoverPromise) return workerCoverPromise;
+      if (!activeManager || !activeManifest || !activeWorker) return false;
+
+      const packs = activeManifest.packs;
+      const coverPack = packs.find(function (p) { return p && p.id === 'cover-embed' && p.available !== false; });
+      if (!coverPack) return false;
+
+      workerCoverPromise = (async function () {
+        const ort = await readOrtRuntimeBytes(packs);
+        const coverModelFile = (coverPack.files || []).find(function (f) { return String(f.path).endsWith('.onnx'); });
+        if (!ort || !coverModelFile) return false;
+
+        const modelBytes = await activeManager.readCachedFileBytes(coverModelFile.path, coverModelFile.sha256);
+        if (!modelBytes) return false;
+
+        return new Promise(function (resolve) {
+          pendingCoverResolve = resolve;
+          activeWorker.postMessage({
+            type: 'init-cover',
+            ortJsBytes: new Uint8Array(ort.ortJsBytes.slice(0)),
+            ortWasmBytes: new Uint8Array(ort.ortWasmBytes.slice(0)),
+            coverModelBytes: new Uint8Array(modelBytes.slice(0))
+          });
+        });
+      })().finally(function () {
+        workerCoverPromise = null;
+      });
+      return workerCoverPromise;
+    }
+
+    function requestCoverEmbed(pixels, width, height, crops) {
+      if (!activeWorker || !workerCoverReady || !pixels) return Promise.resolve(null);
+      const reqId = ++embedRequestSeq;
+      const copy = new Uint8ClampedArray(pixels);
+      return new Promise(function (resolve) {
+        pendingEmbedResolvers.set(reqId, resolve);
+        const msg = {
+          type: 'embed-cover',
+          requestId: reqId,
+          pixels: copy,
+          width: width,
+          height: height,
+          crops: crops || ['full']
+        };
+        activeWorker.postMessage(msg, [copy.buffer]);
+      });
+    }
+
+    function setModeOptInOverlay(overlayId, textId, btnId, visible, text, enableBtnVisible) {
+      const overlay = getEl(overlayId);
+      const txtEl = getEl(textId);
+      const btnEl = getEl(btnId);
       if (txtEl && text !== undefined) txtEl.textContent = text;
       if (btnEl && btnEl.classList && enableBtnVisible !== undefined) {
         btnEl.classList.toggle('hidden', !enableBtnVisible);
@@ -959,56 +1099,88 @@
       if (overlay && overlay.classList) overlay.classList.toggle('hidden', !visible);
     }
 
+    function setSpineOptInOverlay(visible, text, enableBtnVisible) {
+      setModeOptInOverlay('scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', visible, text, enableBtnVisible);
+    }
+
+    function setCoverOptInOverlay(visible, text, enableBtnVisible) {
+      setModeOptInOverlay('scannerCoverOptInOverlay', 'scannerCoverOptInText', 'scannerEnableCoverBtn', visible, text, enableBtnVisible);
+    }
+
     async function switchScanMode(nextMode) {
-      const mode = nextMode === 'spine' ? 'spine' : 'barcode';
+      const mode = nextMode === 'spine' ? 'spine' : nextMode === 'cover' ? 'cover' : 'barcode';
       scanMode = mode;
       spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
+      setSpineOptInOverlay(false);
+      setCoverOptInOverlay(false);
+      if (mode !== 'spine') spineOptInPending = false;
+      if (mode !== 'cover') coverOptInPending = false;
       updateScanModeUi();
       applyZoomLevel(readSavedZoom(mode), { persist: false });
 
       if (mode === 'barcode') {
-        spineOptInPending = false;
-        setSpineOptInOverlay(false);
         if (sampleTimer !== null || activeStream) startFrameSamplingLoop();
         return { ok: true, mode: 'barcode' };
       }
 
+      if (mode === 'cover') {
+        startFrameSamplingLoop();
+        await loadCoverIndexFromDb();
+      }
+
+      const isCover = mode === 'cover';
+      const modeLabel = isCover ? 'Front-Cover Matcher' : 'Spine OCR';
+      const setStatus = isCover ? setCoverStatus : setSpineLiveStatus;
+      const setOverlay = isCover ? setCoverOptInOverlay : setSpineOptInOverlay;
+      const setPending = function (val) {
+        if (isCover) coverOptInPending = val;
+        else spineOptInPending = val;
+      };
+
       if (!activeManager || !activeManifest) {
-        spineOptInPending = true;
-        setSpineLiveStatus('Spine OCR manifest unavailable offline', true);
-        setSpineOptInOverlay(true, 'Spine OCR manifest unavailable offline — enter catalog # manually below.', false);
+        setPending(true);
+        setStatus(modeLabel + ' manifest unavailable offline', true);
+        setOverlay(true, modeLabel + ' manifest unavailable offline — enter manually below.', false);
         return { ok: false, unavailable: true };
       }
 
       const managerMod = getManagerMod();
       const fmt = managerMod ? managerMod.formatBytes : function (b) { return b + ' B'; };
       const status = await activeManager.getPackStatus(activeManifest, { nativeEan13: !!activeCaps.nativeEan13 });
-      const ocrPack = (status.packs || []).find(function (p) { return p && p.id === 'catno-ocr'; });
+      const packId = isCover ? 'cover-embed' : 'catno-ocr';
+      const modePack = (status.packs || []).find(function (p) { return p && p.id === packId; });
 
-      if (!ocrPack || !ocrPack.available) {
-        spineOptInPending = true;
-        setSpineLiveStatus('Spine OCR pack not published', true);
-        setSpineOptInOverlay(true, 'Spine OCR pack is not published in this manifest — enter catalog # manually.', false);
+      if (!modePack || !modePack.available) {
+        setPending(true);
+        setStatus(modeLabel + ' pack not published', true);
+        setOverlay(true, modeLabel + ' pack is not published in this manifest.', false);
         return { ok: false, unavailable: true };
       }
 
-      if (!ocrPack.installed || !ocrPack.dependenciesInstalled) {
-        spineOptInPending = true;
-        setSpineLiveStatus('Spine OCR download required');
-        setSpineOptInOverlay(
+      if (!modePack.installed || !modePack.dependenciesInstalled) {
+        setPending(true);
+        setStatus(modeLabel + ' download required');
+        setOverlay(
           true,
-          'Download & SHA-256 verify offline Spine OCR (' + fmt(ocrPack.effectiveBytes) + ')?',
+          'Download & SHA-256 verify offline ' + modeLabel + ' (' + fmt(modePack.effectiveBytes) + ')?',
           true
         );
-        return { ok: false, optInRequired: true, bytes: ocrPack.effectiveBytes };
+        return { ok: false, optInRequired: true, bytes: modePack.effectiveBytes };
       }
 
-      spineOptInPending = false;
-      setSpineOptInOverlay(false);
-      setHudStatus('Loading PP-OCRv4 Spine OCR...');
-      setSpineLiveStatus('Loading PP-OCRv4 Spine OCR...');
+      setPending(false);
+      setOverlay(false);
+      setHudStatus('Loading ' + modeLabel + '...');
+      setStatus('Loading ' + modeLabel + '...');
+      if (isCover) {
+        await initCoverInWorkerFromCache();
+        if (!workerCoverReady) {
+          setCoverStatus('Front-Cover Matcher failed to initialize — open Engine Manager or retry', true);
+        }
+        return { ok: workerCoverReady, mode: 'cover' };
+      }
       await initOcrInWorkerFromCache();
       if (!workerOcrReady) {
         setSpineLiveStatus('Spine OCR failed to initialize — open Engine Manager or retry', true);
@@ -1017,30 +1189,63 @@
       return { ok: workerOcrReady, mode: 'spine' };
     }
 
-    async function handleEnableSpineOcr() {
+    async function enablePackMode(cfg) {
       if (!activeManager || !activeManifest) return;
-      const btn = getEl('scannerEnableSpineOcrBtn');
+      const btn = getEl(cfg.btnId);
       if (btn) btn.disabled = true;
-      setSpineLiveStatus('Downloading & verifying PP-OCRv4 Spine OCR...');
-      setSpineOptInOverlay(true, 'Downloading & verifying PP-OCRv4 Spine OCR...', true);
+      cfg.setStatus('Downloading & verifying ' + cfg.title + '...');
+      cfg.setOverlay(true, 'Downloading & verifying ' + cfg.title + '...', true);
       try {
-        const res = await activeManager.downloadPack('catno-ocr', activeManifest);
+        const res = await activeManager.downloadPack(cfg.packId, activeManifest);
         if (!res.ok) {
-          setSpineLiveStatus(res.error || 'Spine OCR download failed', true);
-          setSpineOptInOverlay(true, res.error || 'Spine OCR download failed', true);
+          cfg.setStatus(res.error || cfg.downloadFailMsg, true);
+          cfg.setOverlay(true, res.error || cfg.downloadFailMsg, true);
           return;
         }
-        spineOptInPending = false;
-        setSpineOptInOverlay(false);
-        setSpineLiveStatus('Loading PP-OCRv4 Spine OCR...');
-        await initOcrInWorkerFromCache();
-        if (!workerOcrReady) {
-          setSpineLiveStatus('Spine OCR failed to initialize — open Engine Manager or retry', true);
+        cfg.clearPending();
+        cfg.setOverlay(false);
+        cfg.setStatus('Loading ' + cfg.title + '...');
+        await cfg.initFn();
+        if (!cfg.isReady()) {
+          cfg.setStatus(cfg.initFailMsg, true);
         }
-        if (sampleTimer !== null || activeStream) startFrameSamplingLoop();
+        if (cfg.afterInit) cfg.afterInit();
       } finally {
         if (btn) btn.disabled = false;
       }
+    }
+
+    function handleEnableSpineOcr() {
+      return enablePackMode({
+        btnId: 'scannerEnableSpineOcrBtn',
+        packId: 'catno-ocr',
+        title: 'PP-OCRv4 Spine OCR',
+        downloadFailMsg: 'Spine OCR download failed',
+        initFailMsg: 'Spine OCR failed to initialize — open Engine Manager or retry',
+        setStatus: setSpineLiveStatus,
+        setOverlay: setSpineOptInOverlay,
+        clearPending: function () { spineOptInPending = false; },
+        initFn: initOcrInWorkerFromCache,
+        isReady: function () { return workerOcrReady; },
+        afterInit: function () {
+          if (sampleTimer !== null || activeStream) startFrameSamplingLoop();
+        }
+      });
+    }
+
+    function handleEnableCoverEmbed() {
+      return enablePackMode({
+        btnId: 'scannerEnableCoverBtn',
+        packId: 'cover-embed',
+        title: 'MobileCLIP-S0 Cover Matcher',
+        downloadFailMsg: 'Front-Cover Matcher download failed',
+        initFailMsg: 'Front-Cover Matcher failed to initialize — open Engine Manager or retry',
+        setStatus: setCoverStatus,
+        setOverlay: setCoverOptInOverlay,
+        clearPending: function () { coverOptInPending = false; },
+        initFn: initCoverInWorkerFromCache,
+        isReady: function () { return workerCoverReady; }
+      });
     }
 
     async function enterViewfinderSafely() {
@@ -1049,8 +1254,8 @@
       try {
         await initScannerWorkerFromCache();
         await startCamera();
-        if (scanMode === 'spine') {
-          await switchScanMode('spine');
+        if (scanMode === 'spine' || scanMode === 'cover') {
+          await switchScanMode(scanMode);
         }
       } catch (err) {
         teardownWorkerAndCamera();
@@ -1065,8 +1270,36 @@
       }
     }
 
+    function computeViewfinderVisibleBox(videoEl) {
+      const vw = videoEl.videoWidth;
+      const vh = videoEl.videoHeight;
+      let visW = vw;
+      let visH = vh;
+      const cw = videoEl.clientWidth || 0;
+      const ch = videoEl.clientHeight || 0;
+      if (cw > 0 && ch > 0) {
+        const coverScale = Math.max(cw / vw, ch / vh);
+        visW = Math.min(vw, cw / coverScale);
+        visH = Math.min(vh, ch / coverScale);
+      }
+      const digitalZoom = zoomEngine === 'digital' && currentZoom > 1 ? currentZoom : 1;
+      if (digitalZoom > 1) {
+        visW = visW / digitalZoom;
+        visH = visH / digitalZoom;
+      }
+      return {
+        vw: vw,
+        vh: vh,
+        visX: (vw - visW) / 2,
+        visY: (vh - visH) / 2,
+        visW: visW,
+        visH: visH
+      };
+    }
+
     async function processFrameTick() {
       if (!isOpen || activePanel !== 'viewfinder' || !activeWorker || frameInFlight) return;
+      if (scanMode === 'cover') return;
       if (scanMode === 'spine' && (spineOptInPending || !workerOcrReady)) return;
       const videoEl = getEl('scannerVideo');
       if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
@@ -1081,28 +1314,13 @@
       try {
         if (canvasEl && typeof canvasEl.getContext === 'function') {
           try {
-            const vw = videoEl.videoWidth;
-            const vh = videoEl.videoHeight;
-            let visX = 0;
-            let visY = 0;
-            let visW = vw;
-            let visH = vh;
-            const cw = videoEl.clientWidth || 0;
-            const ch = videoEl.clientHeight || 0;
-            if (cw > 0 && ch > 0) {
-              const coverScale = Math.max(cw / vw, ch / vh);
-              visW = Math.min(vw, cw / coverScale);
-              visH = Math.min(vh, ch / coverScale);
-              visX = (vw - visW) / 2;
-              visY = (vh - visH) / 2;
-            }
-            const digitalZoom = zoomEngine === 'digital' && currentZoom > 1 ? currentZoom : 1;
-            if (digitalZoom > 1) {
-              visW = visW / digitalZoom;
-              visH = visH / digitalZoom;
-              visX = (vw - visW) / 2;
-              visY = (vh - visH) / 2;
-            }
+            const box = computeViewfinderVisibleBox(videoEl);
+            const vw = box.vw;
+            const vh = box.vh;
+            const visX = box.visX;
+            const visY = box.visY;
+            const visW = box.visW;
+            const visH = box.visH;
             let srcW;
             let srcH;
             const angleDeg = scanMode === 'spine' ? getActiveSpineAngle() : 0;
@@ -1237,9 +1455,456 @@
     }
 
     function startFrameSamplingLoop() {
-      if (sampleTimer !== null) clearInterval(sampleTimer);
+      if (sampleTimer !== null) {
+        clearInterval(sampleTimer);
+        sampleTimer = null;
+      }
       frameInFlight = false;
+      if (scanMode === 'cover') return;
       sampleTimer = setInterval(processFrameTick, scanMode === 'spine' ? 450 : 333);
+    }
+
+    function updateCoverIndexSummaryText() {
+      setCoverStatus(coverIndexEntries.length + ' indexed', false);
+    }
+
+    async function loadCoverIndexFromDb() {
+      const db = currentContext.db;
+      if (!db || typeof db.getAllScannerCoverEntries !== 'function') {
+        coverIndexEntries = [];
+        updateCoverIndexSummaryText();
+        return coverIndexEntries;
+      }
+      const all = await db.getAllScannerCoverEntries();
+      coverIndexEntries = (Array.isArray(all) ? all : []).filter(function (e) {
+        return e && e.modelVersion === COVER_MODEL_VERSION && e.vectors && e.vectors.full;
+      });
+      updateCoverIndexSummaryText();
+      return coverIndexEntries;
+    }
+
+    async function rasterizeCoverUrlToRgba(url) {
+      const g = currentContext.globalObj || root;
+      const ImgCtor = g && g.Image;
+      const urlApi = (g && g.URL) || URL;
+      if (!url || typeof ImgCtor !== 'function' || typeof document === 'undefined') return null;
+
+      let objectUrl = '';
+      try {
+        let imgSrc = String(url);
+        if (imgSrc.indexOf('data:') !== 0) {
+          const fetchFn = currentContext.fetchImpl || g.fetch;
+          const res = await fetchFn(imgSrc, { mode: 'cors' });
+          if (!res || !res.ok) return null;
+          const blob = await res.blob();
+          objectUrl = urlApi.createObjectURL(blob);
+          imgSrc = objectUrl;
+        }
+        const loadedImg = await new Promise(function (resolve) {
+          const img = new ImgCtor();
+          img.onload = function () { resolve(img); };
+          img.onerror = function () { resolve(null); };
+          img.src = imgSrc;
+        });
+        if (!loadedImg) return null;
+        const offscreen = document.createElement('canvas');
+        offscreen.width = 256;
+        offscreen.height = 256;
+        const octx = offscreen.getContext('2d', { willReadFrequently: true });
+        octx.fillStyle = '#000000';
+        octx.fillRect(0, 0, 256, 256);
+        octx.drawImage(loadedImg, 0, 0, 256, 256);
+        const imgData = octx.getImageData(0, 0, 256, 256);
+        return { width: 256, height: 256, data: new Uint8ClampedArray(imgData.data) };
+      } catch (e) {
+        return null;
+      } finally {
+        if (objectUrl) urlApi.revokeObjectURL(objectUrl);
+      }
+    }
+
+    async function syncCoverIndex(syncOpts) {
+      if (coverSyncInFlight) return { ok: false, busy: true };
+      const opts = syncOpts || {};
+      const db = currentContext.db;
+      const decMod = getDecodersMod();
+      if (!db || typeof db.putScannerCoverEntry !== 'function' || !decMod || typeof currentContext.getIndexableCovers !== 'function') {
+        setCoverStatus('Cover index database unavailable', true);
+        return { ok: false, indexed: 0, total: 0, failed: 0 };
+      }
+      coverSyncInFlight = true;
+      const syncBtn = getEl('scannerSyncCoverIndexBtn');
+      if (syncBtn) syncBtn.disabled = true;
+      try {
+        if (!workerCoverReady) {
+          await initCoverInWorkerFromCache();
+        }
+        if (!workerCoverReady) {
+          setCoverStatus('Download Front-Cover Matcher first', true);
+          return { ok: false, indexed: 0, total: 0, failed: 0 };
+        }
+
+        let snapshot = currentContext.getIndexableCovers();
+        if (
+          opts.resolveMissing !== false &&
+          isNavigatorOnline() &&
+          typeof currentContext.resolveCoverForIndex === 'function' &&
+          Array.isArray(snapshot.missingReleases) &&
+          snapshot.missingReleases.length > 0
+        ) {
+          for (let m = 0; m < snapshot.missingReleases.length; m++) {
+            const miss = snapshot.missingReleases[m];
+            setCoverStatus('Resolving covers (' + (m + 1) + '/' + snapshot.missingReleases.length + ')...');
+            try {
+              await currentContext.resolveCoverForIndex(miss.scope, miss.itemId);
+            } catch (e) {}
+          }
+          snapshot = currentContext.getIndexableCovers();
+        }
+
+        const existingList = await loadCoverIndexFromDb();
+        const existingMap = new Map();
+        existingList.forEach(function (entry) {
+          existingMap.set(entry.entryKey, entry);
+        });
+
+        const covers = snapshot.covers || [];
+        let newlyIndexed = 0;
+        let cachedCount = 0;
+        let failed = 0;
+
+        for (let i = 0; i < covers.length; i++) {
+          const c = covers[i];
+          const prev = existingMap.get(c.entryKey);
+          if (
+            prev &&
+            prev.coverUrl === c.coverUrl &&
+            prev.modelVersion === COVER_MODEL_VERSION &&
+            prev.vectors.full &&
+            prev.vectors.right80 &&
+            prev.vectors.top75
+          ) {
+            cachedCount++;
+            continue;
+          }
+
+          setCoverStatus('Indexing cover ' + (i + 1) + '/' + covers.length + '...');
+          const rgba = await rasterizeCoverUrlToRgba(c.coverUrl);
+          if (!rgba || !rgba.data) {
+            failed++;
+            continue;
+          }
+          const emb = await requestCoverEmbed(rgba.data, rgba.width, rgba.height, ['full', 'right80', 'top75']);
+          if (!emb || !emb.vectors.full) {
+            failed++;
+            continue;
+          }
+          await db.putScannerCoverEntry({
+            entryKey: c.entryKey,
+            scope: c.scope,
+            itemId: c.itemId,
+            title: c.title || '',
+            artist: c.artist || '',
+            catNo: c.catNo || '',
+            variantLabel: c.variantLabel || '',
+            coverUrl: c.coverUrl,
+            modelVersion: COVER_MODEL_VERSION,
+            vectors: {
+              full: decMod.encodeInt8Base64(emb.vectors.full),
+              right80: decMod.encodeInt8Base64(emb.vectors.right80),
+              top75: decMod.encodeInt8Base64(emb.vectors.top75)
+            },
+            updatedAt: Date.now()
+          });
+          newlyIndexed++;
+        }
+
+        await loadCoverIndexFromDb();
+        const relCount = snapshot.totalReleases || covers.length;
+        const summaryMsg =
+          coverIndexEntries.length +
+          ' indexed (' + relCount + ' releases' +
+          (failed > 0 ? ', ' + failed + ' skipped' : '') +
+          ')';
+        setCoverStatus(summaryMsg, false);
+        return {
+          ok: true,
+          indexed: newlyIndexed,
+          cached: cachedCount,
+          total: coverIndexEntries.length,
+          failed: failed
+        };
+      } finally {
+        coverSyncInFlight = false;
+        if (syncBtn) syncBtn.disabled = false;
+      }
+    }
+
+    async function captureSquareCoverFrame() {
+      const dim = 256;
+      if (typeof currentContext.captureCoverFrame === 'function') {
+        return currentContext.captureCoverFrame(dim);
+      }
+      const videoEl = getEl('scannerVideo');
+      const canvasEl = getEl('scannerCanvas');
+      if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight || !canvasEl || typeof canvasEl.getContext !== 'function') {
+        return null;
+      }
+      const box = computeViewfinderVisibleBox(videoEl);
+      const side = Math.min(box.vw, box.vh, Math.max(64, Math.round(Math.min(box.visW, box.visH) * 0.78)));
+      const srcX = Math.max(0, Math.min(box.vw - side, Math.round(box.visX + (box.visW - side) / 2)));
+      const srcY = Math.max(0, Math.min(box.vh - side, Math.round(box.visY + (box.visH - side) / 2)));
+      canvasEl.width = dim;
+      canvasEl.height = dim;
+      const ctx = canvasEl.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(videoEl, srcX, srcY, side, side, 0, 0, dim, dim);
+      const imgData = ctx.getImageData(0, 0, dim, dim);
+      const dataUrl = typeof canvasEl.toDataURL === 'function' ? canvasEl.toDataURL('image/jpeg', 0.82) : '';
+      return {
+        width: dim,
+        height: dim,
+        data: new Uint8ClampedArray(imgData.data),
+        dataUrl: dataUrl
+      };
+    }
+
+    function selectCoverCandidate(idx) {
+      if (!lastCoverMatchResult || !Array.isArray(lastCoverMatchResult.topMatches)) return;
+      const hit = lastCoverMatchResult.topMatches[idx];
+      if (!hit) return;
+
+      const listEl = getEl('scannerCoverCandList');
+      if (listEl && typeof listEl.querySelectorAll === 'function') {
+        const btns = listEl.querySelectorAll('[data-cover-cand-idx]');
+        for (let i = 0; i < btns.length; i++) {
+          btns[i].classList.toggle('active', i === idx);
+        }
+      }
+
+      const rawMatch = typeof currentContext.lookupLocalItemById === 'function'
+        ? currentContext.lookupLocalItemById(hit.scope, hit.itemId)
+        : { status: 'unknown', code: hit.catNo || hit.itemId };
+      const localMatch = Object.assign({}, rawMatch, {
+        matchedVia: Math.round(hit.score * 100) + '% visual (' + hit.matchedCrop + ')'
+      });
+      const norm = normalizeCode(hit.catNo || hit.title || hit.itemId, hit.catNo ? { forceCodeType: 'catno' } : undefined);
+      lastHudLookupToken++;
+      lastHudLookupState = 'resolved';
+      renderHudMatchCard(norm, localMatch, false);
+    }
+
+    function renderCoverResults(summaryText, matches) {
+      const boxEl = getEl('scannerCoverResultsBox');
+      if (!boxEl) return;
+      boxEl.classList.remove('hidden');
+
+      const imgEl = getEl('scannerCoverSnapImg');
+      if (imgEl && lastCoverCapturedDataUrl) {
+        imgEl.src = lastCoverCapturedDataUrl;
+      }
+      const sumEl = getEl('scannerCoverMatchSummary');
+      if (sumEl) sumEl.textContent = summaryText;
+
+      const listEl = getEl('scannerCoverCandList');
+      if (listEl) {
+        listEl.innerHTML = matches.map(function (m, idx) {
+          const badge = m.scope === 'owned'
+            ? '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Owned</span>'
+            : '<span class="tag-sky">Hunt</span>';
+          const thumbHtml = m.coverUrl
+            ? '<img class="scanner-cover-cand-thumb" src="' + escHtml(m.coverUrl) + '" alt="" />'
+            : '<span class="scanner-cover-cand-thumb" aria-hidden="true">💿</span>';
+          const sub = [m.catNo, m.variantLabel, Math.round(m.score * 100) + '% (' + m.matchedCrop + ')'].filter(Boolean).join(' · ');
+          return (
+            '<button type="button" class="scanner-cover-cand-btn' + (idx === 0 ? ' active' : '') + '" data-cover-cand-idx="' + idx + '">' +
+              thumbHtml +
+              '<div class="scanner-cover-cand-meta">' +
+                '<div>' + badge + ' <strong>' + escHtml((m.artist ? m.artist + ' — ' : '') + (m.title || m.itemId)) + '</strong></div>' +
+                '<div class="preset-sub">' + escHtml(sub) + '</div>' +
+              '</div>' +
+            '</button>'
+          );
+        }).join('');
+      }
+    }
+
+    async function handleSnapCover() {
+      const decMod = getDecodersMod();
+      if (!workerCoverReady) {
+        await initCoverInWorkerFromCache();
+      }
+      if (!workerCoverReady || !decMod) {
+        setCoverStatus('Front-Cover Matcher not initialized', true);
+        return { ok: false };
+      }
+
+      const snapBtn = getEl('scannerSnapCoverBtn');
+      if (snapBtn) snapBtn.disabled = true;
+      setReticleState('loading');
+      try {
+        const frame = await captureSquareCoverFrame();
+        if (!frame || !frame.data) {
+          setCoverStatus('Camera frame unavailable', true);
+          setReticleState('idle');
+          return { ok: false };
+        }
+        lastCoverCapturedDataUrl = frame.dataUrl || '';
+        lastCoverCapturedRgba = frame;
+
+        if (coverIndexEntries.length === 0) {
+          lastCoverMatchResult = { topMatches: [], confidence: 'low', needsMultiCrop: false };
+          setReticleState('new', 1200);
+          renderCoverResults('No cover vectors indexed — tap Sync Index or try Google Lens below.', []);
+          return { ok: true, matches: [] };
+        }
+
+        const pass1 = await requestCoverEmbed(frame.data, frame.width, frame.height, ['full']);
+        if (!pass1 || !pass1.vectors.full) {
+          setCoverStatus('Cover embedding failed', true);
+          setReticleState('idle');
+          return { ok: false };
+        }
+
+        const queryVecs = { full: pass1.vectors.full };
+        let ranked = decMod.rankCoverMatches(queryVecs, coverIndexEntries, { maxResults: 3 });
+        let cropsUsed = 1;
+        let totalMs = pass1.ms || 0;
+
+        if (ranked.needsMultiCrop) {
+          const pass2 = await requestCoverEmbed(frame.data, frame.width, frame.height, ['right80', 'top75']);
+          if (pass2) {
+            queryVecs.right80 = pass2.vectors.right80;
+            queryVecs.top75 = pass2.vectors.top75;
+            ranked = decMod.rankCoverMatches(queryVecs, coverIndexEntries, { maxResults: 3 });
+            cropsUsed = 3;
+            totalMs += pass2.ms || 0;
+          }
+        }
+
+        lastCoverMatchResult = ranked;
+        const best = ranked.topMatches[0];
+        const summary = best
+          ? 'Top match: ' + Math.round(best.score * 100) + '% (' + ranked.confidence + ' · ' + cropsUsed + '-crop · ' + totalMs + 'ms)'
+          : 'No match found (' + cropsUsed + '-crop · ' + totalMs + 'ms)';
+        renderCoverResults(summary, ranked.topMatches);
+
+        if (best && (ranked.confidence === 'high' || ranked.confidence === 'medium')) {
+          triggerScanFeedback();
+          selectCoverCandidate(0);
+        } else {
+          setReticleState('new', 1200);
+        }
+        return {
+          ok: true,
+          cropsUsed: cropsUsed,
+          confidence: ranked.confidence,
+          matches: ranked.topMatches
+        };
+      } finally {
+        if (snapBtn) snapBtn.disabled = false;
+      }
+    }
+
+    function dataUrlToJpegBlob(dataUrl) {
+      const parts = String(dataUrl || '').split(',');
+      if (parts.length < 2) return null;
+      const g = currentContext.globalObj || root;
+      const bin = atob(parts[1]);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return typeof g.File === 'function'
+        ? new g.File([u8], 'disk-crate-cover.jpg', { type: 'image/jpeg' })
+        : new Blob([u8], { type: 'image/jpeg' });
+    }
+
+    async function handleShareToLens() {
+      if (!lastCoverCapturedDataUrl) {
+        const frame = await captureSquareCoverFrame();
+        if (frame && frame.dataUrl) {
+          lastCoverCapturedDataUrl = frame.dataUrl;
+          lastCoverCapturedRgba = frame;
+        }
+      }
+      if (!lastCoverCapturedDataUrl) {
+        setLensHint('Capture a cover photo first using Scan Cover.');
+        return { shared: false };
+      }
+
+      const fileObj = dataUrlToJpegBlob(lastCoverCapturedDataUrl);
+      const nav = currentContext.navigatorImpl || (root && root.navigator) || null;
+      if (fileObj && nav && typeof nav.share === 'function' && (!nav.canShare || nav.canShare({ files: [fileObj] }))) {
+        try {
+          await nav.share({ files: [fileObj], title: 'CD Cover' });
+          setLensHint('Shared to Google Lens — copy any result link or title back into the box below.');
+          return { shared: true, method: 'web-share' };
+        } catch (err) {
+          if (err && err.name === 'AbortError') return { shared: false, cancelled: true };
+        }
+      }
+
+      const g = currentContext.globalObj || root;
+      const urlApi = g.URL || URL;
+      if (fileObj && typeof document !== 'undefined') {
+        const dlUrl = urlApi.createObjectURL(fileObj);
+        const link = document.createElement('a');
+        link.href = dlUrl;
+        link.download = 'disk-crate-cover.jpg';
+        link.click();
+        urlApi.revokeObjectURL(dlUrl);
+      }
+      if (typeof g.open === 'function') {
+        g.open('https://lens.google.com/', '_blank', 'noopener');
+      }
+      setLensHint('Saved disk-crate-cover.jpg & opened lens.google.com — upload it to Lens, then paste a MusicBrainz, Apple Music, Spotify, Discogs, or title link below.');
+      return { shared: true, method: 'desktop-fallback' };
+    }
+
+    async function handleLensPasteLookup() {
+      const decMod = getDecodersMod();
+      const inputEl = getEl('scannerLensInput');
+      const raw = inputEl ? String(inputEl.value || '').trim() : '';
+      const parsed = decMod.parseExternalReleaseInput(raw);
+
+      if (parsed.kind === 'empty') {
+        setLensHint('Paste a link, album title, or catalog # from Google Lens.');
+        return { ok: false, kind: 'empty' };
+      }
+      if (parsed.kind === 'opaque-url') {
+        setLensHint(parsed.message);
+        return { ok: false, kind: 'opaque-url' };
+      }
+
+      setLensHint('');
+      if (parsed.kind === 'barcode' || parsed.kind === 'catno') {
+        handleDetectedCode(parsed.code, 'lens-paste', { forceCodeType: parsed.kind });
+        return { ok: true, kind: parsed.kind, code: parsed.code };
+      }
+
+      if (!isNavigatorOnline() || typeof currentContext.lookupExternalRelease !== 'function') {
+        setLensHint('External release lookup requires an internet connection.');
+        return { ok: false, offline: true };
+      }
+
+      lastHudLookupToken++;
+      const token = lastHudLookupToken;
+      const syntheticCode = String(parsed.mbid || parsed.itunesId || parsed.query || raw);
+      lastHudCode = syntheticCode;
+      lastHudLookupState = 'loading';
+      const norm = {
+        code: syntheticCode,
+        codeType: 'catno',
+        format: 'LENS',
+        isJapaneseJan: false,
+        checksumValid: true
+      };
+      renderHudMatchCard(norm, { status: 'unknown', code: syntheticCode }, true);
+      const cands = await currentContext.lookupExternalRelease(parsed);
+      renderOnlineCandidatesIntoHud(syntheticCode, cands, token);
+      if (cands.length === 0) {
+        setLensHint('No release match found — try pasting the catalog # or artist + title.');
+      }
+      return { ok: true, kind: parsed.kind, candidates: cands.length };
     }
 
     async function startCamera() {
@@ -1456,6 +2121,19 @@
       return '<div class="scanner-thumb scanner-thumb--loading" aria-hidden="true">' + buildLoadingThumbInnerHtml() + '</div>';
     }
 
+    function resetCoverSnapResults() {
+      lastCoverCapturedDataUrl = '';
+      lastCoverCapturedRgba = null;
+      lastCoverMatchResult = null;
+      const box = getEl('scannerCoverResultsBox');
+      if (box && box.classList) box.classList.add('hidden');
+      const candList = getEl('scannerCoverCandList');
+      if (candList) candList.innerHTML = '';
+      const lensInput = getEl('scannerLensInput');
+      if (lensInput) lensInput.value = '';
+      setLensHint('');
+    }
+
     function clearHudResult() {
       lastHudLookupToken++;
       lastHudCode = '';
@@ -1474,6 +2152,7 @@
         resultEl.innerHTML = '';
         resultEl.classList.add('hidden');
       }
+      resetCoverSnapResults();
     }
 
     function buildMatchCardHtml(norm, match, viaLabel, cand, opts) {
@@ -2072,6 +2751,7 @@
                 '<div class="scanner-mode-switch" role="tablist" aria-label="Scan mode">' +
                   '<button id="scannerModeBarcodeBtn" type="button" class="scanner-mode-tab active">Barcode</button>' +
                   '<button id="scannerModeSpineBtn" type="button" class="scanner-mode-tab">Spine</button>' +
+                  '<button id="scannerModeCoverBtn" type="button" class="scanner-mode-tab">Cover</button>' +
                 '</div>' +
                 '<div id="scannerReticle" class="scanner-reticle">' +
                   '<span id="scannerReticleLabel" class="scanner-reticle-label">Align Barcode</span>' +
@@ -2092,6 +2772,13 @@
                     '<button id="scannerCancelSpineOcrBtn" type="button" class="btn">Back to Barcode</button>' +
                   '</div>' +
                 '</div>' +
+                '<div id="scannerCoverOptInOverlay" class="scanner-spine-optin hidden">' +
+                  '<div id="scannerCoverOptInText">Download offline Front-Cover Matcher pack?</div>' +
+                  '<div class="scanner-btn-group">' +
+                    '<button id="scannerEnableCoverBtn" type="button" class="btn btn-primary">Download Cover Matcher</button>' +
+                    '<button id="scannerCancelCoverBtn" type="button" class="btn">Back to Barcode</button>' +
+                  '</div>' +
+                '</div>' +
                 '<canvas id="scannerCanvas" style="display:none;"></canvas>' +
               '</div>' +
               '<div id="scannerZoomBar" class="scanner-zoom-bar">' +
@@ -2104,6 +2791,13 @@
                 '<span id="scannerSpineLiveText" class="scanner-spine-live-text">Spine OCR ready</span>' +
                 '<button id="scannerDebugToggleBtn" type="button" class="btn scanner-debug-toggle-btn" aria-expanded="false">Debug ▾</button>' +
               '</div>' +
+              '<div id="scannerCoverActionBar" class="scanner-cover-bar hidden">' +
+                '<div class="scanner-btn-group">' +
+                  '<button id="scannerSnapCoverBtn" type="button" class="btn btn-primary">Scan Cover</button>' +
+                  '<button id="scannerSyncCoverIndexBtn" type="button" class="btn">Sync Index</button>' +
+                '</div>' +
+                '<span id="scannerCoverIndexSummary" class="scanner-spine-live-text">0 indexed</span>' +
+              '</div>' +
               '<div id="scannerCamErrorRow" class="scanner-cam-error-row hidden">' +
                 '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
                 '<button id="scannerStartCamBtn" type="button" class="btn">Retry Cam</button>' +
@@ -2112,6 +2806,28 @@
 
             '<!-- Immediate Shop-First Result Spotlight -->' +
             '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
+
+            '<!-- Front-Cover Visual Match Results & Google Lens Fallback -->' +
+            '<div id="scannerCoverResultsBox" class="scanner-cover-results hidden">' +
+              '<div class="scanner-cover-snap-row">' +
+                '<img id="scannerCoverSnapImg" class="scanner-cover-snap-img" src="" alt="Captured cover" />' +
+                '<div style="flex:1 1 160px; min-width:0;">' +
+                  '<div id="scannerCoverMatchSummary" style="font-size:12.5px; font-weight:600;"></div>' +
+                  '<div class="scanner-btn-group" style="margin-top:4px;">' +
+                    '<button id="scannerCoverAddPhotoBtn" type="button" class="btn">+ Add with This Photo</button>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+              '<div id="scannerCoverCandList" class="scanner-cover-cand-list"></div>' +
+              '<div class="scanner-lens-box">' +
+                '<div class="scanner-lens-row">' +
+                  '<button id="scannerShareLensBtn" type="button" class="btn">Share to Google Lens</button>' +
+                  '<input id="scannerLensInput" class="drawer-input" type="text" placeholder="Paste Google Lens link, title, or catalog #" aria-label="Paste Google Lens link, title, or catalog number" />' +
+                  '<button id="scannerLensLookupBtn" type="button" class="btn btn-primary">Resolve</button>' +
+                '</div>' +
+                '<div id="scannerLensHint" class="scanner-lens-hint hidden"></div>' +
+              '</div>' +
+            '</div>' +
 
             '<!-- Spine OCR Diagnostics (placed below Spotlight card so matches stay visible) -->' +
             '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
@@ -2289,8 +3005,10 @@
 
       const modeBarcodeBtn = getEl('scannerModeBarcodeBtn');
       const modeSpineBtn = getEl('scannerModeSpineBtn');
+      const modeCoverBtn = getEl('scannerModeCoverBtn');
       if (modeBarcodeBtn) modeBarcodeBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
       if (modeSpineBtn) modeSpineBtn.addEventListener('click', function () { return switchScanMode('spine'); });
+      if (modeCoverBtn) modeCoverBtn.addEventListener('click', function () { return switchScanMode('cover'); });
 
       const spineOrientBtn = getEl('scannerSpineOrientBtn');
       if (spineOrientBtn) {
@@ -2312,6 +3030,55 @@
       const cancelSpineBtn = getEl('scannerCancelSpineOcrBtn');
       if (enableSpineBtn) enableSpineBtn.addEventListener('click', handleEnableSpineOcr);
       if (cancelSpineBtn) cancelSpineBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
+
+      const enableCoverBtn = getEl('scannerEnableCoverBtn');
+      const cancelCoverBtn = getEl('scannerCancelCoverBtn');
+      if (enableCoverBtn) enableCoverBtn.addEventListener('click', handleEnableCoverEmbed);
+      if (cancelCoverBtn) cancelCoverBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
+
+      const snapCoverBtn = getEl('scannerSnapCoverBtn');
+      if (snapCoverBtn) snapCoverBtn.addEventListener('click', handleSnapCover);
+      const syncCoverBtn = getEl('scannerSyncCoverIndexBtn');
+      if (syncCoverBtn) syncCoverBtn.addEventListener('click', function () { return syncCoverIndex(); });
+
+      const coverAddPhotoBtn = getEl('scannerCoverAddPhotoBtn');
+      if (coverAddPhotoBtn) {
+        coverAddPhotoBtn.addEventListener('click', function () {
+          if (typeof currentContext.openAddReleaseWithCover === 'function') {
+            const photo = lastCoverCapturedDataUrl;
+            close();
+            currentContext.openAddReleaseWithCover(null, '', photo);
+          }
+        });
+      }
+
+      const coverCandList = getEl('scannerCoverCandList');
+      if (coverCandList) {
+        coverCandList.addEventListener('click', function (e) {
+          const rawTarget = e && e.target;
+          const btn = rawTarget && typeof rawTarget.closest === 'function'
+            ? rawTarget.closest('[data-cover-cand-idx]')
+            : rawTarget;
+          const idxAttr = btn && typeof btn.getAttribute === 'function' ? btn.getAttribute('data-cover-cand-idx') : null;
+          if (idxAttr !== null) {
+            selectCoverCandidate(parseInt(idxAttr, 10));
+          }
+        });
+      }
+
+      const shareLensBtn = getEl('scannerShareLensBtn');
+      if (shareLensBtn) shareLensBtn.addEventListener('click', handleShareToLens);
+      const lensLookupBtn = getEl('scannerLensLookupBtn');
+      const lensInput = getEl('scannerLensInput');
+      if (lensLookupBtn) lensLookupBtn.addEventListener('click', handleLensPasteLookup);
+      if (lensInput) {
+        lensInput.addEventListener('keydown', function (e) {
+          if (e && e.key === 'Enter') {
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            return handleLensPasteLookup();
+          }
+        });
+      }
 
       const debugToggleBtn = getEl('scannerDebugToggleBtn');
       if (debugToggleBtn) {
@@ -2387,6 +3154,8 @@
         wipeBtn.addEventListener('click', async function () {
           if (!activeManager) return;
           onlineLookupCache.clear();
+          coverIndexEntries = [];
+          resetCoverSnapResults();
           await activeManager.wipeAll({ onBeforeWipe: teardownWorkerAndCamera });
           setHudStatus('Scanner Wiped (0 KB cached)');
           await refreshManagerPanel();
@@ -2413,7 +3182,7 @@
             }
             await refreshManagerPanel();
           } else if (delId) {
-            if (delId === 'engine-shell' || delId === 'barcode-wasm' || delId === 'onnx-runtime' || delId === 'catno-ocr') {
+            if (delId === 'engine-shell' || delId === 'barcode-wasm' || delId === 'onnx-runtime' || delId === 'catno-ocr' || delId === 'cover-embed') {
               teardownWorkerAndCamera();
             }
             await activeManager.deletePack(delId, activeManifest);
@@ -2579,7 +3348,11 @@
       spineDebugOpen = false;
       lastSpineCropMeta = null;
       lastSpineDebugImg = null;
+      coverOptInPending = false;
+      coverIndexEntries = [];
       setSpineOptInOverlay(false);
+      setCoverOptInOverlay(false);
+      resetCoverSnapResults();
       batchMode = currentContext.appMode === 'collection';
       batchDefaultsOpen = false;
       lastHudLookupState = 'idle';
@@ -2668,7 +3441,11 @@
       getBatchQueue: function () { return batchQueue; },
       handleDetectedCode: handleDetectedCode,
       processFrameTick: processFrameTick,
-      switchScanMode: switchScanMode
+      switchScanMode: switchScanMode,
+      syncCoverIndex: syncCoverIndex,
+      handleSnapCover: handleSnapCover,
+      handleShareToLens: handleShareToLens,
+      handleLensPasteLookup: handleLensPasteLookup
     };
   }
 
@@ -2683,7 +3460,11 @@
     getBatchQueue: defaultInstance.getBatchQueue,
     handleDetectedCode: defaultInstance.handleDetectedCode,
     processFrameTick: defaultInstance.processFrameTick,
-    switchScanMode: defaultInstance.switchScanMode
+    switchScanMode: defaultInstance.switchScanMode,
+    syncCoverIndex: defaultInstance.syncCoverIndex,
+    handleSnapCover: defaultInstance.handleSnapCover,
+    handleShareToLens: defaultInstance.handleShareToLens,
+    handleLensPasteLookup: defaultInstance.handleLensPasteLookup
   };
 
   if (root) {

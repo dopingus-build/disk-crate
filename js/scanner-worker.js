@@ -320,6 +320,57 @@
     }
   }
 
+  function preprocessCoverCrop(rgbaPixels, srcW, srcH, cropKind) {
+    const dstSize = 256;
+    const plane = dstSize * dstSize;
+    const out = new Float32Array(3 * plane);
+    const cropX = cropKind === 'right80' ? Math.round(srcW * 0.2) : 0;
+    const cropW = Math.max(1, srcW - cropX);
+    const cropH = cropKind === 'top75' ? Math.max(1, Math.round(srcH * 0.75)) : srcH;
+    const scaleX = cropW / dstSize;
+    const scaleY = cropH / dstSize;
+    const inv255 = 1 / 255;
+
+    for (let y = 0; y < dstSize; y++) {
+      const sy = Math.min(srcH - 1, Math.max(0, (y + 0.5) * scaleY - 0.5));
+      for (let x = 0; x < dstSize; x++) {
+        const sx = Math.min(srcW - 1, cropX + Math.max(0, (x + 0.5) * scaleX - 0.5));
+        const rgb = bilinearSampleRgb(rgbaPixels, srcW, srcH, sx, sy);
+        const idx = y * dstSize + x;
+        out[idx] = rgb[0] * inv255;
+        out[plane + idx] = rgb[1] * inv255;
+        out[2 * plane + idx] = rgb[2] * inv255;
+      }
+    }
+
+    return {
+      data: out,
+      dims: [1, 3, dstSize, dstSize]
+    };
+  }
+
+  function l2NormalizeAndQuantizeInt8(rawVec) {
+    const len = rawVec && rawVec.length ? rawVec.length : 0;
+    const out = new Int8Array(len);
+    let sumSq = 0;
+    for (let i = 0; i < len; i++) {
+      sumSq += rawVec[i] * rawVec[i];
+    }
+    const norm = Math.sqrt(sumSq);
+    if (norm <= 0) return out;
+    const invNorm = 1 / norm;
+    let maxAbs = 0;
+    for (let i = 0; i < len; i++) {
+      const a = Math.abs(rawVec[i] * invNorm);
+      if (a > maxAbs) maxAbs = a;
+    }
+    const scale = 127 / maxAbs;
+    for (let i = 0; i < len; i++) {
+      out[i] = Math.max(-127, Math.min(127, Math.round(rawVec[i] * invNorm * scale)));
+    }
+    return out;
+  }
+
   function defaultLoadOrtFromBytes(jsBytes, wasmBytes) {
     if (!workerGlobal || typeof workerGlobal.importScripts !== 'function' || typeof Blob !== 'function' || !URL || typeof URL.createObjectURL !== 'function') {
       throw new Error('Web Worker importScripts/Blob unavailable for onnxruntime-web');
@@ -366,26 +417,57 @@
     let ocrCharset = null;
     let ocrEngine = 'none';
     let ocrReady = false;
+    let coverSession = null;
+    let coverEngine = 'none';
+    let coverReady = false;
     let ready = false;
     let framesProcessed = 0;
 
-    async function releaseOcrState() {
+    function revokeOrtIfUnused() {
+      if (!detSession && !recSession && !coverSession) {
+        if (typeof ortRevokeFn === 'function') {
+          ortRevokeFn();
+        }
+        ortRevokeFn = null;
+        ortRuntime = null;
+      }
+    }
+
+    async function ensureOrtRuntime(ortJs, ortWasm) {
+      if (ortRuntime) return ortRuntime;
+      const loadedOrt = await loadOrtFromBytes(ortJs, ortWasm);
+      const ortObj = loadedOrt && loadedOrt.ort ? loadedOrt.ort : loadedOrt;
+      if (!ortObj || !ortObj.InferenceSession || typeof ortObj.InferenceSession.create !== 'function') {
+        throw new Error('Invalid ONNX Runtime exports');
+      }
+      ortRuntime = ortObj;
+      ortRevokeFn = loadedOrt && typeof loadedOrt.revoke === 'function' ? loadedOrt.revoke : null;
+      return ortRuntime;
+    }
+
+    async function releaseOcrState(keepOrt) {
       if (detSession && typeof detSession.release === 'function') {
         try { await detSession.release(); } catch (e) {}
       }
       if (recSession && typeof recSession.release === 'function') {
         try { await recSession.release(); } catch (e) {}
       }
-      if (typeof ortRevokeFn === 'function') {
-        ortRevokeFn();
-      }
       detSession = null;
       recSession = null;
       ocrCharset = null;
-      ortRevokeFn = null;
-      ortRuntime = null;
       ocrEngine = 'none';
       ocrReady = false;
+      if (!keepOrt) revokeOrtIfUnused();
+    }
+
+    async function releaseCoverState(keepOrt) {
+      if (coverSession && typeof coverSession.release === 'function') {
+        try { await coverSession.release(); } catch (e) {}
+      }
+      coverSession = null;
+      coverEngine = 'none';
+      coverReady = false;
+      if (!keepOrt) revokeOrtIfUnused();
     }
 
     async function runOcrOnFrame(px, width, height) {
@@ -527,13 +609,7 @@
         }
         try {
           await releaseOcrState();
-          const loadedOrt = await loadOrtFromBytes(ortJs, ortWasm);
-          const ortObj = loadedOrt && loadedOrt.ort ? loadedOrt.ort : loadedOrt;
-          if (!ortObj || !ortObj.InferenceSession || typeof ortObj.InferenceSession.create !== 'function') {
-            throw new Error('Invalid ONNX Runtime exports');
-          }
-          ortRuntime = ortObj;
-          ortRevokeFn = loadedOrt && typeof loadedOrt.revoke === 'function' ? loadedOrt.revoke : null;
+          const ortObj = await ensureOrtRuntime(ortJs, ortWasm);
           detSession = await ortObj.InferenceSession.create(detBytes, { executionProviders: ['wasm'] });
           recSession = await ortObj.InferenceSession.create(recBytes, { executionProviders: ['wasm'] });
           ocrCharset = parseOcrDictText(data.dictText);
@@ -552,6 +628,81 @@
             error: 'Failed to initialize catno-ocr: ' + (ocrErr && ocrErr.message ? ocrErr.message : String(ocrErr))
           };
         }
+      }
+
+      if (data.type === 'init-cover') {
+        if (!ready) {
+          return { type: 'error', error: 'Scanner worker not initialized before init-cover' };
+        }
+        const ortJs = toUint8Copy(data.ortJsBytes);
+        const ortWasm = toUint8Copy(data.ortWasmBytes);
+        const coverBytes = toUint8Copy(data.coverModelBytes);
+        if ((!ortRuntime && (!ortJs || !ortWasm)) || !coverBytes || coverBytes.byteLength === 0) {
+          return { type: 'error', error: 'Missing required MobileCLIP or ONNX Runtime bytes' };
+        }
+        try {
+          await releaseCoverState(true);
+          const ortObj = await ensureOrtRuntime(ortJs, ortWasm);
+          coverSession = await ortObj.InferenceSession.create(coverBytes, { executionProviders: ['wasm'] });
+          coverEngine = 'mobileclip-s0-fp16';
+          coverReady = true;
+          return {
+            type: 'cover-ready',
+            coverEngine: coverEngine,
+            provider: 'wasm'
+          };
+        } catch (covErr) {
+          await releaseCoverState();
+          return {
+            type: 'error',
+            error: 'Failed to initialize cover-embed: ' + (covErr && covErr.message ? covErr.message : String(covErr))
+          };
+        }
+      }
+
+      if (data.type === 'embed-cover') {
+        if (!ready || !coverReady || !coverSession) {
+          return { type: 'error', error: 'Cover embedder not initialized' };
+        }
+        if (!data.pixels || !(data.width > 0) || !(data.height > 0) || data.pixels.length < data.width * data.height * 4) {
+          return { type: 'error', error: 'Invalid RGBA frame buffer for cover embedding' };
+        }
+        const t0 = Date.now();
+        const px = data.pixels instanceof Uint8ClampedArray
+          ? data.pixels
+          : new Uint8ClampedArray(data.pixels.buffer, data.pixels.byteOffset || 0, data.pixels.byteLength || data.pixels.length);
+        const crops = Array.isArray(data.crops) && data.crops.length > 0 ? data.crops : ['full'];
+        const inName = coverSession.inputNames[0];
+        const outName = coverSession.outputNames[0];
+        const vectors = {};
+        let dims = 0;
+
+        for (let i = 0; i < crops.length; i++) {
+          const cropKind = crops[i];
+          const prep = preprocessCoverCrop(px, data.width, data.height, cropKind);
+          const tensor = new ortRuntime.Tensor('float32', prep.data, prep.dims);
+          let outputs = null;
+          try {
+            outputs = await coverSession.run({ [inName]: tensor });
+            const outTensor = outputs[outName];
+            const q = l2NormalizeAndQuantizeInt8(outTensor && outTensor.data);
+            vectors[cropKind] = q;
+            dims = q.length;
+          } finally {
+            disposeTensor(tensor);
+            if (outputs) {
+              Object.keys(outputs).forEach(function (k) { disposeTensor(outputs[k]); });
+            }
+          }
+        }
+
+        return {
+          type: 'cover-embedded',
+          requestId: data.requestId || 0,
+          vectors: vectors,
+          dims: dims,
+          ms: Date.now() - t0
+        };
       }
 
       if (data.type === 'frame') {
@@ -627,6 +778,7 @@
 
       if (data.type === 'shutdown') {
         await releaseOcrState();
+        await releaseCoverState();
         if (zxingApi && typeof zxingApi.purgeZXingModule === 'function') {
           try { zxingApi.purgeZXingModule(); } catch (e) {}
         }
@@ -645,9 +797,11 @@
       handleMessage: handleMessage,
       isReady: function () { return ready; },
       isOcrReady: function () { return ocrReady; },
+      isCoverReady: function () { return coverReady; },
       getFramesProcessed: function () { return framesProcessed; },
       getBarcodeEngine: function () { return barcodeEngine; },
-      getOcrEngine: function () { return ocrEngine; }
+      getOcrEngine: function () { return ocrEngine; },
+      getCoverEngine: function () { return coverEngine; }
     };
   }
 
@@ -683,7 +837,9 @@
       preprocessDetStrip: preprocessDetStrip,
       extractDetBoxes: extractDetBoxes,
       preprocessRecCrop: preprocessRecCrop,
-      decodeCtcLogits: decodeCtcLogits
+      decodeCtcLogits: decodeCtcLogits,
+      preprocessCoverCrop: preprocessCoverCrop,
+      l2NormalizeAndQuantizeInt8: l2NormalizeAndQuantizeInt8
     };
   }
 })(typeof self !== 'undefined' ? self : typeof globalThis !== 'undefined' ? globalThis : null);

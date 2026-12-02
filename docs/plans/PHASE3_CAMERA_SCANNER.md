@@ -1,12 +1,12 @@
 # Phase 3 Design: Opt-In In-Browser Camera Scanner Engine (WASM)
 
 > [!IMPORTANT]
-> **Status: Phase 3a & Phase 3b (Tier 1 Barcode + Tier 2 Spine CatNo OCR) Completed; Phase 3c Planned (Not Yet Implemented)**
+> **Status: Phase 3a, Phase 3b (Tier 1 Barcode + Tier 2 Spine CatNo OCR), & Phase 3c (Tier 3 Front-Cover Visual Matcher) Completed**
 > Phase 3 adds a continuous live-viewfinder scanner prioritizing **rapid at-home cataloging** into the Owned Collection while supporting **occasional quick in-shop Hunt/Owned lookups**. Normal page loads download **0 bytes** of scanner or WASM code until explicitly confirmed by the user.
 > - **Completed (Phase 3a):** Zero-cost lazy UI (`js/scanner-ui.js`, `css/scanner.css`), manifest + SHA-256 Cache Storage pack manager + 1-click Wipe (`js/scanner-manager.js`), single-threaded WASM Web Worker lifecycle + luminance telemetry (`js/scanner-worker.js`), local manual code fallback, and GitHub Releases → GitHub Actions (`.github/workflows/deploy-pages.yml`) → GitHub Pages asset hosting.
-> - **Completed (Phase 3b Tier 1):** Live continuous EAN-13/JAN-13/EAN-8/UPC-A barcode decoding via zero-download native `BarcodeDetector` on supported browsers or pinned `zxing-wasm@3.1.8` single-threaded WASM pack (`barcode-wasm` on `scanner-assets-v3`), GS1 check-digit validation (`js/scanner-decoders.js`), 2s per-code cooldown + audio/haptic feedback, online MusicBrainz/iTunes HUD enrichment, 1-click Hunt `Mark Acquired`, and rapid Batch Queue Tray committing in one IndexedDB + `/api/collection/batch` push.
-> - **Completed (Phase 3b Tier 2):** On-demand Spine Catalog Number OCR (`onnx-runtime` `onnxruntime-web@1.18.0` single-threaded SIMD + `catno-ocr` PP-OCRv4 detector/recognizer/dict on `scanner-assets-v3`), explicit **`Barcode | Spine`** mode toggle with Horizontal (`↔`) / Vertical (`↕` auto-flip `-90°`/`+90°`) tight strip reticle, multi-format catalog extraction (standard/suffixed JP, 2-line stacked JP, Western spaced/hyphenated, indie/doujin), 1-frame local Hunt/Owned hit or 2-frame consensus for unknown codes, and Spotlight-only HUD lookup + manual input pre-fill (never auto-enqueues into the Batch Queue).
-> - **Planned (Phase 3c):** Stage 3c optional front-cover embedding matcher (`cover-embed`) remains planned and is not yet implemented.
+> - **Completed (Phase 3b Tier 1):** Live continuous EAN-13/JAN-13/EAN-8/UPC-A barcode decoding via zero-download native `BarcodeDetector` on supported browsers or pinned `zxing-wasm@3.1.8` single-threaded WASM pack (`barcode-wasm` on `scanner-assets-v4`), GS1 check-digit validation (`js/scanner-decoders.js`), 2s per-code cooldown + audio/haptic feedback, online MusicBrainz/iTunes HUD enrichment, 1-click Hunt `Mark Acquired`, and rapid Batch Queue Tray committing in one IndexedDB + `/api/collection/batch` push.
+> - **Completed (Phase 3b Tier 2):** On-demand Spine Catalog Number OCR (`onnx-runtime` `onnxruntime-web@1.18.0` single-threaded SIMD + `catno-ocr` PP-OCRv4 detector/recognizer/dict on `scanner-assets-v4`), explicit **`Barcode | Spine | Cover`** mode toggle with Horizontal (`↔`) / Vertical (`↕` auto-flip `-90°`/`+90°`) tight strip reticle, multi-format catalog extraction (standard/suffixed JP, 2-line stacked JP, Western spaced/hyphenated, indie/doujin), 1-frame local Hunt/Owned hit or 2-frame consensus for unknown codes, and Spotlight-only HUD lookup + manual input pre-fill (never auto-enqueues into the Batch Queue).
+> - **Completed (Phase 3c):** On-demand Front-Cover Visual Matcher (`cover-embed` `Xenova/mobileclip_s0` `vision_model_fp16.onnx`, `22.88 MB`, sharing `onnx-runtime` on `scanner-assets-v4`), explicit manual **Scan Cover** capture over a `1:1` square reticle, resumable **Sync Index** building quantized `int8` `full`, `right80`, and `top75` vectors in IndexedDB `scanner_cover_index` (schema v3), adaptive 1-crop → 3-crop matching against Top-3 Hunt + Owned variants, client-side Google Lens share & paste round-trip (`parseExternalReleaseInput` + `lookupExternalReleaseReference`), and local square JPEG cover photo capture inside `#releaseFormModal` / `+ Add with This Photo`.
 
 ---
 
@@ -38,9 +38,9 @@ The scanner reads a small versioned manifest (`/scanner-assets/v1/manifest.json`
 | Pack ID | Role | Typical Size | Trigger / Required? |
 | --- | --- | --- | --- |
 | `barcode-wasm` | `zxing-wasm` fallback reader for EAN/JAN-13 | ~962 KB | **Skipped completely** when native `BarcodeDetector` supports `ean_13` (Chromium/Android). Needed on Safari/Firefox. |
-| `onnx-runtime` | Single-threaded `onnxruntime-web@1.18.0` WASM SIMD runtime | ~10.2 MB | Shared runtime dependency for `catno-ocr` (and future Stage 3c `cover-embed`). |
+| `onnx-runtime` | Single-threaded `onnxruntime-web@1.18.0` WASM SIMD runtime | ~10.2 MB | Shared runtime dependency for `catno-ocr` and `cover-embed`. |
 | `catno-ocr` | PP-OCRv4 neural text detector & `en` alphanumeric recognizer (`dependsOn: ['onnx-runtime']`) | ~11.8 MB (~22.1 MB combined) | On-demand Stage 3b Tier 2 pack downloaded when user opts into Spine OCR mode. |
-| `cover-embed` | Optional Stage 3c quantized `int8` vision embedding model (`onnxruntime-web`) | ~10–20 MB | Optional Stage 3c closed-set front-cover matcher. |
+| `cover-embed` | MobileCLIP-S0 fp16 vision encoder (`mobileclip_s0_vision_fp16.onnx`, `dependsOn: ['onnx-runtime']`) | ~22.9 MB | On-demand Stage 3c closed-set front-cover matcher. |
 
 Each pack entry in `manifest.json` pins exact file paths, `bytes` (for honest pre-download prompts), `version`, and lowercase hex `sha256` digests.
 
@@ -134,11 +134,11 @@ flowchart LR
   - Maintains a **2-second per-code cooldown** so holding a CD steady does not queue duplicates, with optional audio/haptic confirmation.
   - Shows a compact scrolling **Scan Tray** (`N queued · M already owned`) with shared Shop/Date/Category defaults, optional duplicate inclusion toggle, row removal, and 1-click **Add All to Collection** (one `db.putOwnedReleasesBatch` transaction + one `/api/collection/batch` cloud push).
 
-### 4.3 Stage 3c — Optional Tier 3: Front-Cover Visual Matching
-- **Explicit Closed-Set Scope:** Visual embedding matching operates strictly over the **closed set** of covers present in the user's active **Hunt Catalog + Owned Collection** (100–2,000 items → `< 1 ms` brute-force float32 cosine similarity in JS). Open-world identification for uncataloged CDs continues relying on Tier 1 (Barcode) + Tier 2 (CatNo OCR) + MusicBrainz/iTunes.
-- **Japanese Jewel-Case Obi Strategy:** Compute **two normalized embeddings per cover** during local indexing — full square jacket + right-80% crop — so physical CDs with a vertical obi strip covering the left 15–20% still match high-confidence top-1/top-3 candidates.
-- **Rare Indie/Doujin Cover Capture:** Allow optionally capturing and cropping a local front-cover thumbnail inside Edit Release if an obscure disc has no online MusicBrainz/iTunes art.
-- **CORS Verification Requirement for Indexing Cover Art:** Drawing remote `<img>` pixels onto an offscreen canvas (`ctx.getImageData`) requires CORS permission (`crossOrigin="anonymous"`). Before building Stage 3c, audit live `Access-Control-Allow-Origin` headers on `coverartarchive.org` / `archive.org` redirects and Apple `mzstatic.com`. If any cover source blocks CORS canvas reads, add a strictly allowlisted cover-domain fetch route to the Cloudflare Worker purely for on-demand index building.
+### 4.3 Stage 3c — Optional Tier 3: Front-Cover Visual Matching *(Completed)*
+- **Explicit Closed-Set Scope:** Visual embedding matching operates strictly over the **closed set** of covers present in the user's active **Hunt Catalog + Owned Collection** (and all saved edition variants). Open-world fallback uses **Share to Google Lens** (`navigator.share({ files })` on mobile or download + `lens.google.com` on desktop) paired with a **Paste Link / Catalog #** parser (`parseExternalReleaseInput` + `lookupExternalReleaseReference`) resolving MusicBrainz, Apple Music, Spotify oEmbed, CDJapan/store catalog #s, barcodes, Discogs slugs, and title strings.
+- **Adaptive 3-Crop Obi & Price-Sticker Strategy:** Computes normalized `int8` embeddings for `full`, `right80` (skipping left vertical obis), and `top75` (skipping bottom wide obis / corner price stickers) during **Sync Index** into IndexedDB `scanner_cover_index`; camera snaps run `full` first (~188 ms) and automatically evaluate `right80` + `top75` only when `needsMultiCrop` fires.
+- **Rare Indie/Doujin Cover Capture:** Users can attach or capture a local square `300×300` JPEG front-cover photo inside `#releaseFormModal` or via **+ Add with This Photo** in Cover Mode.
+- **Direct Client CORS Indexing:** Audited live `coverartarchive.org` redirects and Apple `is1-ssl.mzstatic.com` — both return `Access-Control-Allow-Origin: *`, so `rasterizeCoverUrlToRgba` draws `fetch(url, { mode: 'cors' })` → `URL.createObjectURL(blob)` onto a `256×256` canvas without any Worker proxy.
 
 ---
 

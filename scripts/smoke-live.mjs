@@ -78,13 +78,14 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.equal(mfRes.status, 200, `Expected ${manifestUrl} to return HTTP 200`);
     const manifest = await mfRes.json();
     assert.equal(manifest.schemaVersion, 1);
-    assert.equal(manifest.releaseTag, 'scanner-assets-v3');
+    assert.equal(manifest.releaseTag, 'scanner-assets-v4');
     assert.ok(Array.isArray(manifest.packs));
 
     const availablePacks = manifest.packs.filter((p) => p && p.available !== false);
     assert.ok(availablePacks.some((p) => p.id === 'engine-shell' && Array.isArray(p.files) && p.files.length === 1));
     assert.ok(availablePacks.some((p) => p.id === 'onnx-runtime' && Array.isArray(p.files) && p.files.length === 2));
     assert.ok(availablePacks.some((p) => p.id === 'catno-ocr' && Array.isArray(p.files) && p.files.length === 3));
+    assert.ok(availablePacks.some((p) => p.id === 'cover-embed' && Array.isArray(p.files) && p.files.length === 1));
     const barcodePack = availablePacks.find((p) => p.id === 'barcode-wasm');
     assert.ok(barcodePack, 'Expected available barcode-wasm pack in Stage 3b manifest');
     assert.equal(barcodePack.requiredWithoutNativeEan13, true);

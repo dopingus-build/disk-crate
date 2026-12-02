@@ -7955,3 +7955,387 @@ describe('Hunt & Collection Pagination', () => {
     assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 40');
   });
 });
+
+describe('Phase 3c Local Cover Photo Capture, scanner_cover_index IDB Store & App Callbacks', () => {
+  it('upgrades js/db.js to DB_VERSION 3 and performs full scanner_cover_index CRUD in IDB and fallback modes', async () => {
+    const dbMod = require('../js/db.js');
+    assert.equal(dbMod.DB_VERSION, 3);
+    assert.equal(dbMod.STORE_SCANNER_COVER_INDEX, 'scanner_cover_index');
+
+    const stores = new Map();
+    const idb = {
+      open(_name, ver) {
+        assert.equal(ver, 3);
+        const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+        queueMicrotask(() => {
+          const dbObj = {
+            objectStoreNames: { contains: (s) => stores.has(s) },
+            createObjectStore: (s, opts) => {
+              if (!stores.has(s)) stores.set(s, { keyPath: opts.keyPath, rows: new Map() });
+              return { indexNames: { contains: () => true }, createIndex: () => {} };
+            },
+            transaction: (storeName) => {
+              const storeMeta = stores.get(storeName);
+              const tx = { error: null, oncomplete: null, onerror: null, onabort: null };
+              const makeStoreReq = (exec) => {
+                const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => { exec(r); if (r.onsuccess) r.onsuccess({ target: r }); });
+                return r;
+              };
+              const api = {
+                get: (k) => makeStoreReq((r) => { r.result = storeMeta.rows.get(k); }),
+                put: (v) => makeStoreReq((r) => { storeMeta.rows.set(v[storeMeta.keyPath], v); r.result = v[storeMeta.keyPath]; }),
+                delete: (k) => makeStoreReq(() => { storeMeta.rows.delete(k); }),
+                getAll: () => makeStoreReq((r) => { r.result = Array.from(storeMeta.rows.values()); }),
+                clear: () => makeStoreReq(() => { storeMeta.rows.clear(); })
+              };
+              tx.objectStore = () => api;
+              setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+              return tx;
+            }
+          };
+          req.result = dbObj;
+          req.transaction = { objectStore: () => ({ indexNames: { contains: () => true }, createIndex: () => {} }) };
+          if (req.onupgradeneeded) req.onupgradeneeded({ target: { result: dbObj } });
+          if (req.onsuccess) req.onsuccess({ target: req });
+        });
+        return req;
+      }
+    };
+
+    const client = dbMod.createDbClient({ indexedDBImpl: idb });
+    assert.equal(await client.getScannerCoverEntry('nonexistent'), null);
+    assert.equal(stores.has('scanner_cover_index'), true);
+    assert.equal(await client.getScannerCoverEntry(''), null);
+    assert.equal(await client.putScannerCoverEntry({}), null);
+    assert.equal(await client.deleteScannerCoverEntry(''), false);
+
+    const sampleEntry = { entryKey: 'hunt:s-1|Regular', scope: 'hunt', itemId: 's-1', coverUrl: 'https://img/1.jpg', modelVersion: 'mobileclip-s0-fp16', vectors: { full: 'AA==' } };
+    await client.putScannerCoverEntry(sampleEntry);
+    assert.equal((await client.getScannerCoverEntry('hunt:s-1|Regular')).itemId, 's-1');
+    assert.equal((await client.getAllScannerCoverEntries()).length, 1);
+    assert.equal(await client.deleteScannerCoverEntry('hunt:s-1|Regular'), true);
+    assert.equal((await client.getAllScannerCoverEntries()).length, 0);
+    await client.putScannerCoverEntry(sampleEntry);
+    assert.equal(await client.clearScannerCoverIndex(), true);
+    assert.equal((await client.getAllScannerCoverEntries()).length, 0);
+
+    // Fallback in-memory mode
+    const fb = dbMod.createDbClient({ indexedDBImpl: null });
+    await fb.putScannerCoverEntry(sampleEntry);
+    assert.equal((await fb.getAllScannerCoverEntries()).length, 1);
+    await fb.deleteScannerCoverEntry('hunt:s-1|Regular');
+    assert.equal((await fb.getAllScannerCoverEntries()).length, 0);
+  });
+
+  it('captures square local cover photos in #releaseFormModal and wires Phase 3c app.js scanner callbacks', async () => {
+    const stores = new Map();
+    const idb = {
+      open() {
+        const req = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+        queueMicrotask(() => {
+          const dbObj = {
+            objectStoreNames: { contains: (s) => stores.has(s) },
+            createObjectStore: (s, opts) => {
+              if (!stores.has(s)) stores.set(s, { keyPath: opts.keyPath, rows: new Map() });
+              return { indexNames: { contains: () => true }, createIndex: () => {} };
+            },
+            transaction: (storeName) => {
+              const storeMeta = stores.get(storeName);
+              const tx = { error: null, oncomplete: null, onerror: null, onabort: null };
+              const makeStoreReq = (exec) => {
+                const r = { result: undefined, error: null, onsuccess: null, onerror: null };
+                queueMicrotask(() => { exec(r); if (r.onsuccess) r.onsuccess({ target: r }); });
+                return r;
+              };
+              const api = {
+                get: (k) => makeStoreReq((r) => { r.result = storeMeta.rows.get(k); }),
+                put: (v) => makeStoreReq((r) => { storeMeta.rows.set(v[storeMeta.keyPath], v); r.result = v[storeMeta.keyPath]; }),
+                delete: (k) => makeStoreReq(() => { storeMeta.rows.delete(k); }),
+                getAll: () => makeStoreReq((r) => { r.result = Array.from(storeMeta.rows.values()); }),
+                clear: () => makeStoreReq(() => { storeMeta.rows.clear(); })
+              };
+              tx.objectStore = () => api;
+              setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+              return tx;
+            }
+          };
+          req.result = dbObj;
+          req.transaction = { objectStore: () => ({ indexNames: { contains: () => true }, createIndex: () => {} }) };
+          if (req.onupgradeneeded) req.onupgradeneeded({ target: { result: dbObj } });
+          if (req.onsuccess) req.onsuccess({ target: req });
+        });
+        return req;
+      }
+    };
+
+    const huntCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Phase 3c Integration Catalog' },
+      items: [
+        { id: 'h3c-1', category: 'Anime', artist: 'Aimer', title: 'SCOPE', catalog: 'VVCL-2656', regCatNo: 'VVCL-2656', kana: 'ア / A', filing: 'File A', price: '¥1500' },
+        { id: 'h3c-2', category: 'Game', artist: 'MONACA', title: 'NieR', catalog: 'SQEX-10631', regCatNo: 'SQEX-10631', kana: 'モ / M', filing: 'File M', price: '¥2800' }
+      ]
+    };
+
+    const fetchMock = async (u) => {
+      const s = String(u);
+      if (s.includes('musicbrainz.org/ws/2/release/55555555')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: '55555555-5555-4555-8555-555555555555',
+            title: 'SCOPE',
+            'artist-credit': [{ name: 'Aimer' }],
+            'label-info': [{ 'catalog-number': 'VVCL-2656' }],
+            media: []
+          })
+        };
+      }
+      if (s.includes('musicbrainz.org/ws/2/release/?query=')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            releases: [{ id: '55555555-5555-4555-8555-555555555555', title: 'SCOPE', status: 'Official', 'artist-credit': [{ name: 'Aimer' }], 'label-info': [{ 'catalog-number': 'VVCL-2656' }] }]
+          })
+        };
+      }
+      if (s.includes('coverartarchive.org/release/55555555')) {
+        return { ok: true, status: 200, json: async () => ({ images: [{ front: true, image: 'https://coverartarchive.org/release/55555555/front.jpg', thumbnails: { large: 'https://coverartarchive.org/release/55555555/front-500' } }] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const app = await bootApp({ catalogObject: huntCatalog, indexedDBImpl: idb, fetchImpl: fetchMock });
+
+    let capturedOpts = null;
+    app.window.DiskCrate.scannerManager = {};
+    app.window.DiskCrate.scannerDecoders = {};
+    app.window.DiskCrate.scannerUI = { async open(o) { capturedOpts = o; } };
+    await app.clickElement('openScannerBtn');
+    assert.ok(capturedOpts);
+
+    // openAddReleaseWithCover opens #releaseFormModal in Collection mode with attached camera photo & clear/re-upload
+    const camDataUrl = 'data:image/jpeg;base64,CAMPHOTO';
+    capturedOpts.openAddReleaseWithCover({ artist: 'Indie Circle', title: 'Doujin EP', catNo: 'IND-001' }, '', camDataUrl);
+    assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), true);
+    assert.equal(app.elements.get('rfCoverPreviewImg').src, camDataUrl);
+    assert.equal(app.elements.get('rfCoverPreviewImg').classList.contains('hidden'), false);
+    assert.equal(app.elements.get('rfClearCoverBtn').classList.contains('hidden'), false);
+
+    // Clear cover photo via #rfClearCoverBtn, then simulate file upload (square canvas resize, 0x0 image, and FileReader error)
+    await app.clickElement('rfClearCoverBtn');
+    assert.equal(app.elements.get('rfCoverPreviewImg').classList.contains('hidden'), true);
+    assert.equal(app.elements.get('rfClearCoverBtn').classList.contains('hidden'), true);
+
+    let inputClicked = false;
+    const fileInputEl = app.elements.get('rfCoverFileInput');
+    fileInputEl.click = () => { inputClicked = true; };
+    await app.clickElement('rfCaptureCoverBtn');
+    assert.equal(inputClicked, true);
+
+    const origCreateEl = app.document.createElement;
+    const origFileReader = app.window.FileReader;
+    const origImage = app.window.Image;
+    let imgDim = { w: 400, h: 300, fail: false };
+    app.document.createElement = (tag) => {
+      if (tag === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({ drawImage() {} }),
+          toDataURL: () => 'data:image/jpeg;base64,RESIZED300'
+        };
+      }
+      return origCreateEl(tag);
+    };
+    app.window.Image = class TestCoverImg {
+      set src(_v) {
+        if (imgDim.fail) {
+          if (this.onerror) this.onerror(new Error('bad img'));
+          return;
+        }
+        this.naturalWidth = imgDim.w;
+        this.naturalHeight = imgDim.h;
+        if (this.onload) this.onload();
+      }
+    };
+    app.window.FileReader = class TestCoverFileReader {
+      readAsDataURL(file) {
+        if (file && file._fail) {
+          if (this.onerror) this.onerror(new Error('fail'));
+          return;
+        }
+        this.result = file && file._raw ? file._raw : '';
+        if (this.onload) this.onload();
+      }
+    };
+
+    try {
+      // Missing files[0] & empty reader.result & canvas without getContext
+      fileInputEl.files = [];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      fileInputEl.files = [{ _raw: '' }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      const origCreateNow = app.document.createElement;
+      app.document.createElement = () => ({ getContext: () => null, toDataURL: () => '' });
+      fileInputEl.files = [{ _raw: 'data:image/png;base64,NOCANVAS' }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      app.document.createElement = origCreateNow;
+
+      // Missing FileReader API hits safe fallback + image onerror + unreadable file toast
+      const frTmp = app.window.FileReader;
+      app.window.FileReader = null;
+      fileInputEl.files = [{}];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      app.window.FileReader = frTmp;
+
+      // Unreadable file & image onerror show toast
+      fileInputEl.files = [{ _fail: true }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      assert.ok(app.elements.get('toast').textContent.includes('Unable to read image file'));
+
+      imgDim = { w: 400, h: 300, fail: true };
+      fileInputEl.files = [{ _raw: 'data:image/png;base64,BADIMG' }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      assert.ok(app.elements.get('toast').textContent.includes('Unable to read image file'));
+
+      // 0x0 image resolves raw data URL directly
+      imgDim = { w: 0, h: 0, fail: false };
+      fileInputEl.files = [{ _raw: 'data:image/png;base64,RAWIMG' }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      assert.equal(app.elements.get('rfCoverPreviewImg').src, 'data:image/png;base64,RAWIMG');
+
+      // Normal rectangular image gets cropped & resized to 300x300 JPEG
+      imgDim = { w: 400, h: 300, fail: false };
+      fileInputEl.files = [{ _raw: 'data:image/png;base64,RECT' }];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+      assert.equal(app.elements.get('rfCoverPreviewImg').src, 'data:image/jpeg;base64,RESIZED300');
+    } finally {
+      app.document.createElement = origCreateEl;
+      app.window.FileReader = origFileReader;
+      app.window.Image = origImage;
+    }
+
+    // Save owned release with captured cover -> verify stored with data URL & customCovers; then edit and clear it
+    await app.inputText('rfArtist', 'Indie Circle');
+    await app.inputText('rfTitle', 'Doujin EP');
+    await app.inputText('rfCatNo', 'IND-001');
+    await app.clickElement('saveReleaseFormBtn');
+    const savedOwned = Array.from(stores.get('owned_releases').rows.values()).find((r) => r.catNo === 'IND-001');
+    assert.ok(savedOwned);
+    assert.equal(savedOwned.selectedVariant.url, 'data:image/jpeg;base64,RESIZED300');
+    assert.equal(savedOwned.customCovers.variants[0].label, 'Local Cover');
+
+    // Replace an existing data:image/ cover while retaining non-data HTTP cover variant
+    savedOwned.customCovers = {
+      variants: [
+        { label: 'Old Photo', url: 'data:image/jpeg;base64,OLD' },
+        { label: 'Keep HTTPS', url: 'https://img/keep2.jpg' }
+      ],
+      selectedIndex: 0
+    };
+    stores.get('owned_releases').rows.set(savedOwned.id, savedOwned);
+    app.triggerDocumentClick('edit-owned', { 'data-id': savedOwned.id });
+    await app.flush();
+    app.window.FileReader = class ReplaceReader {
+      readAsDataURL() { this.result = 'data:image/png;base64,NEW2'; if (this.onload) this.onload(); }
+    };
+    app.window.Image = class ReplaceImg {
+      set src(_v) { this.naturalWidth = 0; this.naturalHeight = 0; if (this.onload) this.onload(); }
+    };
+    try {
+      fileInputEl.files = [{}];
+      fileInputEl.dispatchEvent({ type: 'change', target: fileInputEl });
+      await app.flush();
+    } finally {
+      app.window.FileReader = origFileReader;
+      app.window.Image = origImage;
+    }
+    await app.clickElement('saveReleaseFormBtn');
+    const replacedOwned = Array.from(stores.get('owned_releases').rows.values()).find((r) => r.catNo === 'IND-001');
+    assert.ok(replacedOwned.customCovers.variants.some((v) => v.url === 'https://img/keep2.jpg'));
+    assert.ok(replacedOwned.customCovers.variants.some((v) => v.url === 'data:image/png;base64,NEW2'));
+
+    // Re-open release form with an HTTPS variant alongside the local photo -> clearing keeps HTTPS variant
+    replacedOwned.customCovers.variants = replacedOwned.customCovers.variants
+      .filter((v) => v.url !== 'https://img/keep2.jpg')
+      .concat([{ label: 'Web Art', url: 'https://img/kept.jpg', source: 'custom', isRegular: true }]);
+    stores.get('owned_releases').rows.set(replacedOwned.id, replacedOwned);
+    app.triggerDocumentClick('edit-owned', { 'data-id': replacedOwned.id });
+    await app.flush();
+    assert.equal(app.elements.get('rfCoverPreviewImg').src, 'data:image/png;base64,NEW2');
+    await app.clickElement('rfClearCoverBtn');
+    await app.clickElement('saveReleaseFormBtn');
+    const clearedOwned = Array.from(stores.get('owned_releases').rows.values()).find((r) => r.catNo === 'IND-001');
+    assert.equal(clearedOwned.selectedVariant.url, 'https://img/kept.jpg');
+    assert.equal(clearedOwned.customCovers.variants.length, 1);
+
+    // Clear all owned variants case too
+    app.triggerDocumentClick('edit-owned', { 'data-id': savedOwned.id });
+    await app.flush();
+    capturedOpts.openAddReleaseWithCover(null, 'IND-CLEAR', 'data:image/jpeg;base64,TEMP');
+    await app.inputText('rfArtist', 'A3');
+    await app.inputText('rfTitle', 'T3');
+    await app.inputText('rfCatNo', 'IND-CLEAR');
+    await app.clickElement('saveReleaseFormBtn');
+    const clrRec = Array.from(stores.get('owned_releases').rows.values()).find((r) => r.catNo === 'IND-CLEAR');
+    app.triggerDocumentClick('edit-owned', { 'data-id': clrRec.id });
+    await app.flush();
+    await app.clickElement('rfClearCoverBtn');
+    await app.clickElement('saveReleaseFormBtn');
+
+    // Save again with local cover + ensure openAddReleaseWithCover works from Hunt mode & sparse/dup variants get deduped
+    await app.clickElement('modeHuntBtn');
+    capturedOpts.openAddReleaseWithCover(null, 'IND-002', 'data:image/jpeg;base64,KEEPME');
+    await app.inputText('rfArtist', 'Indie Circle 2');
+    await app.inputText('rfTitle', 'Doujin 2');
+    await app.inputText('rfCatNo', 'IND-002');
+    await app.clickElement('saveReleaseFormBtn');
+    const rec2 = Array.from(stores.get('owned_releases').rows.values()).find((r) => r.catNo === 'IND-002');
+    rec2.title = ''; rec2.artist = ''; rec2.catNo = '';
+    rec2.customCovers.variants.push({ url: '' }, { url: 'data:image/jpeg;base64,KEEPME' });
+    stores.get('owned_releases').rows.set(rec2.id, rec2);
+
+    // Test Phase 3c callbacks: getIndexableCovers, resolveCoverForIndex, lookupExternalRelease, lookupLocalItemById
+    const snap1 = capturedOpts.getIndexableCovers();
+    assert.equal(snap1.totalReleases, 5);
+    assert.ok(snap1.covers.some((c) => c.itemId && c.coverUrl === 'data:image/jpeg;base64,KEEPME'));
+    assert.equal(snap1.missingReleases.length >= 2, true);
+
+    const resolvedHunt = await capturedOpts.resolveCoverForIndex('hunt', 'h3c-1');
+    assert.ok(Array.isArray(resolvedHunt));
+    const resolvedOwnedWeb = await capturedOpts.resolveCoverForIndex('owned', clearedOwned.id);
+    assert.equal(resolvedOwnedWeb[0].coverUrl, 'https://img/kept.jpg');
+
+    const extMb = await capturedOpts.lookupExternalRelease({ kind: 'mbid', mbid: '55555555-5555-4555-8555-555555555555' });
+    assert.equal(extMb.length, 1);
+    assert.equal(extMb[0].catNo, 'VVCL-2656');
+    const origTr = app.window.DiskCrate.trackResolver.lookupExternalReleaseReference;
+    app.window.DiskCrate.trackResolver.lookupExternalReleaseReference = null;
+    assert.equal((await capturedOpts.lookupExternalRelease({ kind: 'text', query: 'x' })).length, 0);
+    app.window.DiskCrate.trackResolver.lookupExternalReleaseReference = origTr;
+
+    assert.equal(capturedOpts.lookupLocalItemById('hunt', 'h3c-1').status, 'hunt');
+    assert.equal(capturedOpts.lookupLocalItemById('hunt', 'missing').status, 'unknown');
+    assert.equal(capturedOpts.lookupLocalItemById('owned', savedOwned.id).status, 'owned');
+    assert.equal(capturedOpts.lookupLocalItemById('owned', 'missing').status, 'unknown');
+
+    const dbApi = app.window.DiskCrate.db;
+    assert.equal(await dbApi.getOwnedRelease(''), null);
+    assert.equal((await dbApi.putOwnedReleasesBatch(null)).length, 0);
+    assert.equal(await dbApi.getSyncMeta(''), null);
+    assert.equal(await dbApi.putSyncMeta('', { a: 1 }), null);
+    assert.equal(await dbApi.deleteSyncMeta(''), false);
+  });
+});

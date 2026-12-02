@@ -559,6 +559,7 @@ function installFakeBarcodeCamera(opts) {
   window.__e2eDenyCamera = false;
   window.__e2eBarcode = null;
   window.__e2eSpine = null;
+  window.__e2eCoverPattern = false;
   const L_CODES = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
   const G_CODES = ['0100111', '0110011', '0011011', '0100001', '0011101', '0111001', '0000101', '0010001', '0001001', '0010111'];
   const R_CODES = ['1110010', '1100110', '1101100', '1000010', '1011100', '1001110', '1010000', '1000100', '1001000', '1110100'];
@@ -589,6 +590,29 @@ function installFakeBarcodeCamera(opts) {
     }
   }
   function drawCameraFrame(ctx, barcode, spine, w, h) {
+    if (window.__e2eCoverPattern) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, w, h);
+      const side = Math.round(h * 0.78);
+      const cx = Math.round((w - side) / 2);
+      const cy = Math.round((h - side) / 2);
+      ctx.fillStyle = '#dc2626';
+      ctx.fillRect(cx, cy, side, side);
+      ctx.fillStyle = '#06b6d4';
+      for (let i = 0; i < 6; i += 2) {
+        ctx.fillRect(cx + Math.round((side * i) / 6), cy, Math.round(side / 6), side);
+      }
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.arc(cx + side / 2, cy + side / 2, side * 0.28, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#111827';
+      ctx.font = 'bold 28px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('VIS01', cx + side / 2, cy + side / 2);
+      return;
+    }
     if (spine && Array.isArray(spine.lines) && spine.lines.length) {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, w, h);
@@ -2178,11 +2202,114 @@ async function main() {
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
 
-      // Engine Manager partial pack deletion (barcode-wasm) -> Back to Scanner returns to Gate; then Wipe removes Cache Storage
+      // Stage 3c: Local Cover Photo capture (#releaseFormModal), opt-in MobileCLIP-S0 fp16 Cover Matcher, Sync Index, Snap Match, & Google Lens Fallback
+      assert.equal(scannerRequestLog.some((p) => p.includes('mobileclip')), false, 'Cover embedder must not fetch before Cover opt-in');
+      await pageD.click('#addReleaseBtn');
+      await pageD.waitForSelector('#releaseFormModal.open');
+      const coverPngB64 = await pageD.evaluate(() => {
+        const c = document.createElement('canvas');
+        c.width = 256;
+        c.height = 256;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(0, 0, 256, 256);
+        ctx.fillStyle = '#06b6d4';
+        for (let i = 0; i < 6; i += 2) {
+          ctx.fillRect(Math.round((256 * i) / 6), 0, Math.round(256 / 6), 256);
+        }
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.arc(128, 128, 256 * 0.28, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#111827';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('VIS01', 128, 128);
+        return c.toDataURL('image/png').split(',')[1];
+      });
+      await pageD.setInputFiles('#rfCoverFileInput', {
+        name: 'vis01.png',
+        mimeType: 'image/png',
+        buffer: Buffer.from(coverPngB64, 'base64')
+      });
+      await pageD.waitForSelector('#rfCoverPreviewImg:not(.hidden)');
+      await pageD.waitForSelector('#rfClearCoverBtn:not(.hidden)');
+      await pageD.setViewportSize({ width: 375, height: 812 });
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px #releaseFormModal with local cover photo');
+      await pageD.setViewportSize({ width: 1280, height: 800 });
+      await pageD.fill('#rfArtist', 'E2E Visual Artist');
+      await pageD.fill('#rfTitle', 'E2E Visual Cover');
+      await pageD.fill('#rfCatNo', 'VIS-001');
+      await pageD.click('#saveReleaseFormBtn');
+      await pageD.waitForSelector('#releaseFormModal', { state: 'hidden' });
+      await pageD.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('5 releases'));
+
+      await pageD.click('#openScannerBtn');
+      await pageD.waitForSelector('#scannerViewfinderPanel:not(.hidden)');
+      await pageD.click('#scannerModeCoverBtn');
+      await pageD.waitForSelector('#scannerCoverOptInOverlay:not(.hidden)');
+      const coverOptInTxt = await pageD.textContent('#scannerCoverOptInText');
+      assert.ok(coverOptInTxt.includes('MB') && coverOptInTxt.includes('SHA-256'), `Unexpected Cover opt-in text: ${coverOptInTxt}`);
+      assert.equal(scannerRequestLog.some((p) => p.includes('mobileclip')), false, 'Cover embedder must wait for explicit download confirmation');
+
+      await pageD.click('#scannerEnableCoverBtn');
+      await pageD.waitForSelector('#scannerCoverOptInOverlay', { state: 'hidden', timeout: 45000 });
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudStatus')?.textContent || '').includes('Cover Matcher Ready'), { timeout: 45000 });
+      assert.equal(scannerRequestLog.some((p) => p.endsWith('mobileclip_s0_vision_fp16.onnx')), true);
+
+      // Build closed-set MobileCLIP index in IndexedDB scanner_cover_index
+      await pageD.click('#scannerSyncCoverIndexBtn');
+      await pageD.waitForFunction(() => {
+        const txt = document.getElementById('scannerCoverIndexSummary')?.textContent || '';
+        return txt.includes('indexed') && !txt.startsWith('0 indexed');
+      }, { timeout: 45000 });
+      const idbCoverCount = await pageD.evaluate(() => new Promise((resolve, reject) => {
+        const req = indexedDB.open('disk_crate_db_v1');
+        req.onsuccess = () => {
+          const tx = req.result.transaction('scanner_cover_index', 'readonly');
+          const cReq = tx.objectStore('scanner_cover_index').count();
+          cReq.onsuccess = () => resolve(cReq.result);
+          cReq.onerror = () => reject(cReq.error);
+        };
+        req.onerror = () => reject(req.error);
+      }));
+      assert.ok(idbCoverCount >= 1, `Expected IndexedDB scanner_cover_index count >= 1, got ${idbCoverCount}`);
+
+      // Snap live camera frame matching VIS-001 -> Top-1 real ONNX match + Already Owned Spotlight HUD
+      await pageD.evaluate(() => { window.__e2eCoverPattern = true; });
+      await new Promise((r) => setTimeout(r, 250));
+      await pageD.click('#scannerSnapCoverBtn');
+      await pageD.waitForSelector('#scannerCoverResultsBox:not(.hidden)', { timeout: 30000 });
+      const topCandText = await pageD.textContent('#scannerCoverCandList [data-cover-cand-idx="0"]');
+      assert.ok(topCandText && topCandText.includes('E2E Visual Cover'), `Expected Top-1 match to be E2E Visual Cover, got: ${topCandText}`);
+      await pageD.waitForFunction(() => {
+        const html = document.getElementById('scannerHudPrimaryCard')?.innerHTML || '';
+        return html.includes('Already Owned') && html.includes('VIS-001');
+      });
+
+      await pageD.setViewportSize({ width: 375, height: 812 });
+      await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Cover mode with Top-3 & Lens box');
+      await pageD.setViewportSize({ width: 1280, height: 800 });
+
+      // Google Lens Paste fallback: bare opaque URL shows hint; MusicBrainz release URL resolves into Spotlight
+      await pageD.fill('#scannerLensInput', 'https://www.amazon.co.jp/dp/B000000001');
+      await pageD.click('#scannerLensLookupBtn');
+      await pageD.waitForSelector('#scannerLensHint:not(.hidden)');
+      await pageD.fill('#scannerLensInput', 'https://musicbrainz.org/release/52605500-0000-4000-8000-000000000005');
+      await pageD.click('#scannerLensLookupBtn');
+      await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Sol-fa'), { timeout: 10000 });
+
+      await pageD.evaluate(() => { window.__e2eCoverPattern = false; });
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+
+      // Engine Manager partial pack deletion (barcode-wasm) -> Back to Scanner returns to Gate; then Wipe removes Cache Storage & cover index
       await pageD.click('#openScannerBtn');
       await pageD.click('#scannerViewManagerBtn');
       await pageD.waitForSelector('#scannerManagerPanel:not(.hidden)');
       await pageD.waitForSelector('[data-scanner-del="catno-ocr"]');
+      await pageD.waitForSelector('[data-scanner-del="cover-embed"]');
       await pageD.click('[data-scanner-del="barcode-wasm"]');
       await pageD.waitForSelector('[data-scanner-dl="barcode-wasm"]');
       await pageD.click('#scannerBackToScanBtn');
@@ -2193,10 +2320,21 @@ async function main() {
       await pageD.click('#scannerWipeBtn');
       await pageD.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Wiped Scanner Engine & Cache'));
       assert.equal(await pageD.evaluate(() => caches.has('disk-crate-scanner-assets-v1')), false);
+      const idbWipedCount = await pageD.evaluate(() => new Promise((resolve, reject) => {
+        const req = indexedDB.open('disk_crate_db_v1');
+        req.onsuccess = () => {
+          const tx = req.result.transaction('scanner_cover_index', 'readonly');
+          const cReq = tx.objectStore('scanner_cover_index').count();
+          cReq.onsuccess = () => resolve(cReq.result);
+          cReq.onerror = () => reject(cReq.error);
+        };
+        req.onerror = () => reject(req.error);
+      }));
+      assert.equal(idbWipedCount, 0, 'Wipe must clear IndexedDB scanner_cover_index');
 
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
-      assert.ok((await pageD.textContent('#progressBadge')).startsWith('4 releases'));
+      assert.ok((await pageD.textContent('#progressBadge')).startsWith('5 releases'));
       assert.equal(pageDErrors.length, 0, `Unexpected Device D errors: ${pageDErrors.join('; ')}`);
     } catch (err) {
       console.error('Device D debug:', { url: pageD.url(), errors: pageDErrors });
@@ -2219,7 +2357,7 @@ async function main() {
       await pageD2.waitForSelector('#githubAuthBtn:not(.hidden)');
       await pageD2.click('#githubAuthBtn');
       await pageD2.waitForFunction(() => (document.getElementById('syncStatusPill')?.textContent || '').includes('Synced'));
-      await pageD2.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('4 releases'));
+      await pageD2.waitForFunction(() => (document.getElementById('progressBadge')?.textContent || '').startsWith('5 releases'));
 
       await pageD2.click('#openScannerBtn');
       await pageD2.waitForSelector('#scannerGatePanel:not(.hidden)');
@@ -2352,7 +2490,7 @@ async function main() {
       await ctxE.close();
     }
 
-    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, Pagination, & Phase 3a/3b Opt-In Barcode Scanner + Spine CatNo OCR + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
+    console.log('✓ Browser E2E checks passed (desktop + 375px mobile Hunt, Collection, Pagination, & Phase 3a/3b/3c Opt-In Barcode Scanner + Spine CatNo OCR + MobileCLIP Front-Cover Matcher + Google Lens Fallback + Batch Tray, OAuth, multi-device SQLite sync, Cache Storage + Web Worker + captureStream + Wipe isolation)');
   } finally {
     await browser.close();
     fs.rmSync(tmpScannerDir, { recursive: true, force: true });

@@ -3548,9 +3548,78 @@
     const releaseFormModal = document.getElementById('releaseFormModal');
     let rfDraftCustomCovers = null;
     let rfDraftSelectedVariant = null;
+    let rfDraftCapturedCoverUrl = '';
+    let rfCoverRemoved = false;
     let rfDraftTrackSource = 'manual';
     let rfDraftTracksOrigText = '';
     let rfLookupCandidates = [];
+
+    function updateRfCoverPreview(url) {
+      const imgEl = document.getElementById('rfCoverPreviewImg');
+      const statusEl = document.getElementById('rfCoverStatusText');
+      const clearBtn = document.getElementById('rfClearCoverBtn');
+      const hasUrl = Boolean(url);
+      if (imgEl) {
+        imgEl.src = hasUrl ? url : '';
+        imgEl.classList.toggle('hidden', !hasUrl);
+      }
+      if (statusEl) {
+        statusEl.textContent = hasUrl
+          ? (String(url).startsWith('data:image/') ? 'Local cropped cover photo attached' : 'Cover jacket attached')
+          : 'Optional local cover photo (for indie/doujin CDs without online art)';
+      }
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !(hasUrl && String(url).startsWith('data:image/')));
+      }
+    }
+
+    function readSquareJpegDataUrl(file) {
+      return new Promise(function (resolve) {
+        if (!file || typeof FileReader !== 'function') {
+          resolve('');
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = function () {
+          const rawUrl = typeof reader.result === 'string' ? reader.result : '';
+          if (!rawUrl) {
+            resolve('');
+            return;
+          }
+          const canvas = document.createElement('canvas');
+          const ImgCtor = typeof Image === 'function' ? Image : null;
+          if (!ImgCtor || typeof canvas.getContext !== 'function' || typeof canvas.toDataURL !== 'function') {
+            resolve(rawUrl);
+            return;
+          }
+          const img = new ImgCtor();
+          img.onload = function () {
+            const w = img.naturalWidth || img.width || 0;
+            const h = img.naturalHeight || img.height || 0;
+            const side = Math.min(w, h);
+            if (!(side > 0)) {
+              resolve(rawUrl);
+              return;
+            }
+            const sx = Math.round((w - side) / 2);
+            const sy = Math.round((h - side) / 2);
+            canvas.width = 300;
+            canvas.height = 300;
+            const ctx = canvas.getContext('2d');
+            if (ctx && typeof ctx.drawImage === 'function') {
+              ctx.drawImage(img, sx, sy, side, side, 0, 0, 300, 300);
+              resolve(canvas.toDataURL('image/jpeg', 0.75));
+              return;
+            }
+            resolve(rawUrl);
+          };
+          img.onerror = function () { resolve(''); };
+          img.src = rawUrl;
+        };
+        reader.onerror = function () { resolve(''); };
+        reader.readAsDataURL(file);
+      });
+    }
 
     function updateRfTracksPreview() {
       const previewEl = document.getElementById('rfTracksPreview');
@@ -3591,6 +3660,21 @@
       rfDraftTrackSource = data.trackSource || 'manual';
       rfDraftCustomCovers = data.customCovers || null;
       rfDraftSelectedVariant = data.selectedVariant || null;
+      rfCoverRemoved = false;
+      const customVars = rfDraftCustomCovers && Array.isArray(rfDraftCustomCovers.variants) ? rfDraftCustomCovers.variants : [];
+      const localVar = customVars.find(function (v) { return v && String(v.url || '').startsWith('data:image/'); });
+      rfDraftCapturedCoverUrl = data.capturedCoverDataUrl
+        ? String(data.capturedCoverDataUrl)
+        : localVar
+          ? String(localVar.url)
+          : '';
+      const coverInputEl = document.getElementById('rfCoverFileInput');
+      if (coverInputEl) coverInputEl.value = '';
+      updateRfCoverPreview(
+        rfDraftCapturedCoverUrl ||
+        (rfDraftSelectedVariant && rfDraftSelectedVariant.url) ||
+        getSelectedCacheVariantUrl(rfDraftCustomCovers)
+      );
       rfLookupCandidates = [];
       updateRfTracksPreview();
 
@@ -3716,6 +3800,37 @@
       rfTracksInput.addEventListener('input', updateRfTracksPreview);
     }
 
+    const rfCaptureCoverBtn = document.getElementById('rfCaptureCoverBtn');
+    const rfCoverFileInput = document.getElementById('rfCoverFileInput');
+    const rfClearCoverBtn = document.getElementById('rfClearCoverBtn');
+    if (rfCaptureCoverBtn && rfCoverFileInput) {
+      rfCaptureCoverBtn.addEventListener('click', function () {
+        rfCoverFileInput.click();
+      });
+    }
+    if (rfCoverFileInput) {
+      rfCoverFileInput.addEventListener('change', async function () {
+        const file = rfCoverFileInput.files && rfCoverFileInput.files[0];
+        if (!file) return;
+        const dataUrl = await readSquareJpegDataUrl(file);
+        if (!dataUrl) {
+          showToast('Unable to read image file');
+          return;
+        }
+        rfDraftCapturedCoverUrl = dataUrl;
+        rfCoverRemoved = false;
+        updateRfCoverPreview(dataUrl);
+      });
+    }
+    if (rfClearCoverBtn) {
+      rfClearCoverBtn.addEventListener('click', function () {
+        rfDraftCapturedCoverUrl = '';
+        rfCoverRemoved = true;
+        if (rfCoverFileInput) rfCoverFileInput.value = '';
+        updateRfCoverPreview('');
+      });
+    }
+
     async function runReleaseLookup() {
       const inputEl = document.getElementById('releaseLookupInput');
       const resultsEl = document.getElementById('releaseLookupResults');
@@ -3825,6 +3940,24 @@
         }
 
         const existingOwned = idVal ? findOwnedById(idVal) : null;
+        let nextCustomCovers = (existingOwned && existingOwned.customCovers) || rfDraftCustomCovers || undefined;
+        let nextSelectedVariant = (existingOwned && existingOwned.selectedVariant) || rfDraftSelectedVariant || undefined;
+        if (rfCoverRemoved && nextCustomCovers && Array.isArray(nextCustomCovers.variants)) {
+          const kept = nextCustomCovers.variants.filter(function (v) { return v && !String(v.url || '').startsWith('data:image/'); });
+          nextCustomCovers = kept.length > 0 ? { variants: kept, selectedIndex: 0 } : undefined;
+          if (nextSelectedVariant && String(nextSelectedVariant.url || '').startsWith('data:image/')) {
+            nextSelectedVariant = kept[0] ? { url: kept[0].url, selectedIndex: 0, label: kept[0].label || 'Custom Jacket' } : undefined;
+          }
+        }
+        if (rfDraftCapturedCoverUrl) {
+          const prevVars = nextCustomCovers && Array.isArray(nextCustomCovers.variants)
+            ? nextCustomCovers.variants.filter(function (v) { return v && v.url !== rfDraftCapturedCoverUrl && !String(v.url || '').startsWith('data:image/'); })
+            : [];
+          const photoVar = { label: 'Local Cover', url: rfDraftCapturedCoverUrl, source: 'custom', isRegular: false };
+          nextCustomCovers = { variants: [photoVar].concat(prevVars), selectedIndex: 0 };
+          nextSelectedVariant = { url: rfDraftCapturedCoverUrl, selectedIndex: 0, label: 'Local Cover' };
+        }
+
         const parsedTracks = trackResolver && tracksText.trim()
           ? trackResolver.parseTracklistText(tracksText)
           : [];
@@ -3848,8 +3981,8 @@
             mbid: mbid,
             tracks: parsedTracks.length > 0 ? parsedTracks : undefined,
             trackSource: trackSource,
-            customCovers: (existingOwned && existingOwned.customCovers) || rfDraftCustomCovers || undefined,
-            selectedVariant: (existingOwned && existingOwned.selectedVariant) || rfDraftSelectedVariant || undefined,
+            customCovers: nextCustomCovers,
+            selectedVariant: nextSelectedVariant,
             purchasePrice: purchasePrice,
             purchaseShop: purchaseShop,
             purchaseDate: purchaseDate,
@@ -4665,6 +4798,64 @@
       };
     }
 
+    function collectVariantEntriesForRecord(scope, itemId, meta, variantList) {
+      const seen = new Set();
+      const out = [];
+      (variantList || []).forEach(function (v) {
+        const url = v && v.url ? String(v.url).trim() : '';
+        if (!url || seen.has(url)) return;
+        seen.add(url);
+        out.push({
+          entryKey: scope + ':' + itemId + '|' + url,
+          scope: scope,
+          itemId: itemId,
+          title: meta.title || '',
+          artist: meta.artist || '',
+          catNo: meta.catNo || meta.regCatNo || '',
+          variantLabel: (v && v.label) || 'Jacket',
+          coverUrl: url
+        });
+      });
+      return out;
+    }
+
+    function getIndexableCovers() {
+      const covers = [];
+      const missingReleases = [];
+      ALBUMS.forEach(function (item) {
+        if (!item || !item.id) return;
+        const entry = state.coverCache[item.id];
+        const vars = entry && Array.isArray(entry.variants) ? entry.variants : [];
+        const itemEntries = collectVariantEntriesForRecord('hunt', item.id, item, vars);
+        if (itemEntries.length > 0) itemEntries.forEach(function (e) { covers.push(e); });
+        else missingReleases.push({ scope: 'hunt', itemId: item.id });
+      });
+      ownedReleases.forEach(function (owned) {
+        if (!owned || !owned.id) return;
+        const cacheEntry = collectionCoverCache[owned.id];
+        const combined = []
+          .concat(cacheEntry && Array.isArray(cacheEntry.variants) ? cacheEntry.variants : [])
+          .concat(owned.customCovers && Array.isArray(owned.customCovers.variants) ? owned.customCovers.variants : [])
+          .concat(owned.selectedVariant && owned.selectedVariant.url ? [owned.selectedVariant] : []);
+        const itemEntries = collectVariantEntriesForRecord('owned', owned.id, owned, combined);
+        if (itemEntries.length > 0) itemEntries.forEach(function (e) { covers.push(e); });
+        else missingReleases.push({ scope: 'owned', itemId: owned.id });
+      });
+      return {
+        totalReleases: ALBUMS.length + ownedReleases.length,
+        covers: covers,
+        missingReleases: missingReleases
+      };
+    }
+
+    async function resolveCoverForIndex(scope, itemId) {
+      await resolveCoverForScanner(scope, itemId);
+      const snapshot = getIndexableCovers();
+      return snapshot.covers.filter(function (c) {
+        return c.scope === scope && c.itemId === itemId;
+      });
+    }
+
     const openScannerBtn = document.getElementById('openScannerBtn');
     if (openScannerBtn) {
       openScannerBtn.addEventListener('click', async function () {
@@ -4683,11 +4874,31 @@
             showToast: showToast,
             getLocalCoverUrl: getLocalCoverUrl,
             resolveLocalCover: resolveCoverForScanner,
+            getIndexableCovers: getIndexableCovers,
+            resolveCoverForIndex: resolveCoverForIndex,
             lookupCodeLocally: lookupCodeLocally,
             lookupCandidateLocally: lookupCandidateLocally,
             lookupReleaseOnline: async function (code, lookupOpts) {
               if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
               return trackResolver.lookupReleaseCandidates(code, Object.assign({ maxCandidates: 3 }, lookupOpts || {}));
+            },
+            lookupExternalRelease: async function (parsedRef) {
+              if (!trackResolver || typeof trackResolver.lookupExternalReleaseReference !== 'function') return [];
+              return trackResolver.lookupExternalReleaseReference(parsedRef, { maxCandidates: 3 });
+            },
+            openAddReleaseWithCover: function (cand, fallbackCode, capturedCoverDataUrl) {
+              const draft = buildDraftFromScanCandidate(cand, fallbackCode);
+              if (capturedCoverDataUrl) draft.capturedCoverDataUrl = capturedCoverDataUrl;
+              if (!isCollectionMode()) setAppMode('collection');
+              openReleaseFormModal(draft, 'Add Scanned Release');
+            },
+            lookupLocalItemById: function (scope, itemId) {
+              if (scope === 'owned') {
+                const owned = findOwnedById(itemId);
+                return owned ? { status: 'owned', owned: owned } : { status: 'unknown' };
+              }
+              const hunt = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
+              return hunt ? { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] } : { status: 'unknown' };
             },
             onMarkHuntAcquired: function (huntId) {
               if (!huntId) return false;

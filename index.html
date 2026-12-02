@@ -436,6 +436,18 @@
         <input id="rfNotes" class="drawer-input" type="text" placeholder="Obi present, mint condition, signed, etc." />
       </label>
 
+      <div class="rf-cover-box">
+        <img id="rfCoverPreviewImg" class="rf-cover-thumb hidden" alt="Local cover preview" />
+        <div class="rf-cover-meta">
+          <span id="rfCoverStatusText" class="preset-sub">Optional local cover photo (for indie/doujin CDs without online art)</span>
+          <div class="badges-wrap">
+            <input id="rfCoverFileInput" type="file" accept="image/*" capture="environment" class="hidden" />
+            <button id="rfCaptureCoverBtn" type="button" class="btn">📷 Snap / Choose Cover</button>
+            <button id="rfClearCoverBtn" type="button" class="btn hidden">Remove Photo</button>
+          </div>
+        </div>
+      </div>
+
       <label class="rf-field">
         <span style="display:flex; justify-content:space-between; align-items:center;">
           <span>Track List (optional — supports Disc headers &amp; durations)</span>
