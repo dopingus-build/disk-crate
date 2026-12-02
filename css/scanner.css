@@ -245,14 +245,19 @@
   height: 64%;
 }
 
+.scanner-reticle.scanner-reticle--spine-auto {
+  width: 68%;
+  height: 64%;
+}
+
 .scanner-reticle.scanner-reticle--spine-h {
   width: 84%;
   height: 22%;
 }
 
 .scanner-reticle.scanner-reticle--spine-v {
-  width: 24%;
-  height: 78%;
+  width: 26%;
+  height: 70%;
 }
 
 .scanner-spine-optin {

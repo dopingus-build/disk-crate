@@ -4374,9 +4374,12 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
         assert.equal(domMap.get('scannerSpineOrientBtn').classList.contains('hidden'), true);
 
-        // Switch to Spine -> click Download Spine OCR -> shows live bar, opens Debug panel, reads portrait object-fit: cover + auto-flip!
+        // Switch to Spine -> defaults to Auto (⟳) -> Download Spine OCR -> cycles 0° -> 90° -> -90° & reads SRCL-13050 directly in Auto mode!
         await domMap.get('scannerModeSpineBtn').trigger('click');
         assert.equal(domMap.get('scannerSpineLiveBar').classList.contains('hidden'), false);
+        assert.equal(domMap.get('scannerSpineOrientBtn').textContent, '⟳');
+        assert.equal(domMap.get('scannerReticle').classList.contains('scanner-reticle--spine-auto'), true);
+        assert.equal(domMap.get('scannerReticleLabel').textContent, 'Align Catalog #');
         await domMap.get('scannerEnableSpineOcrBtn').trigger('click');
         assert.equal(domMap.get('scannerSpineOptInOverlay').classList.contains('hidden'), true);
 
@@ -4384,14 +4387,32 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.equal(domMap.get('scannerDebugPanel').classList.contains('hidden'), false);
         assert.equal(domMap.get('scannerDebugToggleBtn').textContent, 'Debug ▴');
 
-        // Vertical orientation toggle & 2 frames with non-catalog OCR text still trigger -90 -> +90 auto-flip
-        await domMap.get('scannerSpineOrientBtn').trigger('click');
-        assert.equal(domMap.get('scannerReticle').classList.contains('scanner-reticle--spine-v'), true);
         const vidEl = domMap.get('scannerVideo');
         vidEl.videoWidth = 720;
         vidEl.videoHeight = 1280;
         vidEl.clientWidth = 360;
         vidEl.clientHeight = 200;
+        // Auto mode steps 0° -> +90° -> -90° on single empty frames
+        nextOcrBoxes = [];
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('rot:0°'));
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('rot:90°'));
+        await ui.processFrameTick();
+        assert.ok(domMap.get('scannerDebugText').textContent.includes('rot:-90°'));
+
+        // Cycle orient: Auto (⟳) -> Horizontal (↔) -> Vertical (↕)
+        await domMap.get('scannerSpineOrientBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOrientBtn').textContent, '↔');
+        assert.equal(domMap.get('scannerReticleLabel').textContent, 'Horizontal Text (0°)');
+        await ui.processFrameTick(); // Horizontal 0° 0-box frame stays 0°
+        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('0°'));
+
+        await domMap.get('scannerSpineOrientBtn').trigger('click');
+        assert.equal(domMap.get('scannerSpineOrientBtn').textContent, '↕');
+        assert.equal(domMap.get('scannerReticle').classList.contains('scanner-reticle--spine-v'), true);
+        assert.equal(domMap.get('scannerReticleLabel').textContent, 'Vertical Text (±90°)');
+        rotations.length = 0;
         nextOcrBoxes = [{ text: 'STEREO', score: 0.9, box: { x: 10, y: 10, w: 60, h: 20 } }];
         await ui.processFrameTick();
         nextOcrDebug = null;
@@ -4412,18 +4433,17 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         await ui.processFrameTick();
         assert.ok(domMap.get('scannerDebugText').textContent.includes('rot:90°'));
 
-        // Horizontal 0-box frame inside debug mode
+        // Cycle back Vertical (↕) -> Auto (⟳), verify 2-line SRCL-13050 locks & confirms, AND test stale Reading: pill recovery + label hiding!
         await domMap.get('scannerSpineOrientBtn').trigger('click');
-        await ui.processFrameTick();
-        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('0°'));
-
-        // 2-line Japanese spine frame 1 (tentative pill + debug overlay), frame 2 (confirmed -> Spotlight lookup, Batch Queue stays EMPTY!)
+        assert.equal(domMap.get('scannerSpineOrientBtn').textContent, '⟳');
+        await ui.processFrameTick(); // empty at 0° -> rotates Auto to +90°
         nextOcrBoxes = [
           { text: 'SRCL', score: 0.92, box: { x: 40, y: 10, w: 70, h: 22 } },
           { text: '13050', score: 0.94, box: { x: 42, y: 38, w: 72, h: 22 } }
         ];
         await ui.processFrameTick();
         assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: SRCL-13050…');
+        assert.equal(domMap.get('scannerReticleLabel').classList.contains('hidden'), true);
         assert.equal(onlineCalls.length, 0);
         assert.ok(dbgDrawCalls.some((c) => c.op === 'putImageData'));
         assert.ok(dbgDrawCalls.some((c) => c.op === 'strokeRect'));
@@ -4434,9 +4454,34 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         await new Promise((r) => setTimeout(r, 15));
         assert.equal(onlineCalls[0].code, 'SRCL-13050');
         assert.equal(onlineCalls[0].opts.codeType, 'catno');
+        assert.equal(domMap.get('scannerCodePill').textContent, 'SRCL-13050');
         assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
         assert.equal(ui.getBatchQueue().getEntries().length, 0); // NEVER auto-enqueues to Batch Queue!
         assert.ok(domMap.get('scannerDebugText').textContent.includes('Confirmed SRCL-13050'));
+
+        // Stale Reading: pill recovery: noisy 1-frame tentative MJSA-01432 then empty frame OR re-confirmed SRCL-13050 restores confirmed pill without leaving Reading: stuck
+        nextOcrBoxes = [{ text: 'MJSA-01432', score: 0.85, box: { x: 10, y: 10, w: 90, h: 20 } }];
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: MJSA-01432…');
+        nextOcrBoxes = [];
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerCodePill').textContent, 'SRCL-13050');
+
+        nextOcrBoxes = [{ text: 'MJSA-01432', score: 0.85, box: { x: 10, y: 10, w: 90, h: 20 } }];
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: MJSA-01432…');
+        nextOcrBoxes = [
+          { text: 'SRCL', score: 0.92, box: { x: 40, y: 10, w: 70, h: 22 } },
+          { text: '13050', score: 0.94, box: { x: 42, y: 38, w: 72, h: 22 } }
+        ];
+        await ui.processFrameTick();
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerCodePill').textContent, 'SRCL-13050');
+
+        // Clear result pill reveals #scannerReticleLabel cleanly again
+        domMap.get('scannerManualInput').value = '';
+        await domMap.get('scannerManualSubmitBtn').trigger('click');
+        assert.equal(domMap.get('scannerReticleLabel').classList.contains('hidden'), false);
 
         // Toggle Debug off
         await domMap.get('scannerDebugToggleBtn').trigger('click');

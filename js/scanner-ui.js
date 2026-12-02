@@ -38,7 +38,8 @@
     let nativeDetector = null;
     let workerBarcodeEngine = 'manual-only';
     let scanMode = 'barcode';
-    let spineOrientation = 'horizontal';
+    let spineOrientation = 'auto';
+    let spineAutoAngleIdx = 0;
     let spineEmptyVerticalCount = 0;
     let spineVerticalFlip = false;
     let workerOcrReady = false;
@@ -182,6 +183,7 @@
       workerOcrReady = false;
       workerOcrPromise = null;
       spineOptInPending = false;
+      spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       spineVerticalFlip = false;
       lastSpineCropMeta = null;
@@ -250,14 +252,18 @@
           dctx.putImageData(id, 0, 0);
           dctx.strokeStyle = '#22c55e';
           dctx.lineWidth = 2;
-          dctx.font = 'bold 12px monospace';
+          ocrBoxes.forEach(function (b) {
+            dctx.strokeRect(b.box.x, b.box.y, b.box.w, b.box.h);
+          });
+          dctx.font = 'bold 10px monospace';
           ocrBoxes.forEach(function (b) {
             const rect = b.box;
-            dctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-            dctx.fillStyle = 'rgba(0,0,0,0.72)';
-            dctx.fillRect(rect.x, Math.max(0, rect.y - 14), Math.max(40, b.text.length * 7 + 8), 14);
+            const lw = Math.max(30, b.text.length * 6 + 6);
+            const ly = rect.y >= 13 ? rect.y - 12 : rect.y + 1;
+            dctx.fillStyle = 'rgba(0,0,0,0.78)';
+            dctx.fillRect(rect.x, ly, lw, 12);
             dctx.fillStyle = '#4ade80';
-            dctx.fillText(b.text, rect.x + 3, Math.max(11, rect.y - 3));
+            dctx.fillText(b.text, rect.x + 3, ly + 9);
           });
         }
       }
@@ -315,6 +321,8 @@
       const text = String(code || '').trim();
       el.textContent = text;
       if (el.classList) el.classList.toggle('hidden', !text);
+      const lbl = getEl('scannerReticleLabel');
+      if (lbl && lbl.classList) lbl.classList.toggle('hidden', !!text);
     }
 
     function setReticleState(kind, autoClearMs) {
@@ -367,6 +375,12 @@
       if (row && row.classList) row.classList.toggle('hidden', !msg);
     }
 
+    function getActiveSpineAngle() {
+      if (spineOrientation === 'horizontal') return 0;
+      if (spineOrientation === 'vertical') return spineVerticalFlip ? 90 : -90;
+      return [0, 90, -90][spineAutoAngleIdx];
+    }
+
     function updateScanModeUi() {
       const bcBtn = getEl('scannerModeBarcodeBtn');
       const spBtn = getEl('scannerModeSpineBtn');
@@ -376,21 +390,35 @@
       const orientBtn = getEl('scannerSpineOrientBtn');
       if (orientBtn) {
         if (orientBtn.classList) orientBtn.classList.toggle('hidden', scanMode !== 'spine');
-        orientBtn.textContent = spineOrientation === 'vertical' ? '↕' : '↔';
-        orientBtn.classList.toggle('btn-active-filter', scanMode === 'spine' && spineOrientation === 'vertical');
+        orientBtn.textContent = spineOrientation === 'auto' ? '⟳' : spineOrientation === 'horizontal' ? '↔' : '↕';
+        orientBtn.classList.toggle('btn-active-filter', scanMode === 'spine' && spineOrientation !== 'auto');
+        if (typeof orientBtn.setAttribute === 'function') {
+          const orientTitle = spineOrientation === 'auto'
+            ? 'Auto-rotate text (0° / ±90°)'
+            : spineOrientation === 'horizontal'
+              ? 'Horizontal text lock (0°)'
+              : 'Vertical text lock (±90°)';
+          orientBtn.setAttribute('title', orientTitle);
+          orientBtn.setAttribute('aria-label', orientTitle);
+        }
       }
 
       const ret = getEl('scannerReticle');
       const lbl = getEl('scannerReticleLabel');
       if (ret && ret.classList) {
         ret.classList.toggle('scanner-reticle--square', scanMode === 'barcode' && squareReticle);
+        ret.classList.toggle('scanner-reticle--spine-auto', scanMode === 'spine' && spineOrientation === 'auto');
         ret.classList.toggle('scanner-reticle--spine-h', scanMode === 'spine' && spineOrientation === 'horizontal');
         ret.classList.toggle('scanner-reticle--spine-v', scanMode === 'spine' && spineOrientation === 'vertical');
       }
       if (lbl) {
         lbl.textContent = scanMode === 'spine'
-          ? (spineOrientation === 'vertical' ? 'Align Vertical Spine' : 'Align Spine Code')
+          ? (spineOrientation === 'auto' ? 'Align Catalog #' : spineOrientation === 'horizontal' ? 'Horizontal Text (0°)' : 'Vertical Text (±90°)')
           : (squareReticle ? 'Align Front Cover (Square Guide)' : 'Align Barcode');
+        const codePill = getEl('scannerCodePill');
+        if (lbl.classList) {
+          lbl.classList.toggle('hidden', !!(codePill && codePill.classList && !codePill.classList.contains('hidden')));
+        }
       }
       const liveBar = getEl('scannerSpineLiveBar');
       if (liveBar && liveBar.classList) liveBar.classList.toggle('hidden', scanMode !== 'spine');
@@ -681,6 +709,8 @@
               const cands = decMod && typeof decMod.extractSpineCatalogCandidates === 'function'
                 ? decMod.extractSpineCatalogCandidates(ocrBoxes)
                 : [];
+              const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
+              const angleNow = getActiveSpineAngle();
               const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
               if (cons && cons.confirmed) {
                 handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
@@ -688,25 +718,31 @@
                   forceCodeType: 'catno',
                   skipBatchEnqueue: true
                 });
+                setCodePill(cons.confirmed.code);
               } else if (cons && cons.tentative) {
                 setCodePill('Reading: ' + cons.tentative.code + '…');
+              } else {
+                const pillEl = getEl('scannerCodePill');
+                if (pillEl && pillEl.textContent.indexOf('Reading:') === 0) {
+                  setCodePill(lastHudCode);
+                }
               }
               const unconfirmableRead = cands.length === 0 || (
                 !(cons && cons.confirmed) &&
                 (cands[0].score < 0.55 || (cons && cons.tentative && cons.tentative.hits >= 2))
               );
-              if (spineOrientation === 'vertical' && unconfirmableRead) {
+              if (unconfirmableRead && (spineOrientation === 'auto' || spineOrientation === 'vertical')) {
                 spineEmptyVerticalCount++;
-                if (spineEmptyVerticalCount >= 2) {
+                const flipThresh = spineOrientation === 'auto' && cands.length === 0 ? 1 : 2;
+                if (spineEmptyVerticalCount >= flipThresh) {
                   spineEmptyVerticalCount = 0;
-                  spineVerticalFlip = !spineVerticalFlip;
+                  if (spineOrientation === 'auto') spineAutoAngleIdx = (spineAutoAngleIdx + 1) % 3;
+                  else spineVerticalFlip = !spineVerticalFlip;
                   if (spineConsensus) spineConsensus.clear();
                 }
               } else {
                 spineEmptyVerticalCount = 0;
               }
-              const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
-              const angleNow = spineOrientation === 'vertical' ? (spineVerticalFlip ? 90 : -90) : 0;
               const boxPreview = ocrBoxes.slice(0, 3).map(function (b) { return '"' + b.text + '"'; }).join(' ');
               const unit = ocrBoxes.length === 1 ? ' box' : ' boxes';
               const summaryText = ocrBoxes.length
@@ -831,6 +867,7 @@
     async function switchScanMode(nextMode) {
       const mode = nextMode === 'spine' ? 'spine' : 'barcode';
       scanMode = mode;
+      spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
       updateScanModeUi();
@@ -967,8 +1004,17 @@
             let srcH;
             let srcX;
             let srcY;
+            const angleDeg = scanMode === 'spine' ? getActiveSpineAngle() : 0;
             if (scanMode === 'spine') {
-              if (spineOrientation === 'vertical') {
+              if (spineOrientation === 'auto') {
+                srcW = Math.min(vw, Math.max(64, Math.round(visW * 0.72)));
+                srcH = Math.min(vh, Math.max(64, Math.round(visH * 0.68)));
+                const autoScale = Math.min(1, 480 / Math.max(srcW, srcH));
+                const scaledW = Math.max(96, Math.round(srcW * autoScale));
+                const scaledH = Math.max(64, Math.round(srcH * autoScale));
+                frameW = angleDeg === 0 ? scaledW : scaledH;
+                frameH = angleDeg === 0 ? scaledH : scaledW;
+              } else if (spineOrientation === 'vertical') {
                 srcW = Math.min(vw, Math.max(48, Math.round(visW * 0.3)));
                 srcH = Math.min(vh, Math.round(visH * 0.84));
                 frameW = Math.min(640, Math.max(128, srcH));
@@ -990,7 +1036,7 @@
                 srcH: srcH,
                 frameW: frameW,
                 frameH: frameH,
-                angle: spineOrientation === 'vertical' ? (spineVerticalFlip ? 90 : -90) : 0
+                angle: angleDeg
               };
             } else {
               srcW = squareReticle ? Math.round(Math.min(vw, vh) * 0.8) : Math.round(vw * 0.85);
@@ -1005,10 +1051,10 @@
             const ctx = canvasEl.getContext('2d', { willReadFrequently: true });
             if (ctx) {
               try {
-                if (scanMode === 'spine' && spineOrientation === 'vertical' && typeof ctx.save === 'function' && typeof ctx.rotate === 'function') {
+                if (scanMode === 'spine' && angleDeg !== 0 && typeof ctx.save === 'function' && typeof ctx.rotate === 'function') {
                   ctx.save();
                   ctx.translate(frameW / 2, frameH / 2);
-                  ctx.rotate(spineVerticalFlip ? Math.PI / 2 : -Math.PI / 2);
+                  ctx.rotate((angleDeg * Math.PI) / 180);
                   ctx.drawImage(videoEl, srcX, srcY, srcW, srcH, -frameH / 2, -frameW / 2, frameH, frameW);
                   ctx.restore();
                 } else {
@@ -1921,7 +1967,7 @@
                 '</div>' +
                 '<div id="scannerLightHint" class="scanner-vf-pill scanner-vf-pill--top-left hidden"></div>' +
                 '<div class="scanner-vf-controls">' +
-                  '<button id="scannerSpineOrientBtn" type="button" class="scanner-vf-btn hidden" title="Toggle Spine Orientation" aria-label="Toggle spine orientation">↔</button>' +
+                  '<button id="scannerSpineOrientBtn" type="button" class="scanner-vf-btn hidden" title="Auto-rotate text (0° / ±90°)" aria-label="Auto-rotate text (0° / ±90°)">⟳</button>' +
                   '<button id="scannerTorchBtn" type="button" class="scanner-vf-btn hidden" title="Toggle Flashlight" aria-label="Toggle flashlight">⚡</button>' +
                   '<button id="scannerSwitchCamBtn" type="button" class="scanner-vf-btn" title="Switch Camera" aria-label="Switch camera">🔄</button>' +
                   '<button id="scannerSoundToggleBtn" type="button" class="scanner-vf-btn" title="Sound Off" aria-label="Sound Off">🔇</button>' +
@@ -1940,10 +1986,6 @@
                 '<span id="scannerSpineLiveText" class="scanner-spine-live-text">Spine OCR ready</span>' +
                 '<button id="scannerDebugToggleBtn" type="button" class="btn scanner-debug-toggle-btn" aria-expanded="false">Debug ▾</button>' +
               '</div>' +
-              '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
-                '<canvas id="scannerDebugCanvas" class="scanner-debug-canvas"></canvas>' +
-                '<pre id="scannerDebugText" class="scanner-debug-pre">Waiting for Spine OCR frames...</pre>' +
-              '</div>' +
               '<div id="scannerCamErrorRow" class="scanner-cam-error-row hidden">' +
                 '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
                 '<button id="scannerStartCamBtn" type="button" class="btn">Retry Cam</button>' +
@@ -1952,6 +1994,12 @@
 
             '<!-- Immediate Shop-First Result Spotlight -->' +
             '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
+
+            '<!-- Spine OCR Diagnostics (placed below Spotlight card so matches stay visible) -->' +
+            '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
+              '<canvas id="scannerDebugCanvas" class="scanner-debug-canvas"></canvas>' +
+              '<pre id="scannerDebugText" class="scanner-debug-pre">Waiting for Spine OCR frames...</pre>' +
+            '</div>' +
 
             '<!-- Engine Manager -->' +
             '<section id="scannerManagerPanel" class="scanner-panel hidden">' +
@@ -2090,9 +2138,15 @@
       const spineOrientBtn = getEl('scannerSpineOrientBtn');
       if (spineOrientBtn) {
         spineOrientBtn.addEventListener('click', function () {
-          spineOrientation = spineOrientation === 'horizontal' ? 'vertical' : 'horizontal';
+          spineOrientation = spineOrientation === 'auto'
+            ? 'horizontal'
+            : spineOrientation === 'horizontal'
+              ? 'vertical'
+              : 'auto';
+          spineAutoAngleIdx = 0;
           spineEmptyVerticalCount = 0;
           spineVerticalFlip = false;
+          if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
           updateScanModeUi();
         });
       }
@@ -2360,7 +2414,8 @@
       }
 
       scanMode = 'barcode';
-      spineOrientation = 'horizontal';
+      spineOrientation = 'auto';
+      spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       spineVerticalFlip = false;
       spineOptInPending = false;

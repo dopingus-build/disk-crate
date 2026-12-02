@@ -2057,7 +2057,8 @@ async function main() {
       const optInTxt = await pageD.textContent('#scannerSpineOptInText');
       assert.ok(optInTxt.includes('MB') && optInTxt.includes('SHA-256'), `Unexpected Spine opt-in text: ${optInTxt}`);
       await pageD.waitForSelector('#scannerSpineOrientBtn:not(.hidden)');
-      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↔');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '⟳');
+      assert.equal(await pageD.textContent('#scannerReticleLabel'), 'Align Catalog #');
       assert.equal(scannerRequestLog.some((p) => p.includes('onnx-runtime') || p.includes('catno-ocr')), false, 'Spine packs must wait for explicit download confirmation');
 
       await pageD.click('#scannerEnableSpineOcrBtn');
@@ -2073,13 +2074,15 @@ async function main() {
       await pageD.click('#scannerDebugToggleBtn');
       await pageD.waitForSelector('#scannerDebugPanel:not(.hidden)');
 
+      // Auto (⟳) detects vertical 2-line stacked SRCL / 13050 directly without switching orientation
       await pageD.evaluate(() => { window.__e2eSpine = { lines: ['SRCL', '13050'], vertical: true }; });
-      await pageD.waitForTimeout(160);
-      await pageD.click('#scannerSpineOrientBtn');
-      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↕');
-
       await pageD.waitForFunction(() => (document.getElementById('scannerManualInput')?.value || '') === 'SRCL-13050', { timeout: 25000 });
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Spine OCR Album'), { timeout: 10000 });
+      assert.equal(await pageD.textContent('#scannerCodePill'), 'SRCL-13050');
+      await pageD.waitForSelector('#scannerReticleLabel.hidden', { state: 'attached' });
+      const resBox = await pageD.locator('#scannerManualResult').boundingBox();
+      const dbgBox = await pageD.locator('#scannerDebugPanel').boundingBox();
+      assert.ok(resBox && dbgBox && resBox.y < dbgBox.y, `Expected #scannerManualResult above #scannerDebugPanel (${resBox?.y} vs ${dbgBox?.y})`);
       const spineLiveTxt = await pageD.textContent('#scannerSpineLiveText');
       assert.ok(spineLiveTxt.includes('box') && spineLiveTxt.includes('SRCL'), `Unexpected spine live readout: ${spineLiveTxt}`);
       const spineDebugTxt = await pageD.textContent('#scannerDebugText');
@@ -2090,6 +2093,14 @@ async function main() {
       assert.equal(batchHtmlAfterSpine.includes('SRCL-13050') || batchHtmlAfterSpine.includes('Spine OCR Album'), false, 'Spine scans must never auto-enqueue into Batch Queue');
       assert.equal(await pageD.isDisabled('#scannerCommitBatchBtn'), true);
       assert.ok((await pageD.textContent('#scannerCommitBatchBtn')).includes('Add All (0)'));
+
+      // Verify manual orientation cycle: Auto (⟳) -> Horizontal (↔) -> Vertical (↕) -> Auto (⟳)
+      await pageD.click('#scannerSpineOrientBtn');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↔');
+      await pageD.click('#scannerSpineOrientBtn');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '↕');
+      await pageD.click('#scannerSpineOrientBtn');
+      assert.equal(await pageD.textContent('#scannerSpineOrientBtn'), '⟳');
 
       await pageD.evaluate(() => { window.__e2eSpine = null; });
       await pageD.fill('#scannerManualInput', 'CPCA-1004');
