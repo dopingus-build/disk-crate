@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import {
   attachExternalRoutes,
   installFakeBarcodeCamera,
-  assertNoHorizontalOverflow
+  assertNoHorizontalOverflow,
+  openHeaderTools,
+  clickHeaderTool
 } from './harness.mjs';
 
 export async function runCollectionAndSheetsE2e(env) {
@@ -56,7 +58,7 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC.setViewportSize({ width: 1280, height: 800 });
 
       await pageC.click('#githubAuthBtn');
-      await pageC.waitForSelector('#copyAgentLinkBtn:not(.hidden)');
+      await pageC.waitForSelector('#copyAgentLinkBtn:not(.hidden)', { state: 'attached' });
       await pageC.waitForFunction(() => {
         const pill = document.getElementById('syncStatusPill');
         return pill && pill.textContent.includes('@bob') && !pill.textContent.includes('Syncing');
@@ -83,7 +85,7 @@ export async function runCollectionAndSheetsE2e(env) {
       assert.equal(JSON.parse(bobRow[0].state_json).sheetSync, undefined);
 
       // Click Agent Link & fetch /api/share/<token>?format=markdown from external origin without GitHub credentials
-      await pageC.click('#copyAgentLinkBtn');
+      await clickHeaderTool(pageC, '#copyAgentLinkBtn');
       await pageC.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Copied semi-private Agent status link'));
       assert.ok(latestShareUrl, 'Expected shareUrl from /api/state response');
 
@@ -215,7 +217,7 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC.setViewportSize({ width: 1280, height: 800 });
 
       // Backup & Restore modal export + import + SQLite sync
-      await pageC.click('#backupBtn');
+      await clickHeaderTool(pageC, '#backupBtn');
       await pageC.waitForSelector('#backupModal.open');
       const backupPayload = JSON.parse(await pageC.inputValue('#backupTextarea'));
       assert.equal(backupPayload.checklist['sheet-cpca-1004'], true);
@@ -271,7 +273,7 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC.waitForFunction(() => document.getElementById('visibleCountText')?.textContent.includes('Showing 3 physical'));
 
       // Load duplicate Google Sheet e2eDupSheet -> auto-deduplicates 3 rows into 2 physical items & reconciles duplicate rows
-      await pageC.click('#openCatalogLoaderBtn');
+      await clickHeaderTool(pageC, '#openCatalogLoaderBtn');
       await pageC.waitForSelector('#catalogLoaderScreen:not(.hidden)');
       await pageC.fill('#catalogUrlInput', 'https://docs.google.com/spreadsheets/d/e2eDupSheet/edit');
       await pageC.click('#loadCatalogUrlBtn');
@@ -437,7 +439,7 @@ export async function runCollectionAndSheetsE2e(env) {
       assert.equal(JSON.stringify(shareWithColJson).includes('owned-cover.svg'), false);
 
       // Backup Modal: Copy Collection Agent Link + JSON Merge import (adds trackless/noteless E2E-MRG-1 -> 3 releases)
-      await pageC.click('#collectionBackupBtn');
+      await clickHeaderTool(pageC, '#collectionBackupBtn');
       await pageC.waitForSelector('#collectionBackupModal.open');
       await pageC.click('#copyCollectionAgentLinkBtn');
       await pageC.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Copied Agent Collection status link'));
@@ -497,7 +499,7 @@ export async function runCollectionAndSheetsE2e(env) {
       assert.equal(sawTombstone, true, 'Expected Collection soft-delete to persist deleted_at tombstone in SQLite');
 
       await pageC.click('#modeHuntBtn');
-      await pageC.waitForSelector('#openCatalogLoaderBtn:not(.hidden)');
+      await pageC.waitForSelector('#openCatalogLoaderBtn:not(.hidden)', { state: 'attached' });
 
       // Batch Graduate (#batchGraduateBtn) on checked un-owned Hunt items sheet-cpca-1004 (soft-deleted earlier) and sheet-kscl-737
       await pageC.click('.check-btn[data-action="toggle-acq"][data-id="sheet-kscl-737"]');
@@ -510,8 +512,7 @@ export async function runCollectionAndSheetsE2e(env) {
 
       // Gap 4: Collection Backup Download + real <input type="file"> Replace All + Owned Sheet two-way push
       await pageC.click('#modeCollectionBtn');
-      await pageC.waitForSelector('#collectionBackupBtn:not(.hidden)');
-      await pageC.click('#collectionBackupBtn');
+      await clickHeaderTool(pageC, '#collectionBackupBtn');
       await pageC.waitForSelector('#collectionBackupModal.open');
 
       await pageC.click('#downloadCollectionJsonBtn');
@@ -567,7 +568,7 @@ export async function runCollectionAndSheetsE2e(env) {
       }
       assert.equal(replaceSynced, true, 'Expected Replace All import to persist active releases and tombstones in SQLite');
 
-      await pageC.click('#collectionBackupBtn');
+      await clickHeaderTool(pageC, '#collectionBackupBtn');
       await pageC.waitForSelector('#collectionBackupModal.open');
       await pageC.waitForSelector('#ownedSheetBotBanner:not(.hidden)');
       assert.ok((await pageC.textContent('#ownedSheetBotBanner')).includes(saBotEmail));
@@ -592,10 +593,10 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC.waitForSelector('#collectionBackupModal', { state: 'hidden' });
 
       await pageC.click('#modeHuntBtn');
-      await pageC.waitForSelector('#openCatalogLoaderBtn:not(.hidden)');
+      await pageC.waitForSelector('#openCatalogLoaderBtn:not(.hidden)', { state: 'attached' });
 
       // Local .csv upload via real <input type="file"> + Sign-out keeps local progress
-      await pageC.click('#openCatalogLoaderBtn');
+      await clickHeaderTool(pageC, '#openCatalogLoaderBtn');
       await pageC.waitForSelector('#catalogLoaderScreen:not(.hidden)');
       await pageC.setInputFiles('#catalogFileInput', {
         name: 'local-dup.csv',
@@ -640,7 +641,9 @@ export async function runCollectionAndSheetsE2e(env) {
         return html.includes('E2E-1001') && html.includes('E2E-REPL-2') && !html.includes('E2E-MRG-1');
       });
       await pageC2.waitForSelector('img[src="https://custom.e2e.example/owned-cover.svg"]');
-      await pageC2.click('#collectionBackupBtn');
+      await openHeaderTools(pageC2);
+      await assertNoHorizontalOverflow(pageC2, 'Device C2 mobile Tools menu open');
+      await clickHeaderTool(pageC2, '#collectionBackupBtn');
       await pageC2.waitForSelector('#collectionBackupModal.open');
       assert.equal(await pageC2.inputValue('#ownedSheetUrlInput'), 'https://docs.google.com/spreadsheets/d/e2eOwnedSheet/edit#gid=77');
       assert.equal(await pageC2.isChecked('#ownedSheetAutoSyncCheckbox'), true);

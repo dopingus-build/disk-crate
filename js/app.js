@@ -528,9 +528,11 @@
 
   function updateBatchGraduateButton() {
     const btn = document.getElementById('batchGraduateBtn');
+    const bar = document.getElementById('batchActionBar');
     if (!btn) return;
     const count = isCollectionMode() ? 0 : countGraduatableHuntItems();
     btn.classList.toggle('hidden', count === 0);
+    if (bar) bar.classList.toggle('hidden', count === 0);
     if (count > 0) {
       btn.textContent = 'Move Found to Collection (' + count + ')';
     }
@@ -2205,7 +2207,7 @@
     const overlay = active.total > 1
       ? '<div class="edition-pill-overlay" data-stop-prop="1">' +
           '<button type="button" class="edition-step-btn" data-action="step-var" data-id="' + item.id + '" data-delta="-1" aria-label="Previous edition">&lsaquo;</button>' +
-          '<span style="font-family:var(--font-mono); color:#6ee7b7; font-weight:700;">' + (active.index + 1) + '/' + active.total + '</span>' +
+          '<span class="edition-count-mono">' + (active.index + 1) + '/' + active.total + '</span>' +
           '<span class="edition-label-truncate">' + escapeHTML(variant.label) + '</span>' +
           '<button type="button" class="edition-step-btn" data-action="step-var" data-id="' + item.id + '" data-delta="1" aria-label="Next edition">&rsaquo;</button>' +
         '</div>'
@@ -2304,7 +2306,7 @@
           '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '">' +
           '<span class="pill-dot" style="background:' + cat.dot + ';"></span>' +
           '<span>' + escapeHTML(cat.label) + '</span>' +
-          '<span style="opacity:0.65; font-family:var(--font-mono); font-size:10px;">' + count + '</span>' +
+          '<span class="pill-count">' + count + '</span>' +
           '</button>'
         );
       }).join('');
@@ -2320,7 +2322,7 @@
         '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '">' +
         '<span class="pill-dot" style="background:' + cat.dot + ';"></span>' +
         '<span>' + escapeHTML(cat.label) + '</span>' +
-        '<span style="opacity:0.65; font-family:var(--font-mono); font-size:10px;">' + count + '</span>' +
+        '<span class="pill-count">' + count + '</span>' +
         '</button>'
       );
     }).join('');
@@ -2389,7 +2391,7 @@
         return (
           '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
             '<div class="cover-box">' +
-              '<div id="art-slot-' + item.id + '" style="width:100%; height:100%;">' + buildCoverInnerHTML(item) + '</div>' +
+              '<div id="art-slot-' + item.id + '" class="art-slot">' + buildCoverInnerHTML(item) + '</div>' +
               '<span class="badge-kana">' + topLeftBadge + '</span>' +
             '</div>' +
             '<div class="single-meta">' +
@@ -2399,7 +2401,7 @@
                   '<div class="single-artist">' + escapeHTML(item.artist) + '</div>' +
                   '<div class="single-artist-ja">' + escapeHTML(item.artistJa) + '</div>' +
                 '</div>' +
-                '<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end;">' +
+                '<div class="single-badges-right">' +
                   trackBadgeHTML +
                   (item.purchasePrice ? '<span class="price-badge">' + escapeHTML(item.purchasePrice) + '</span>' : '') +
                 '</div>' +
@@ -2413,12 +2415,12 @@
                 '<button type="button" class="chip-btn chip-mono" data-action="copy-cat" data-catno="' + escapeAttr(item.catNo || item.catalog) + '" title="Copy catalog number">' +
                   '<span>📋 ' + escapeHTML(item.catalog) + '</span>' +
                 '</button>' +
-                '<button type="button" class="chip-btn" data-action="refetch-one" data-id="' + item.id + '" style="color:#fcd34d;">' +
-                  '<span id="refresh-icon-' + item.id + '" class="' + spinningClass + '" style="display:inline-block;">↻</span>' +
+                '<button type="button" class="chip-btn chip-btn-warn" data-action="refetch-one" data-id="' + item.id + '">' +
+                  '<span id="refresh-icon-' + item.id + '" class="refresh-icon ' + spinningClass + '">↻</span>' +
                   '<span>Re-fetch Covers</span>' +
                 '</button>' +
                 '<button type="button" class="chip-btn" data-action="edit-owned" data-id="' + item.id + '">Edit</button>' +
-                '<button type="button" class="chip-btn" data-action="delete-owned" data-id="' + item.id + '" style="color:#fda4af;">Delete</button>' +
+                '<button type="button" class="chip-btn chip-btn-danger" data-action="delete-owned" data-id="' + item.id + '">Delete</button>' +
               '</div>' +
               '<div class="filing-box">' + metaLines.join(' · ') + '</div>' +
             '</div>' +
@@ -2429,11 +2431,11 @@
       return (
         '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
           '<div class="cover-box">' +
-            '<div id="art-slot-' + item.id + '" style="width:100%; height:100%;">' + buildCoverInnerHTML(item) + '</div>' +
+            '<div id="art-slot-' + item.id + '" class="art-slot">' + buildCoverInnerHTML(item) + '</div>' +
             '<span class="badge-kana">' + escapeHTML(item.category) + '</span>' +
             (item.purchasePrice ? '<span class="badge-price-top">' + escapeHTML(item.purchasePrice) + '</span>' : '') +
             '<button type="button" class="refresh-cover-btn" data-action="cycle-one" data-id="' + item.id + '" title="Switch edition cover or fetch cover" aria-label="Refresh cover">' +
-              '<span id="refresh-icon-' + item.id + '" class="' + spinningClass + '" style="display:inline-block; font-size:13px; font-weight:700;">↻</span>' +
+              '<span id="refresh-icon-' + item.id + '" class="refresh-icon refresh-icon--grid ' + spinningClass + '">↻</span>' +
             '</button>' +
           '</div>' +
           '<div class="grid-meta">' +
@@ -2457,7 +2459,7 @@
       return (
         '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
           '<div class="cover-box">' +
-            '<div id="art-slot-' + item.id + '" style="width:100%; height:100%;">' + buildCoverInnerHTML(item) + '</div>' +
+            '<div id="art-slot-' + item.id + '" class="art-slot">' + buildCoverInnerHTML(item) + '</div>' +
             '<span class="badge-kana">' + escapeHTML(item.kana) + '</span>' +
             '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-label="Toggle acquired">' +
               '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
@@ -2470,7 +2472,7 @@
                 '<div class="single-artist">' + escapeHTML(item.artist) + '</div>' +
                 '<div class="single-artist-ja">' + escapeHTML(item.artistJa) + '</div>' +
               '</div>' +
-              '<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end;">' +
+              '<div class="single-badges-right">' +
                 buildPriorityBadgeHTML(item.priority) +
                 '<span class="price-badge">' + escapeHTML(item.price) + '</span>' +
               '</div>' +
@@ -2485,8 +2487,8 @@
               '<button type="button" class="chip-btn chip-mono" data-action="copy-cat" data-catno="' + escapeAttr(item.regCatNo || item.catalog) + '" title="Copy catalog number">' +
                 '<span>📋 ' + escapeHTML(item.catalog) + '</span>' +
               '</button>' +
-              '<button type="button" class="chip-btn" data-action="refetch-one" data-id="' + item.id + '" style="color:#fcd34d;">' +
-                '<span id="refresh-icon-' + item.id + '" class="' + spinningClass + '" style="display:inline-block;">↻</span>' +
+              '<button type="button" class="chip-btn chip-btn-warn" data-action="refetch-one" data-id="' + item.id + '">' +
+                '<span id="refresh-icon-' + item.id + '" class="refresh-icon ' + spinningClass + '">↻</span>' +
                 '<span>Re-fetch Covers</span>' +
               '</button>' +
             '</div>' +
@@ -2508,14 +2510,14 @@
     return (
       '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
         '<div class="cover-box">' +
-          '<div id="art-slot-' + item.id + '" style="width:100%; height:100%;">' + buildCoverInnerHTML(item) + '</div>' +
+          '<div id="art-slot-' + item.id + '" class="art-slot">' + buildCoverInnerHTML(item) + '</div>' +
           '<span class="badge-kana">' + escapeHTML(item.kana) + '</span>' +
           '<span class="badge-price-top">' + escapeHTML((item.price || '—').split('(')[0].trim()) + '</span>' +
           '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-label="Toggle acquired">' +
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           '</button>' +
           '<button type="button" class="refresh-cover-btn" data-action="cycle-one" data-id="' + item.id + '" title="Switch edition cover or fetch cover" aria-label="Refresh cover">' +
-            '<span id="refresh-icon-' + item.id + '" class="' + spinningClass + '" style="display:inline-block; font-size:13px; font-weight:700;">↻</span>' +
+            '<span id="refresh-icon-' + item.id + '" class="refresh-icon refresh-icon--grid ' + spinningClass + '">↻</span>' +
           '</button>' +
         '</div>' +
         '<div class="grid-meta">' +
@@ -2809,11 +2811,11 @@
       variantsList.innerHTML = activeInfo.variants.map(function (v, vIdx) {
         const isSel = vIdx === activeInfo.index;
         return (
-          '<div class="lb-var-chip ' + (isSel ? 'active' : '') + '" data-action="select-var" data-id="' + item.id + '" data-idx="' + vIdx + '" style="cursor:pointer;">' +
+          '<div class="lb-var-chip ' + (isSel ? 'active' : '') + '" data-action="select-var" data-id="' + item.id + '" data-idx="' + vIdx + '">' +
             '<img src="' + escapeAttr(v.url) + '" alt="" class="lb-var-thumb" />' +
             '<div>' +
-              '<div style="font-size:11px; font-weight:700; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHTML(v.label) + '</div>' +
-              '<div style="font-family:var(--font-mono); font-size:9.5px; color:var(--text-muted);">' + escapeHTML(v.catNo || v.source) + '</div>' +
+              '<div class="lb-var-title">' + escapeHTML(v.label) + '</div>' +
+              '<div class="lb-var-sub">' + escapeHTML(v.catNo || v.source) + '</div>' +
             '</div>' +
             '<button type="button" class="lb-var-del" data-action="del-var" data-id="' + item.id + '" data-idx="' + vIdx + '" aria-label="Remove variant">×</button>' +
           '</div>'
@@ -2830,7 +2832,7 @@
       const thumbSrc = actVar ? actVar.variant.url : buildJewelCaseDataURI(fItem);
       return (
         '<button type="button" class="film-thumb ' + (active ? 'active' : '') + '" data-action="open-lb" data-lb-idx="' + i + '">' +
-          '<img src="' + escapeAttr(thumbSrc) + '" alt="" style="width:100%; height:100%; object-fit:cover;" />' +
+          '<img src="' + escapeAttr(thumbSrc) + '" alt="" class="lb-film-img" />' +
         '</button>'
       );
     }).join('');
@@ -2988,6 +2990,28 @@
     if (modeCollectionBtn) {
       modeCollectionBtn.addEventListener('click', function () {
         setAppMode('collection');
+      });
+    }
+
+    const headerToolsBtn = document.getElementById('headerToolsBtn');
+    const headerToolsMenu = document.getElementById('headerToolsMenu');
+    function setHeaderToolsOpen(open) {
+      headerToolsMenu.classList.toggle('hidden', !open);
+      headerToolsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (headerToolsBtn && headerToolsMenu) {
+      headerToolsBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setHeaderToolsOpen(headerToolsMenu.classList.contains('hidden'));
+      });
+      headerToolsMenu.addEventListener('click', function () {
+        setHeaderToolsOpen(false);
+      });
+      document.addEventListener('click', function (e) {
+        if (headerToolsMenu.classList.contains('hidden')) return;
+        const wrap = document.getElementById('headerToolsWrap');
+        if (wrap && e.target && typeof wrap.contains === 'function' && wrap.contains(e.target)) return;
+        setHeaderToolsOpen(false);
       });
     }
 
@@ -3362,6 +3386,10 @@
     });
 
     document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && headerToolsBtn && headerToolsMenu && !headerToolsMenu.classList.contains('hidden')) {
+        setHeaderToolsOpen(false);
+        return;
+      }
       if (!document.getElementById('lightboxModal').classList.contains('open')) return;
       if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
       if (e.key === 'Escape') closeLightbox();
@@ -3850,8 +3878,8 @@
           const trackCnt = Array.isArray(c.tracks) ? c.tracks.length : 0;
           return (
             '<button type="button" class="lookup-cand-btn" data-lookup-idx="' + idx + '">' +
-              '<div style="min-width:0;">' +
-                '<div style="font-size:12px; font-weight:700;">' + escapeHTML(c.artist + ' — ' + c.title) + '</div>' +
+              '<div class="lookup-cand-main">' +
+                '<div class="lookup-cand-title">' + escapeHTML(c.artist + ' — ' + c.title) + '</div>' +
                 '<div class="preset-sub">' + escapeHTML([c.catNo, c.editionLabel, c.barcode].filter(Boolean).join(' · ') || 'No catalog #') + '</div>' +
               '</div>' +
               '<span class="tag-sky">' + trackCnt + ' tracks</span>' +

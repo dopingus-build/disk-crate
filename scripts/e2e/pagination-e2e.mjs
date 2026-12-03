@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {
   attachExternalRoutes,
   installFakeBarcodeCamera,
-  assertNoHorizontalOverflow
+  assertNoHorizontalOverflow,
+  clickHeaderTool
 } from './harness.mjs';
 
 export async function runPaginationE2e(env) {
@@ -72,7 +73,7 @@ export async function runPaginationE2e(env) {
 
       // Switch to Collection & import 45 owned releases -> independent Page 1 -> Page 2
       await pageE.click('#modeCollectionBtn');
-      await pageE.click('#collectionBackupBtn');
+      await clickHeaderTool(pageE, '#collectionBackupBtn');
       await pageE.waitForSelector('#collectionBackupModal.open');
       const colImportItems = Array.from({ length: 45 }, (_, idx) => {
         const code = String(idx + 1).padStart(2, '0');

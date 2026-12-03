@@ -1063,7 +1063,8 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     const degradedEls = buildDomElements(readAppHtml(), () => []);
     [
       'errorBanner', 'catalogPresetsList', 'catalogLoaderScreen', 'releaseFormModal',
-      'collectionBackupModal', 'toast', 'batchGraduateBtn', 'downloadCollectionJsonBtn',
+      'collectionBackupModal', 'toast', 'batchGraduateBtn', 'batchActionBar',
+      'headerToolsBtn', 'headerToolsMenu', 'downloadCollectionJsonBtn',
       'lbTrackEditorPreview', 'rfTracksPreview', 'collectionBackupTextarea'
     ].forEach((id) => degradedEls.delete(id));
 

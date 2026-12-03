@@ -681,6 +681,24 @@ export async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
+export async function openHeaderTools(page) {
+  const isHidden = await page.evaluate(() => {
+    const m = document.getElementById('headerToolsMenu');
+    return !m || m.classList.contains('hidden');
+  });
+  if (isHidden) {
+    await page.click('#headerToolsBtn');
+    await page.waitForSelector('#headerToolsMenu:not(.hidden)');
+  }
+}
+
+export async function clickHeaderTool(page, selector) {
+  await openHeaderTools(page);
+  await page.waitForSelector(`${selector}:not(.hidden)`);
+  await page.click(selector);
+  await page.waitForSelector('#headerToolsMenu', { state: 'hidden' });
+}
+
 export async function startE2eEnvironment() {
   const { default: worker } = await import('../../worker/index.mjs');
   const { fetchAndVerifyScannerAssets } = await import('../fetch-scanner-assets.mjs');

@@ -654,7 +654,7 @@
         let extraHtml = '';
 
         if (entry.localStatus === 'owned' && entry.ownedItem) {
-          badgeHtml = '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned</span>';
+          badgeHtml = '<span class="tag-sky tag-owned">Already Owned</span>';
           titleHtml = escHtml(entry.ownedItem.artist + ' — ' + entry.ownedItem.title);
           subHtml = escHtml([entry.ownedItem.catNo, entry.code].filter(Boolean).join(' · '));
           extraHtml =
@@ -670,7 +670,7 @@
         } else if (entry.candidates && entry.candidates.length > 0) {
           const cand = entry.candidates[entry.selectedCandidateIndex] || entry.candidates[0];
           const trLen = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
-          badgeHtml = '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">' + escHtml(trLen > 0 ? trLen + ' tracks' : 'Resolved') + '</span>';
+          badgeHtml = '<span class="tag-sky tag-success">' + escHtml(trLen > 0 ? trLen + ' tracks' : 'Resolved') + '</span>';
           titleHtml = escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || entry.code));
           subHtml = escHtml([cand.catNo, cand.editionLabel, entry.code].filter(Boolean).join(' · '));
         } else {
@@ -709,7 +709,7 @@
         } else {
           listEl.innerHTML = status.packs.map(function (p) {
             const stateBadge = p.installed
-              ? '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">Verified · ' + escHtml(fmt(p.cachedBytes)) + '</span>'
+              ? '<span class="tag-sky tag-success">Verified · ' + escHtml(fmt(p.cachedBytes)) + '</span>'
               : p.available
                 ? '<span class="scanner-stage-badge">' + escHtml(fmt(p.totalBytes)) + '</span>'
                 : '<span class="scanner-stage-badge planned">Stage ' + escHtml(p.stage) + ' Planned</span>';
@@ -730,7 +730,7 @@
                   '</div>' +
                   '<div class="scanner-pack-desc">' + escHtml(p.description) + '</div>' +
                 '</div>' +
-                '<div style="display:flex; gap:6px;">' + actionBtn + '</div>' +
+                '<div class="scanner-pack-actions">' + actionBtn + '</div>' +
               '</div>'
             );
           }).join('');
@@ -1710,7 +1710,7 @@
       if (listEl) {
         listEl.innerHTML = matches.map(function (m, idx) {
           const badge = m.scope === 'owned'
-            ? '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Owned</span>'
+            ? '<span class="tag-sky tag-owned">Owned</span>'
             : '<span class="tag-sky">Hunt</span>';
           const thumbHtml = m.coverUrl
             ? '<img class="scanner-cover-cand-thumb" src="' + escHtml(m.coverUrl) + '" alt="" />'
@@ -2182,7 +2182,7 @@
               ownedThumb +
               '<div class="scanner-hero-body">' +
                 '<div class="scanner-hero-head">' +
-                  '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned</span>' +
+                  '<span class="tag-sky tag-owned">Already Owned</span>' +
                 '</div>' +
                 '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong>' +
                 '<div class="preset-sub">' + escHtml(match.owned.catNo) + viaNote + '</div>' +
@@ -2279,7 +2279,7 @@
               candThumb +
               '<div class="scanner-hero-body">' +
                 '<div class="scanner-hero-head">' +
-                  '<span class="tag-sky" style="background:rgba(16,185,129,0.16); color:#6ee7b7;">New Release</span>' +
+                  '<span class="tag-sky tag-success">New Release</span>' +
                   trackBadge +
                 '</div>' +
                 '<strong>' + escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)) + '</strong>' +
@@ -2436,7 +2436,7 @@
         let extraBtns = '';
 
         if (localCheck && localCheck.status === 'owned' && localCheck.owned) {
-          statusBadge = '<span class="tag-sky" style="background:rgba(245,158,11,0.18); color:#fcd34d;">Already Owned (' + escHtml(localCheck.owned.catNo) + ')</span> ';
+          statusBadge = '<span class="tag-sky tag-owned">Already Owned (' + escHtml(localCheck.owned.catNo) + ')</span> ';
         } else if (localCheck && localCheck.status === 'hunt' && localCheck.hunt) {
           statusBadge = '<span class="tag-sky">On Hunt List (' + escHtml(localCheck.hunt.regCatNo || localCheck.hunt.id) + ')</span> ';
           if (!localCheck.acquired) {
@@ -2461,7 +2461,7 @@
 
         return (
           '<div class="scanner-match-card scanner-cand-card">' +
-            '<div style="min-width:0; flex:1 1 200px;">' +
+            '<div class="scanner-match-info">' +
               '<div>' + statusBadge + '<strong>' + escHtml((c.artist || 'Unknown Artist') + ' — ' + (c.title || code)) + '</strong></div>' +
               '<div class="preset-sub">' + escHtml([c.catNo, c.editionLabel, c.barcode].filter(Boolean).join(' · ') || 'No catalog #') + '</div>' +
               preview +
@@ -2727,8 +2727,8 @@
             '<!-- Opt-In Download Confirmation Gate -->' +
             '<section id="scannerGatePanel" class="scanner-panel">' +
               '<div class="scanner-gate-card">' +
-                '<strong style="font-size:14px;">Download Opt-In WASM Scanner Runtime?</strong>' +
-                '<p style="margin:0; font-size:12.5px; color:var(--text-muted);">' +
+                '<strong class="scanner-gate-heading">Download Opt-In WASM Scanner Runtime?</strong>' +
+                '<p class="scanner-gate-desc">' +
                   'Disk Crate loads 0 bytes of scanner runtime on startup. Confirm below to download and SHA-256 verify the local runtime pack into isolated Cache Storage so scanning works offline.' +
                 '</p>' +
                 '<div class="scanner-gate-meta">' +
@@ -2779,7 +2779,7 @@
                     '<button id="scannerCancelCoverBtn" type="button" class="btn">Back to Barcode</button>' +
                   '</div>' +
                 '</div>' +
-                '<canvas id="scannerCanvas" style="display:none;"></canvas>' +
+                '<canvas id="scannerCanvas" class="scanner-canvas-hidden"></canvas>' +
               '</div>' +
               '<div id="scannerZoomBar" class="scanner-zoom-bar">' +
                 '<button id="scannerZoomOutBtn" type="button" class="btn scanner-zoom-step-btn" aria-label="Zoom out">−</button>' +
@@ -2811,9 +2811,9 @@
             '<div id="scannerCoverResultsBox" class="scanner-cover-results hidden">' +
               '<div class="scanner-cover-snap-row">' +
                 '<img id="scannerCoverSnapImg" class="scanner-cover-snap-img" src="" alt="Captured cover" />' +
-                '<div style="flex:1 1 160px; min-width:0;">' +
-                  '<div id="scannerCoverMatchSummary" style="font-size:12.5px; font-weight:600;"></div>' +
-                  '<div class="scanner-btn-group" style="margin-top:4px;">' +
+                '<div class="scanner-cover-summary-wrap">' +
+                  '<div id="scannerCoverMatchSummary" class="scanner-cover-summary"></div>' +
+                  '<div class="scanner-btn-group scanner-cover-actions">' +
                     '<button id="scannerCoverAddPhotoBtn" type="button" class="btn">+ Add with This Photo</button>' +
                   '</div>' +
                 '</div>' +
@@ -2838,7 +2838,7 @@
             '<!-- Engine Manager -->' +
             '<section id="scannerManagerPanel" class="scanner-panel hidden">' +
               '<div id="scannerCapsText" class="preset-sub"></div>' +
-              '<div id="scannerCacheFootprint" class="count-mono" style="font-size:12px;">Offline Scanner Cache: 0 B</div>' +
+              '<div id="scannerCacheFootprint" class="count-mono scanner-cache-footprint">Offline Scanner Cache: 0 B</div>' +
               '<div class="scanner-diag-box">' +
                 '<div class="scanner-hud-bar">' +
                   '<span id="scannerHudStatus" class="scanner-hud-status">Initializing WASM Worker...</span>' +
@@ -2854,14 +2854,14 @@
                   '<button id="scannerPreDownloadAllBtn" type="button" class="btn btn-primary">Pre-Download Available</button>' +
                   '<button id="scannerBackToScanBtn" type="button" class="btn">← Back to Scanner</button>' +
                 '</div>' +
-                '<button id="scannerWipeBtn" type="button" class="btn" style="color:#fda4af;">Wipe Scanner Engine &amp; Cache</button>' +
+                '<button id="scannerWipeBtn" type="button" class="btn btn-danger">Wipe Scanner Engine &amp; Cache</button>' +
               '</div>' +
             '</section>' +
 
             '<!-- Phase 3b Batch Queue Tray -->' +
             '<section id="scannerBatchTray" class="scanner-batch-tray hidden">' +
               '<div class="scanner-batch-header">' +
-                '<strong id="scannerBatchSummary" style="font-size:12.5px;">0 queued</strong>' +
+                '<strong id="scannerBatchSummary" class="scanner-batch-summary">0 queued</strong>' +
                 '<div class="scanner-btn-group">' +
                   '<button id="scannerBatchDefaultsToggleBtn" type="button" class="btn">Options ▾</button>' +
                   '<button id="scannerClearBatchBtn" type="button" class="btn">Clear</button>' +

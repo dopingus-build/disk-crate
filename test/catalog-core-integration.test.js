@@ -1021,4 +1021,59 @@ describe('Priority and Recommended Shops rendering', () => {
     assert.equal(app.elements.get('lbShopsRow').classList.contains('hidden'), true);
     assert.equal(app.elements.get('lbShops').textContent, '');
   });
+
+  it('manages Tools popover menu state (#headerToolsBtn/#headerToolsMenu) and contextual #batchActionBar visibility', async () => {
+    const app = await bootApp({ catalogObject: makeRichTestCatalog({ includeDigital: false }) });
+    const toolsBtn = app.elements.get('headerToolsBtn');
+    const toolsMenu = app.elements.get('headerToolsMenu');
+    const toolsWrap = app.elements.get('headerToolsWrap');
+    const batchBar = app.elements.get('batchActionBar');
+    const batchBtn = app.elements.get('batchGraduateBtn');
+
+    // Initial collapsed Tools menu and hidden contextual batch action bar
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+    assert.equal(toolsBtn.getAttribute('aria-expanded'), null);
+    assert.equal(batchBar.classList.contains('hidden'), true);
+    assert.equal(batchBtn.classList.contains('hidden'), true);
+
+    // Checking an unowned physical Hunt item reveals both #batchActionBar and #batchGraduateBtn
+    app.triggerDocumentClick('toggle-acq', { 'data-id': 'cd-01' });
+    assert.equal(batchBar.classList.contains('hidden'), false);
+    assert.equal(batchBtn.classList.contains('hidden'), false);
+    assert.equal(batchBtn.textContent, 'Move Found to Collection (1)');
+
+    // Unchecking hides both again
+    app.triggerDocumentClick('toggle-acq', { 'data-id': 'cd-01' });
+    assert.equal(batchBar.classList.contains('hidden'), true);
+    assert.equal(batchBtn.classList.contains('hidden'), true);
+
+    // Clicking #headerToolsBtn opens menu and sets aria-expanded="true"
+    await app.clickElement('headerToolsBtn');
+    assert.equal(toolsMenu.classList.contains('hidden'), false);
+    assert.equal(toolsBtn.getAttribute('aria-expanded'), 'true');
+
+    // Clicking inside #headerToolsWrap keeps menu open; outside click closes it
+    let insideTools = true;
+    toolsWrap.contains = () => insideTools;
+    app.triggerDocumentClick('noop');
+    assert.equal(toolsMenu.classList.contains('hidden'), false);
+    insideTools = false;
+    app.triggerDocumentClick('noop');
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+    assert.equal(toolsBtn.getAttribute('aria-expanded'), 'false');
+
+    // Selecting an item inside #headerToolsMenu auto-closes the menu
+    await app.clickElement('headerToolsBtn');
+    assert.equal(toolsMenu.classList.contains('hidden'), false);
+    await app.clickElement('headerToolsMenu');
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+    assert.equal(toolsBtn.getAttribute('aria-expanded'), 'false');
+
+    // Pressing Escape while menu is open closes the menu cleanly without closing closed lightbox
+    await app.clickElement('headerToolsBtn');
+    assert.equal(toolsMenu.classList.contains('hidden'), false);
+    await app.triggerKeydown('Escape');
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+    assert.equal(toolsBtn.getAttribute('aria-expanded'), 'false');
+  });
 });

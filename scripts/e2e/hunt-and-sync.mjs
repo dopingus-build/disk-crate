@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {
   attachExternalRoutes,
   installFakeBarcodeCamera,
-  assertNoHorizontalOverflow
+  assertNoHorizontalOverflow,
+  openHeaderTools
 } from './harness.mjs';
 
 export async function runHuntAndSyncE2e(env) {
@@ -43,7 +44,10 @@ export async function runHuntAndSyncE2e(env) {
 
       await pageA.click('#githubAuthBtn');
       await pageA.waitForSelector('#githubSignOutBtn:not(.hidden)');
+      await openHeaderTools(pageA);
       await pageA.waitForSelector('#copyAgentLinkBtn:not(.hidden)');
+      await pageA.keyboard.press('Escape');
+      await pageA.waitForSelector('#headerToolsMenu', { state: 'hidden' });
       await pageA.waitForFunction(() => {
         const pill = document.getElementById('syncStatusPill');
         return pill && pill.textContent.includes('@alice') && !pill.textContent.includes('Syncing');
