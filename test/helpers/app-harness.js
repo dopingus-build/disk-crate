@@ -202,7 +202,8 @@ async function bootApp({
   cachesImpl = null,
   workerCtor = null,
   extraNavigator = null,
-  barcodeDetectorCtor = null
+  barcodeDetectorCtor = null,
+  matchMediaImpl = null
 } = {}) {
   const html = readAppHtml();
   const validatorSource = readValidatorSource();
@@ -282,6 +283,7 @@ async function bootApp({
     title: '',
     readyState: 'complete',
     visibilityState: 'visible',
+    documentElement: createElementStub('html', [], extractFallbackImgs),
     head: {
       appendChild(el) {
         if (el && el.href) {
@@ -477,6 +479,9 @@ async function bootApp({
   };
   if (!disableIntersectionObserver) {
     sandbox.IntersectionObserver = TrackingIntersectionObserver;
+  }
+  if (matchMediaImpl) {
+    sandbox.matchMedia = matchMediaImpl;
   }
   sandbox.window = sandbox;
   sandbox.self = sandbox;

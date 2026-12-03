@@ -1076,4 +1076,91 @@ describe('Priority and Recommended Shops rendering', () => {
     assert.equal(toolsMenu.classList.contains('hidden'), true);
     assert.equal(toolsBtn.getAttribute('aria-expanded'), 'false');
   });
+
+  it('switches themes cleanly, persists disk_crate_theme_v1, and responds to OS Auto (System) color-scheme changes', async () => {
+    const htmlCat = makeRichTestCatalog({ includeDigital: false });
+    const app = await bootApp({ catalogObject: htmlCat });
+    const rootEl = app.document.documentElement;
+    const themeBtns = [
+      ['obi-dark', 'themeBtnObiDark'],
+      ['washi-light', 'themeBtnWashiLight'],
+      ['crate-sepia', 'themeBtnCrateSepia'],
+      ['shibuya-night', 'themeBtnShibuyaNight'],
+      ['system', 'themeBtnSystem']
+    ];
+
+    // Clean boot defaults to obi-dark
+    assert.equal(rootEl.getAttribute('data-theme'), 'obi-dark');
+    assert.equal(rootEl.getAttribute('data-theme-pref'), 'obi-dark');
+    assert.equal(app.elements.get('themeBtnObiDark').classList.contains('active'), true);
+    assert.equal(app.elements.get('themeBtnObiDark').getAttribute('aria-checked'), 'true');
+
+    // Cycle manual themes and confirm attributes, menu active state, and localStorage persistence
+    for (const [pref, btnId] of [
+      ['washi-light', 'themeBtnWashiLight'],
+      ['crate-sepia', 'themeBtnCrateSepia'],
+      ['shibuya-night', 'themeBtnShibuyaNight'],
+      ['obi-dark', 'themeBtnObiDark']
+    ]) {
+      await app.clickElement(btnId);
+      assert.equal(rootEl.getAttribute('data-theme'), pref);
+      assert.equal(rootEl.getAttribute('data-theme-pref'), pref);
+      assert.equal(app.localStorage.getItem('disk_crate_theme_v1'), pref);
+      for (const [otherPref, otherBtnId] of themeBtns) {
+        const el = app.elements.get(otherBtnId);
+        assert.equal(el.classList.contains('active'), otherPref === pref);
+        assert.equal(el.getAttribute('aria-checked'), otherPref === pref ? 'true' : 'false');
+      }
+    }
+
+    // Without matchMedia, clicking Auto (System) falls back safely to obi-dark
+    await app.clickElement('themeBtnSystem');
+    assert.equal(rootEl.getAttribute('data-theme-pref'), 'system');
+    assert.equal(rootEl.getAttribute('data-theme'), 'obi-dark');
+
+    // Restores valid stored theme on reboot; invalid stored theme falls back to obi-dark
+    const restoredApp = await bootApp({
+      catalogObject: htmlCat,
+      initialStorage: { disk_crate_theme_v1: 'crate-sepia' }
+    });
+    assert.equal(restoredApp.document.documentElement.getAttribute('data-theme'), 'crate-sepia');
+    assert.equal(restoredApp.document.documentElement.getAttribute('data-theme-pref'), 'crate-sepia');
+    assert.equal(restoredApp.elements.get('themeBtnCrateSepia').classList.contains('active'), true);
+
+    const invalidApp = await bootApp({
+      catalogObject: htmlCat,
+      initialStorage: { disk_crate_theme_v1: 'neon-xyz' }
+    });
+    assert.equal(invalidApp.document.documentElement.getAttribute('data-theme'), 'obi-dark');
+    assert.equal(invalidApp.document.documentElement.getAttribute('data-theme-pref'), 'obi-dark');
+
+    // Auto (System) follows prefers-color-scheme: light live via matchMedia listener
+    let osLight = true;
+    const mqListeners = [];
+    const sysApp = await bootApp({
+      catalogObject: htmlCat,
+      matchMediaImpl: () => ({
+        get matches() {
+          return osLight;
+        },
+        addEventListener(type, fn) {
+          if (type === 'change') mqListeners.push(fn);
+        }
+      })
+    });
+    await sysApp.clickElement('themeBtnSystem');
+    assert.equal(sysApp.document.documentElement.getAttribute('data-theme-pref'), 'system');
+    assert.equal(sysApp.document.documentElement.getAttribute('data-theme'), 'washi-light');
+
+    osLight = false;
+    mqListeners.forEach((fn) => fn({ matches: false }));
+    assert.equal(sysApp.document.documentElement.getAttribute('data-theme'), 'obi-dark');
+
+    // Switching back to an explicit manual theme ignores subsequent OS color-scheme changes
+    await sysApp.clickElement('themeBtnShibuyaNight');
+    osLight = true;
+    mqListeners.forEach((fn) => fn({ matches: true }));
+    assert.equal(sysApp.document.documentElement.getAttribute('data-theme'), 'shibuya-night');
+    assert.equal(sysApp.document.documentElement.getAttribute('data-theme-pref'), 'shibuya-night');
+  });
 });

@@ -3,7 +3,8 @@ import {
   attachExternalRoutes,
   installFakeBarcodeCamera,
   assertNoHorizontalOverflow,
-  openHeaderTools
+  openHeaderTools,
+  clickHeaderTool
 } from './harness.mjs';
 
 export async function runHuntAndSyncE2e(env) {
@@ -77,11 +78,26 @@ export async function runHuntAndSyncE2e(env) {
 
       await pageA.waitForFunction(() => document.getElementById('syncStatusPill')?.textContent.includes('Synced'));
 
-      // Reload Device A and confirm state survives in real localStorage + sync pull
+      // Switch to Washi Light before reload so reload tests FOUC + persistence in real Chromium
+      await clickHeaderTool(pageA, '#themeBtnWashiLight');
+      assert.equal(await pageA.evaluate(() => document.documentElement.getAttribute('data-theme')), 'washi-light');
+      assert.equal(
+        await pageA.evaluate(() => getComputedStyle(document.body).backgroundColor),
+        'rgb(246, 243, 236)'
+      );
+
+      // Reload Device A and confirm state + theme survive in real localStorage + sync pull
       await pageA.reload({ waitUntil: 'domcontentloaded' });
       await pageA.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '1 / 1');
       await pageA.waitForFunction(() => document.getElementById('viewModeLabel')?.textContent === 'Grid View');
       await pageA.waitForFunction(() => document.getElementById('syncStatusPill')?.textContent.includes('Synced'));
+      assert.equal(await pageA.evaluate(() => document.documentElement.getAttribute('data-theme')), 'washi-light');
+      await clickHeaderTool(pageA, '#themeBtnCrateSepia');
+      assert.equal(await pageA.evaluate(() => document.documentElement.getAttribute('data-theme')), 'crate-sepia');
+      await clickHeaderTool(pageA, '#themeBtnShibuyaNight');
+      assert.equal(await pageA.evaluate(() => document.documentElement.getAttribute('data-theme')), 'shibuya-night');
+      await clickHeaderTool(pageA, '#themeBtnObiDark');
+      assert.equal(await pageA.evaluate(() => document.documentElement.getAttribute('data-theme')), 'obi-dark');
       await pageA.waitForSelector('img[src="https://custom.e2e.example/cover.png"]');
       assert.equal(pageAErrors.length, 0, `Unexpected Device A errors: ${pageAErrors.join('; ')}`);
     } catch (err) {

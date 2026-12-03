@@ -1243,6 +1243,16 @@
   const PAGE_SIZE_KEY = 'disk_crate_page_size_v1';
   const DEFAULT_PAGE_SIZE = 30;
   const PAGE_SIZE_OPTIONS = [20, 30, 60, 120, 0];
+  const THEME_KEY = 'disk_crate_theme_v1';
+  const DEFAULT_THEME = 'obi-dark';
+  const THEME_PREFS = ['obi-dark', 'washi-light', 'crate-sepia', 'shibuya-night', 'system'];
+  const THEME_BTN_MAP = {
+    'obi-dark': 'themeBtnObiDark',
+    'washi-light': 'themeBtnWashiLight',
+    'crate-sepia': 'themeBtnCrateSepia',
+    'shibuya-night': 'themeBtnShibuyaNight',
+    system: 'themeBtnSystem'
+  };
   const pageByMode = { hunt: 1, collection: 1 };
 
   const state = {
@@ -1251,10 +1261,44 @@
     huntingOnly: false,
     viewMode: 'grid',
     pageSize: DEFAULT_PAGE_SIZE,
+    themePref: DEFAULT_THEME,
     acquiredMap: {},
     coverCache: {},
     lightboxIndex: 0
   };
+
+  function normalizeThemePref(raw) {
+    return THEME_PREFS.indexOf(raw) !== -1 ? raw : DEFAULT_THEME;
+  }
+
+  function resolveAppliedTheme(pref) {
+    if (pref !== 'system') return pref;
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      return 'washi-light';
+    }
+    return DEFAULT_THEME;
+  }
+
+  function applyTheme(pref, persist) {
+    const normalized = normalizeThemePref(pref);
+    const applied = resolveAppliedTheme(normalized);
+    state.themePref = normalized;
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-theme', applied);
+      document.documentElement.setAttribute('data-theme-pref', normalized);
+    }
+    THEME_PREFS.forEach(function (key) {
+      const btn = document.getElementById(THEME_BTN_MAP[key]);
+      if (btn) {
+        const isActive = key === normalized;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+      }
+    });
+    if (persist) {
+      safeSetItem(THEME_KEY, normalized);
+    }
+  }
 
   function parsePageSize(raw) {
     if (raw === 'all') return 0;
@@ -3013,6 +3057,25 @@
         if (wrap && e.target && typeof wrap.contains === 'function' && wrap.contains(e.target)) return;
         setHeaderToolsOpen(false);
       });
+    }
+
+    THEME_PREFS.forEach(function (pref) {
+      const themeBtn = document.getElementById(THEME_BTN_MAP[pref]);
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          applyTheme(pref, true);
+        });
+      }
+    });
+    if (typeof window.matchMedia === 'function') {
+      const themeMq = window.matchMedia('(prefers-color-scheme: light)');
+      if (themeMq && typeof themeMq.addEventListener === 'function') {
+        themeMq.addEventListener('change', function () {
+          if (state.themePref === 'system') {
+            applyTheme('system', false);
+          }
+        });
+      }
     }
 
     document.getElementById('viewModeBtn').addEventListener('click', function () {
@@ -4981,6 +5044,7 @@
     setupIntersectionObserver();
     bindEvents();
     state.pageSize = parsePageSize(safeGetItem(PAGE_SIZE_KEY));
+    applyTheme(safeGetItem(THEME_KEY), false);
 
     const ns = window.DiskCrate || window.CDHunt || {};
     const cfg = ns.config || {};

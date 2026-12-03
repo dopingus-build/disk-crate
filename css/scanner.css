@@ -177,8 +177,8 @@
 
 .scanner-vf-btn.btn-active-filter {
   border-color: var(--status-info);
-  background: var(--status-info-soft);
-  color: var(--status-info-ink-soft);
+  background: var(--scrim-strong);
+  color: var(--scrim-ink-info);
 }
 
 .scanner-vf-pill {
@@ -230,7 +230,7 @@
 .scanner-vf-pill--top-left {
   top: 44px;
   left: 8px;
-  color: var(--status-warn-ink);
+  color: var(--scrim-ink-warn);
   border-color: var(--status-warn-border);
 }
 
@@ -239,7 +239,7 @@
   left: 50%;
   transform: translateX(-50%);
   font-family: var(--font-mono);
-  color: var(--status-info-ink);
+  color: var(--scrim-ink-info);
 }
 
 .scanner-reticle {

@@ -4,6 +4,20 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Disk Crate — Cover Album &amp; Checklist</title>
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('disk_crate_theme_v1');
+        var valid = ['obi-dark', 'washi-light', 'crate-sepia', 'shibuya-night', 'system'];
+        var pref = valid.indexOf(raw) !== -1 ? raw : 'obi-dark';
+        var applied = pref === 'system'
+          ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'washi-light' : 'obi-dark')
+          : pref;
+        document.documentElement.setAttribute('data-theme', applied);
+        document.documentElement.setAttribute('data-theme-pref', pref);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
@@ -76,6 +90,43 @@
                 </button>
                 <button id="copyAgentLinkBtn" type="button" class="menu-item hidden" role="menuitem" title="Copy semi-private read-only status link for AI / LLM agents">
                   <span>Agent Link</span>
+                </button>
+                <div class="menu-divider" role="separator"></div>
+                <div class="menu-section-label">Theme</div>
+                <button id="themeBtnObiDark" type="button" class="menu-item theme-option active" role="menuitemradio" aria-checked="true" data-theme-option="obi-dark">
+                  <span class="theme-option-left">
+                    <span class="theme-swatch theme-swatch--obi-dark" aria-hidden="true"></span>
+                    <span>Obi Dark</span>
+                  </span>
+                  <span class="theme-check" aria-hidden="true">✓</span>
+                </button>
+                <button id="themeBtnWashiLight" type="button" class="menu-item theme-option" role="menuitemradio" aria-checked="false" data-theme-option="washi-light">
+                  <span class="theme-option-left">
+                    <span class="theme-swatch theme-swatch--washi-light" aria-hidden="true"></span>
+                    <span>Washi Light</span>
+                  </span>
+                  <span class="theme-check" aria-hidden="true">✓</span>
+                </button>
+                <button id="themeBtnCrateSepia" type="button" class="menu-item theme-option" role="menuitemradio" aria-checked="false" data-theme-option="crate-sepia">
+                  <span class="theme-option-left">
+                    <span class="theme-swatch theme-swatch--crate-sepia" aria-hidden="true"></span>
+                    <span>Crate Sepia</span>
+                  </span>
+                  <span class="theme-check" aria-hidden="true">✓</span>
+                </button>
+                <button id="themeBtnShibuyaNight" type="button" class="menu-item theme-option" role="menuitemradio" aria-checked="false" data-theme-option="shibuya-night">
+                  <span class="theme-option-left">
+                    <span class="theme-swatch theme-swatch--shibuya-night" aria-hidden="true"></span>
+                    <span>Shibuya Night</span>
+                  </span>
+                  <span class="theme-check" aria-hidden="true">✓</span>
+                </button>
+                <button id="themeBtnSystem" type="button" class="menu-item theme-option" role="menuitemradio" aria-checked="false" data-theme-option="system">
+                  <span class="theme-option-left">
+                    <span class="theme-swatch theme-swatch--system" aria-hidden="true"></span>
+                    <span>Auto (System)</span>
+                  </span>
+                  <span class="theme-check" aria-hidden="true">✓</span>
                 </button>
               </div>
             </div>
