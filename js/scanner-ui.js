@@ -84,6 +84,11 @@
     let lastHudMatchSnapshot = null;
     let reticleFlashTimer = null;
     let batchDefaultsOpen = false;
+    let cameraPausedReason = '';
+    let coverViewfinderCollapsed = false;
+    let scanPaused = false;
+    let manualInputFocused = false;
+    let lastPillCode = '';
     const onlineLookupCache = new Map();
 
     function getEl(id) {
@@ -213,6 +218,13 @@
 
     function teardownWorkerAndCamera() {
       stopCameraOnly();
+      cameraPausedReason = '';
+      scanPaused = false;
+      coverViewfinderCollapsed = false;
+      manualInputFocused = false;
+      lastPillCode = '';
+      setPauseOverlayVisible(false);
+      updateResumeScanBtn();
       nativeDetector = null;
       workerBarcodeEngine = 'manual-only';
       workerOcrReady = false;
@@ -359,10 +371,11 @@
       if (el.classList) el.classList.toggle('hidden', !msg);
     }
 
-    function setCodePill(code) {
+    function setCodePill(code, rawEditableCode) {
       const el = getEl('scannerCodePill');
-      if (!el) return;
       const text = String(code || '').trim();
+      lastPillCode = rawEditableCode !== undefined ? String(rawEditableCode || '').trim() : text;
+      if (!el) return;
       el.textContent = text;
       if (el.classList) el.classList.toggle('hidden', !text);
       const lbl = getEl('scannerReticleLabel');
@@ -381,6 +394,111 @@
       if (!el) return;
       el.textContent = text || '';
       if (el.classList) el.classList.toggle('hidden', !text);
+    }
+
+    function setPauseOverlayVisible(visible, text) {
+      const overlay = getEl('scannerPauseOverlay');
+      const txtEl = getEl('scannerPauseText');
+      if (txtEl && text !== undefined) txtEl.textContent = text;
+      if (overlay && overlay.classList) overlay.classList.toggle('hidden', !visible);
+    }
+
+    function updateResumeScanBtn() {
+      const btn = getEl('scannerResumeScanBtn');
+      if (btn && btn.classList) {
+        btn.classList.toggle('hidden', !(scanPaused && scanMode !== 'cover' && activePanel === 'viewfinder'));
+      }
+    }
+
+    function setCoverViewfinderCollapsed(collapsed) {
+      coverViewfinderCollapsed = Boolean(collapsed && scanMode === 'cover');
+      const bar = getEl('scannerCoverCollapsedBar');
+      if (bar && bar.classList) bar.classList.toggle('hidden', !coverViewfinderCollapsed);
+      const vfWrap = getEl('scannerViewfinderWrap');
+      if (vfWrap && vfWrap.classList) vfWrap.classList.toggle('hidden', coverViewfinderCollapsed);
+      const zoomBar = getEl('scannerZoomBar');
+      if (zoomBar && zoomBar.classList) zoomBar.classList.toggle('hidden', coverViewfinderCollapsed);
+      const coverBar = getEl('scannerCoverActionBar');
+      if (coverBar && coverBar.classList) {
+        coverBar.classList.toggle('hidden', scanMode !== 'cover' || coverViewfinderCollapsed);
+      }
+      if (coverViewfinderCollapsed) {
+        setPauseOverlayVisible(false);
+        cameraPausedReason = 'cover-review';
+        stopCameraOnly();
+        setLivePill('idle', 'Paused');
+      }
+    }
+
+    function setScanPaused(paused) {
+      scanPaused = Boolean(paused);
+      if (scanPaused) {
+        frameInFlight = false;
+        if (sampleTimer !== null) {
+          clearInterval(sampleTimer);
+          sampleTimer = null;
+        }
+        if (spineConsensus && typeof spineConsensus.clear === 'function') {
+          spineConsensus.clear();
+        }
+        updateResumeScanBtn();
+        setLivePill('idle', 'Paused');
+      } else {
+        updateResumeScanBtn();
+        if (cameraPausedReason) {
+          resumeCamera();
+        } else if (isOpen && activePanel === 'viewfinder' && activeStream && scanMode !== 'cover') {
+          startFrameSamplingLoop();
+          setLivePill(isNavigatorOnline() ? 'live' : 'offline');
+        }
+      }
+    }
+
+    function pauseCameraInPlace(reason) {
+      cameraPausedReason = reason || 'background';
+      stopCameraOnly();
+      setLivePill('idle', 'Paused');
+      if (activePanel === 'viewfinder' && !coverViewfinderCollapsed) {
+        setPauseOverlayVisible(true, 'Camera paused while away');
+      }
+    }
+
+    async function resumeCamera() {
+      cameraPausedReason = '';
+      scanPaused = false;
+      manualInputFocused = false;
+      setPauseOverlayVisible(false);
+      updateResumeScanBtn();
+      if (coverViewfinderCollapsed) {
+        coverViewfinderCollapsed = false;
+        const bar = getEl('scannerCoverCollapsedBar');
+        if (bar && bar.classList) bar.classList.add('hidden');
+        const vfWrap = getEl('scannerViewfinderWrap');
+        if (vfWrap && vfWrap.classList) vfWrap.classList.remove('hidden');
+        const zoomBar = getEl('scannerZoomBar');
+        if (zoomBar && zoomBar.classList) zoomBar.classList.remove('hidden');
+        updateScanModeUi();
+      }
+      if (!isOpen || activePanel !== 'viewfinder') return false;
+      if (!activeWorker) {
+        await initScannerWorkerFromCache();
+      }
+      return startCamera();
+    }
+
+    function beginCodeEdit(code) {
+      if (scanMode !== 'cover') {
+        setScanPaused(true);
+      }
+      const inputEl = getEl('scannerManualInput');
+      if (!inputEl) return;
+      const nextVal = String(code || '').trim();
+      if (nextVal) {
+        inputEl.value = nextVal;
+      }
+      manualInputFocused = true;
+      if (typeof inputEl.focus === 'function') inputEl.focus();
+      if (typeof inputEl.select === 'function') inputEl.select();
     }
 
     function getZoomStorageKey(mode) {
@@ -571,12 +689,20 @@
       }
       const liveBar = getEl('scannerSpineLiveBar');
       if (liveBar && liveBar.classList) liveBar.classList.toggle('hidden', scanMode !== 'spine');
+      const collapsedCover = scanMode === 'cover' && coverViewfinderCollapsed;
+      const collapsedBar = getEl('scannerCoverCollapsedBar');
+      if (collapsedBar && collapsedBar.classList) collapsedBar.classList.toggle('hidden', !collapsedCover);
+      const vfWrap = getEl('scannerViewfinderWrap');
+      if (vfWrap && vfWrap.classList) vfWrap.classList.toggle('hidden', collapsedCover);
+      const zoomBar = getEl('scannerZoomBar');
+      if (zoomBar && zoomBar.classList) zoomBar.classList.toggle('hidden', collapsedCover);
       const coverBar = getEl('scannerCoverActionBar');
-      if (coverBar && coverBar.classList) coverBar.classList.toggle('hidden', scanMode !== 'cover');
+      if (coverBar && coverBar.classList) coverBar.classList.toggle('hidden', scanMode !== 'cover' || collapsedCover);
       const coverRes = getEl('scannerCoverResultsBox');
       if (coverRes && coverRes.classList) {
         coverRes.classList.toggle('hidden', scanMode !== 'cover' || !lastCoverCapturedDataUrl);
       }
+      updateResumeScanBtn();
       const dbgPanel = getEl('scannerDebugPanel');
       if (dbgPanel && dbgPanel.classList) dbgPanel.classList.toggle('hidden', scanMode !== 'spine' || !spineDebugOpen);
       const dbgBtn = getEl('scannerDebugToggleBtn');
@@ -860,6 +986,7 @@
             }
           } else if (msg.type === 'frame-result') {
             frameInFlight = false;
+            if (scanPaused || cameraPausedReason) return;
             const cntEl = getEl('scannerFrameCounter');
             if (cntEl) cntEl.textContent = String(msg.framesProcessed || 0) + ' frames';
             if (msg.mode === 'spine') {
@@ -886,15 +1013,17 @@
               const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
               const angleNow = getActiveSpineAngle();
               const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
+              let spineAutoPaused = false;
               if (cons && cons.confirmed) {
                 handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
                   fromLiveCamera: true,
                   forceCodeType: 'catno',
                   skipBatchEnqueue: true
                 });
-                setCodePill(cons.confirmed.code);
+                setCodePill(cons.confirmed.code, cons.confirmed.code);
+                spineAutoPaused = true;
               } else if (cons && cons.tentative) {
-                setCodePill('Reading: ' + cons.tentative.code + '…');
+                setCodePill('Reading: ' + cons.tentative.code + '…', cons.tentative.code);
               } else {
                 const pillEl = getEl('scannerCodePill');
                 if (pillEl && pillEl.textContent.indexOf('Reading:') === 0) {
@@ -922,8 +1051,11 @@
               const summaryText = ocrBoxes.length
                 ? dbg.ms + 'ms · ' + ocrBoxes.length + unit + ' · ' + boxPreview + (cands.length ? ' → ' + cands[0].code : ' (no catno)')
                 : dbg.ms + 'ms · 0 boxes (det ' + dbg.detMaxProb + ', ' + angleNow + '°)';
-              setSpineLiveStatus(summaryText);
+              setSpineLiveStatus(spineAutoPaused ? summaryText + ' · Paused' : summaryText);
               renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, Math.round(msg.luma || 0));
+              if (spineAutoPaused) {
+                setScanPaused(true);
+              }
             } else {
               const matches = Array.isArray(msg.matches) ? msg.matches : [];
               matches.forEach(function (m) {
@@ -1110,6 +1242,11 @@
     async function switchScanMode(nextMode) {
       const mode = nextMode === 'spine' ? 'spine' : nextMode === 'cover' ? 'cover' : 'barcode';
       scanMode = mode;
+      scanPaused = false;
+      manualInputFocused = false;
+      if (mode !== 'cover' && coverViewfinderCollapsed) {
+        coverViewfinderCollapsed = false;
+      }
       spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
@@ -1118,6 +1255,9 @@
       if (mode !== 'spine') spineOptInPending = false;
       if (mode !== 'cover') coverOptInPending = false;
       updateScanModeUi();
+      if (mode !== 'cover' && cameraPausedReason === 'cover-review') {
+        await resumeCamera();
+      }
       applyZoomLevel(readSavedZoom(mode), { persist: false });
 
       if (mode === 'barcode') {
@@ -1298,7 +1438,7 @@
     }
 
     async function processFrameTick() {
-      if (!isOpen || activePanel !== 'viewfinder' || !activeWorker || frameInFlight) return;
+      if (!isOpen || activePanel !== 'viewfinder' || !activeWorker || frameInFlight || scanPaused || cameraPausedReason) return;
       if (scanMode === 'cover') return;
       if (scanMode === 'spine' && (spineOptInPending || !workerOcrReady)) return;
       const videoEl = getEl('scannerVideo');
@@ -1756,6 +1896,7 @@
           lastCoverMatchResult = { topMatches: [], confidence: 'low', needsMultiCrop: false };
           setReticleState('new', 1200);
           renderCoverResults('No cover vectors indexed — tap Sync Index or try Google Lens below.', []);
+          setCoverViewfinderCollapsed(true);
           return { ok: true, matches: [] };
         }
 
@@ -1788,6 +1929,7 @@
           ? 'Top match: ' + Math.round(best.score * 100) + '% (' + ranked.confidence + ' · ' + cropsUsed + '-crop · ' + totalMs + 'ms)'
           : 'No match found (' + cropsUsed + '-crop · ' + totalMs + 'ms)';
         renderCoverResults(summary, ranked.topMatches);
+        setCoverViewfinderCollapsed(true);
 
         if (best && (ranked.confidence === 'high' || ranked.confidence === 'medium')) {
           triggerScanFeedback();
@@ -1829,6 +1971,13 @@
       if (!lastCoverCapturedDataUrl) {
         setLensHint('Capture a cover photo first using Scan Cover.');
         return { shared: false };
+      }
+      if (scanMode === 'cover') {
+        const resBox = getEl('scannerCoverResultsBox');
+        if (resBox && resBox.classList && resBox.classList.contains('hidden')) {
+          renderCoverResults('Ready for Google Lens lookup.', (lastCoverMatchResult && lastCoverMatchResult.topMatches) || []);
+        }
+        setCoverViewfinderCollapsed(true);
       }
 
       const fileObj = dataUrlToJpegBlob(lastCoverCapturedDataUrl);
@@ -1930,7 +2079,7 @@
           }
         });
 
-        if (!isOpen || activePanel !== 'viewfinder') {
+        if (!isOpen || activePanel !== 'viewfinder' || cameraPausedReason || coverViewfinderCollapsed) {
           if (stream && typeof stream.getTracks === 'function') {
             stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
           }
@@ -2140,6 +2289,8 @@
       lastHudLookupState = 'idle';
       lastResolvedCandidates = [];
       lastHudMatchSnapshot = null;
+      lastPillCode = '';
+      manualInputFocused = false;
       setCodePill('');
       setReticleState('idle');
       if (scanCooldown && typeof scanCooldown.clear === 'function') {
@@ -2153,11 +2304,18 @@
         resultEl.classList.add('hidden');
       }
       resetCoverSnapResults();
+      if (coverViewfinderCollapsed || cameraPausedReason) {
+        resumeCamera();
+      } else if (scanPaused) {
+        setScanPaused(false);
+      }
     }
 
     function buildMatchCardHtml(norm, match, viaLabel, cand, opts) {
       const options = opts || {};
       const clearBtnHtml = '<button type="button" class="btn scanner-clear-btn" data-scanner-clear="1" aria-label="Scan next">Scan Next</button>';
+      const editCodeBtnHtml = '<button type="button" class="btn scanner-clear-btn" data-scanner-edit-code="' + escHtml(norm.code) + '" aria-label="Edit code">Edit</button>';
+      const topActionsHtml = '<div class="scanner-hero-actions-top">' + editCodeBtnHtml + clearBtnHtml + '</div>';
       const queueBtnHtml = batchQueue
         ? '<button type="button" class="btn" data-scanner-queue="' + escHtml(norm.code) + '">+ Queue</button>'
         : '';
@@ -2187,7 +2345,7 @@
                 '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong>' +
                 '<div class="preset-sub">' + escHtml(match.owned.catNo) + viaNote + '</div>' +
               '</div>' +
-              clearBtnHtml +
+              topActionsHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
               '<button type="button" class="btn btn-primary" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
@@ -2225,7 +2383,7 @@
                 '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong>' +
                 '<div class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + viaNote + '</div>' +
               '</div>' +
-              clearBtnHtml +
+              topActionsHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
               acquireBtn +
@@ -2249,7 +2407,7 @@
                 '<strong>Checking <code>' + escHtml(norm.code) + '</code></strong>' +
                 '<div class="preset-sub">Searching MusicBrainz &amp; iTunes…</div>' +
               '</div>' +
-              clearBtnHtml +
+              topActionsHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
               queueBtnHtml +
@@ -2285,7 +2443,7 @@
                 '<strong>' + escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)) + '</strong>' +
                 '<div class="preset-sub">' + escHtml([cand.catNo, cand.editionLabel, cand.barcode || norm.code].filter(Boolean).join(' · ')) + '</div>' +
               '</div>' +
-              clearBtnHtml +
+              topActionsHtml +
             '</div>' +
             '<div class="scanner-match-actions">' +
               '<button type="button" class="btn btn-primary" data-scanner-quick-add="' + idx + '">+ Collection</button>' +
@@ -2311,7 +2469,7 @@
               '<strong>Code <code>' + escHtml(norm.code) + '</code></strong>' +
               '<div class="preset-sub">' + offlineNote + '</div>' +
             '</div>' +
-            clearBtnHtml +
+            topActionsHtml +
           '</div>' +
           '<div class="scanner-match-actions">' +
             queueBtnHtml +
@@ -2628,7 +2786,8 @@
         }
         triggerScanFeedback();
         const inputEl = getEl('scannerManualInput');
-        if (inputEl) inputEl.value = norm.code;
+        const isEditing = manualInputFocused || (typeof document !== 'undefined' && document.activeElement === inputEl);
+        if (inputEl && !isEditing) inputEl.value = norm.code;
       }
 
       const match = typeof currentContext.lookupCodeLocally === 'function'
@@ -2669,6 +2828,9 @@
       if (!code) {
         clearHudResult();
         return;
+      }
+      if (scanMode !== 'cover') {
+        setScanPaused(true);
       }
       handleDetectedCode(code, 'manual', { fromLiveCamera: false });
     }
@@ -2746,6 +2908,14 @@
 
             '<!-- Continuous Live Viewfinder -->' +
             '<section id="scannerViewfinderPanel" class="scanner-panel hidden">' +
+              '<div id="scannerCoverCollapsedBar" class="scanner-cover-collapsed-bar hidden">' +
+                '<span class="scanner-cover-collapsed-label">Cover captured · camera paused</span>' +
+                '<div class="scanner-btn-group">' +
+                  '<button id="scannerRetakeCoverBtn" type="button" class="btn btn-primary">Retake Cover</button>' +
+                  '<button id="scannerCollapsedToBarcodeBtn" type="button" class="btn">Barcode</button>' +
+                  '<button id="scannerCollapsedToSpineBtn" type="button" class="btn">Spine</button>' +
+                '</div>' +
+              '</div>' +
               '<div id="scannerViewfinderWrap" class="scanner-viewfinder-wrap">' +
                 '<video id="scannerVideo" autoplay playsinline muted></video>' +
                 '<div class="scanner-mode-switch" role="tablist" aria-label="Scan mode">' +
@@ -2764,7 +2934,7 @@
                   '<button id="scannerSwitchCamBtn" type="button" class="scanner-vf-btn" title="Switch Camera" aria-label="Switch camera">🔄</button>' +
                   '<button id="scannerSoundToggleBtn" type="button" class="scanner-vf-btn" title="Sound Off" aria-label="Sound Off">🔇</button>' +
                 '</div>' +
-                '<div id="scannerCodePill" class="scanner-vf-pill scanner-vf-pill--code hidden"></div>' +
+                '<button id="scannerCodePill" type="button" class="scanner-vf-pill scanner-vf-pill--code hidden" title="Tap to edit detected code"></button>' +
                 '<div id="scannerSpineOptInOverlay" class="scanner-spine-optin hidden">' +
                   '<div id="scannerSpineOptInText">Download offline Spine OCR pack?</div>' +
                   '<div class="scanner-btn-group">' +
@@ -2777,6 +2947,12 @@
                   '<div class="scanner-btn-group">' +
                     '<button id="scannerEnableCoverBtn" type="button" class="btn btn-primary">Download Cover Matcher</button>' +
                     '<button id="scannerCancelCoverBtn" type="button" class="btn">Back to Barcode</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div id="scannerPauseOverlay" class="scanner-spine-optin hidden">' +
+                  '<div id="scannerPauseText">Camera paused while away</div>' +
+                  '<div class="scanner-btn-group">' +
+                    '<button id="scannerResumeCamBtn" type="button" class="btn btn-primary">Resume Camera</button>' +
                   '</div>' +
                 '</div>' +
                 '<canvas id="scannerCanvas" class="scanner-canvas-hidden"></canvas>' +
@@ -2804,9 +2980,6 @@
               '</div>' +
             '</section>' +
 
-            '<!-- Immediate Shop-First Result Spotlight -->' +
-            '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
-
             '<!-- Front-Cover Visual Match Results & Google Lens Fallback -->' +
             '<div id="scannerCoverResultsBox" class="scanner-cover-results hidden">' +
               '<div class="scanner-cover-snap-row">' +
@@ -2828,6 +3001,18 @@
                 '<div id="scannerLensHint" class="scanner-lens-hint hidden"></div>' +
               '</div>' +
             '</div>' +
+
+            '<!-- Editable Code / Manual Lookup Bar -->' +
+            '<div class="scanner-manual-box">' +
+              '<div class="scanner-manual-row">' +
+                '<input id="scannerManualInput" class="drawer-input" type="text" placeholder="Barcode or catalog # (e.g. KSCL-737)" aria-label="Manual barcode or catalog number" />' +
+                '<button id="scannerManualSubmitBtn" type="button" class="btn">Lookup</button>' +
+                '<button id="scannerResumeScanBtn" type="button" class="btn btn-primary hidden">Resume</button>' +
+              '</div>' +
+            '</div>' +
+
+            '<!-- Immediate Shop-First Result Spotlight -->' +
+            '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
 
             '<!-- Spine OCR Diagnostics (placed below Spotlight card so matches stay visible) -->' +
             '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
@@ -2875,14 +3060,6 @@
               '</div>' +
               '<div id="scannerBatchList" class="scanner-batch-list"></div>' +
             '</section>' +
-
-            '<!-- Compact Manual Lookup Footer -->' +
-            '<div class="scanner-manual-box">' +
-              '<div class="scanner-manual-row">' +
-                '<input id="scannerManualInput" class="drawer-input" type="text" placeholder="Manual barcode or catalog # (e.g. KSCL-737)" aria-label="Manual barcode or catalog number" />' +
-                '<button id="scannerManualSubmitBtn" type="button" class="btn">Lookup</button>' +
-              '</div>' +
-            '</div>' +
           '</div>';
         document.body.appendChild(backdrop);
       }
@@ -3193,13 +3370,44 @@
 
       const manualBtn = getEl('scannerManualSubmitBtn');
       const manualInput = getEl('scannerManualInput');
+      const resumeScanBtn = getEl('scannerResumeScanBtn');
+      const resumeCamBtn = getEl('scannerResumeCamBtn');
+      const retakeCoverBtn = getEl('scannerRetakeCoverBtn');
+      const collapsedBarcodeBtn = getEl('scannerCollapsedToBarcodeBtn');
+      const collapsedSpineBtn = getEl('scannerCollapsedToSpineBtn');
+      const codePillBtn = getEl('scannerCodePill');
       if (manualBtn) manualBtn.addEventListener('click', runManualLookup);
       if (manualInput) {
+        manualInput.addEventListener('focus', function () {
+          manualInputFocused = true;
+          if (scanMode !== 'cover' && activePanel === 'viewfinder') {
+            setScanPaused(true);
+          }
+        });
+        manualInput.addEventListener('blur', function () {
+          manualInputFocused = false;
+        });
         manualInput.addEventListener('keydown', function (e) {
           if (e && e.key === 'Enter') {
             if (typeof e.preventDefault === 'function') e.preventDefault();
             runManualLookup();
           }
+        });
+      }
+      if (resumeScanBtn) resumeScanBtn.addEventListener('click', function () { setScanPaused(false); });
+      if (resumeCamBtn) resumeCamBtn.addEventListener('click', resumeCamera);
+      if (retakeCoverBtn) {
+        retakeCoverBtn.addEventListener('click', function () {
+          resetCoverSnapResults();
+          return resumeCamera();
+        });
+      }
+      if (collapsedBarcodeBtn) collapsedBarcodeBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
+      if (collapsedSpineBtn) collapsedSpineBtn.addEventListener('click', function () { return switchScanMode('spine'); });
+      if (codePillBtn) {
+        codePillBtn.addEventListener('click', function () {
+          const targetCode = lastPillCode || lastHudCode;
+          if (targetCode) beginCodeEdit(targetCode);
         });
       }
 
@@ -3221,12 +3429,17 @@
 
         manualResult.addEventListener('click', async function (e) {
           const btn = e && e.target && (typeof e.target.closest === 'function'
-            ? e.target.closest('[data-scanner-clear], [data-scanner-jump], [data-scanner-add], [data-scanner-acquire], [data-scanner-found-add], [data-scanner-quick-add], [data-scanner-add-hunt], [data-scanner-add-hunt-code], [data-scanner-queue], [data-scanner-queue-cand], [data-scanner-edit-cand]')
+            ? e.target.closest('[data-scanner-clear], [data-scanner-edit-code], [data-scanner-jump], [data-scanner-add], [data-scanner-acquire], [data-scanner-found-add], [data-scanner-quick-add], [data-scanner-add-hunt], [data-scanner-add-hunt-code], [data-scanner-queue], [data-scanner-queue-cand], [data-scanner-edit-cand]')
             : e.target);
           if (!btn || typeof btn.getAttribute !== 'function') return;
 
           if (btn.getAttribute('data-scanner-clear')) {
             clearHudResult();
+            return;
+          }
+          const editCodeVal = btn.getAttribute('data-scanner-edit-code');
+          if (editCodeVal) {
+            beginCodeEdit(editCodeVal);
             return;
           }
 
@@ -3310,7 +3523,7 @@
         });
         document.addEventListener('visibilitychange', function () {
           if (isOpen && document.visibilityState === 'hidden') {
-            close();
+            pauseCameraInPlace('background');
           }
         });
         if (root && typeof root.addEventListener === 'function') {
@@ -3340,6 +3553,12 @@
       }
 
       scanMode = 'barcode';
+      cameraPausedReason = '';
+      coverViewfinderCollapsed = false;
+      scanPaused = false;
+      manualInputFocused = false;
+      lastPillCode = '';
+      setPauseOverlayVisible(false);
       spineOrientation = 'auto';
       spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;

@@ -313,14 +313,18 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     await app.clickElement('scannerBackToScanBtn');
     assert.equal(app.elements.get('scannerViewfinderPanel').classList.contains('hidden'), false);
 
-    // Escape, backdrop click, visibilitychange('hidden'), and pagehide cleanly close & tear down
+    // Escape closes; visibilitychange('hidden') pauses camera in place without closing modal; pagehide closes & tears down
     await app.triggerKeydown('Escape');
     assert.equal(app.elements.get('scannerModal').classList.contains('open'), false);
     await app.clickElement('openScannerBtn');
+    const stopsBeforeBg = camStopCount;
     await app.triggerVisibilityChange('hidden');
-    assert.equal(app.elements.get('scannerModal').classList.contains('open'), false);
+    assert.equal(app.elements.get('scannerModal').classList.contains('open'), true);
+    assert.equal(camStopCount > stopsBeforeBg, true);
+    assert.equal(app.elements.get('scannerPauseOverlay').classList.contains('hidden'), false);
     app.document.visibilityState = 'visible';
-    await app.clickElement('openScannerBtn');
+    await app.clickElement('scannerResumeCamBtn');
+    assert.equal(app.elements.get('scannerPauseOverlay').classList.contains('hidden'), true);
     await app.triggerPageHide();
     assert.equal(app.elements.get('scannerModal').classList.contains('open'), false);
 

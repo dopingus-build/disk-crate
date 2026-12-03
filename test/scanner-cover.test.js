@@ -493,7 +493,10 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
       'scannerCoverResultsBox', 'scannerCoverSnapImg', 'scannerCoverMatchSummary', 'scannerCoverAddPhotoBtn',
       'scannerCoverCandList', 'scannerShareLensBtn', 'scannerLensInput', 'scannerLensLookupBtn', 'scannerLensHint',
       'scannerViewfinderWrap', 'scannerZoomBtn', 'scannerZoomBar', 'scannerZoomOutBtn',
-      'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue'
+      'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue',
+      'scannerPauseOverlay', 'scannerPauseText', 'scannerResumeCamBtn',
+      'scannerCoverCollapsedBar', 'scannerRetakeCoverBtn', 'scannerCollapsedToBarcodeBtn', 'scannerCollapsedToSpineBtn',
+      'scannerResumeScanBtn'
     ].forEach((id) => domMap.set(id, makeEl(id)));
 
     const intervalTimers = new Set();
@@ -640,10 +643,15 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
     assert.equal(domMap.get('scannerCoverOptInOverlay').classList.contains('hidden'), true);
     assert.ok(domMap.get('scannerHudStatus').textContent.includes('Cover Matcher Ready'));
 
-    // Snap before sync -> empty index prompt
+    // Snap before sync -> empty index prompt & collapses viewfinder into Retake Cover review bar
     await domMap.get('scannerSnapCoverBtn').trigger('click');
     assert.equal(domMap.get('scannerCoverResultsBox').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerViewfinderWrap').classList.contains('hidden'), true);
     assert.ok(domMap.get('scannerCoverMatchSummary').textContent.includes('Sync Index'));
+    await domMap.get('scannerRetakeCoverBtn').trigger('click');
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), true);
+    assert.equal(domMap.get('scannerViewfinderWrap').classList.contains('hidden'), false);
 
     // Sync Index via button & concurrent busy guard: resolves missing release, rasterizes blob & data URLs (including failed image -> null & File/Blob check)
     uiBox.File = class MockFile extends Blob {
@@ -697,6 +705,15 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
       target: { closest: () => ({ getAttribute: (k) => (k === 'data-cover-cand-idx' ? '99' : null) }) }
     });
     await domMap.get('scannerCoverCandList').trigger('click', { target: {} });
+
+    // Swipe mode switch buttons from collapsed Cover bar cleanly uncollapse and switch mode
+    await domMap.get('scannerCollapsedToBarcodeBtn').trigger('click');
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), true);
+    await ui.switchScanMode('cover');
+    await ui.handleSnapCover();
+    await domMap.get('scannerCollapsedToSpineBtn').trigger('click');
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), true);
+    await ui.switchScanMode('cover');
 
     // Google Lens Share (Web Share w/ File + non-Abort error fallback to desktop + AbortError) & Paste Lookup
     navShareImpl = async (payload) => { assert.equal(payload.files[0].name, 'disk-crate-cover.jpg'); };

@@ -462,7 +462,10 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         'scannerSpineLiveBar', 'scannerSpineLiveText', 'scannerDebugToggleBtn', 'scannerDebugPanel',
         'scannerDebugCanvas', 'scannerDebugText',
         'scannerViewfinderWrap', 'scannerZoomBtn', 'scannerZoomBar', 'scannerZoomOutBtn',
-        'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue'
+        'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue',
+        'scannerPauseOverlay', 'scannerPauseText', 'scannerResumeCamBtn',
+        'scannerCoverCollapsedBar', 'scannerRetakeCoverBtn', 'scannerCollapsedToBarcodeBtn', 'scannerCollapsedToSpineBtn',
+        'scannerResumeScanBtn'
       ].forEach((id) => domMap.set(id, makeEl(id)));
 
       const dbgDrawCalls = [];
@@ -651,11 +654,38 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
         assert.equal(ui.getBatchQueue().getEntries().length, 0); // NEVER auto-enqueues to Batch Queue!
         assert.ok(domMap.get('scannerDebugText').textContent.includes('Confirmed SRCL-13050'));
+        // Confirmed Spine read auto-pauses OCR so subsequent frames do not clobber user review/edits
+        assert.equal(domMap.get('scannerResumeScanBtn').classList.contains('hidden'), false);
+        assert.equal(domMap.get('scannerLivePill').textContent, 'Paused');
+        assert.ok(domMap.get('scannerSpineLiveText').textContent.includes('· Paused'));
+        nextOcrBoxes = [{ text: 'ZZZZ-99999', score: 0.99, box: { x: 10, y: 10, w: 90, h: 20 } }];
+        await ui.processFrameTick();
+        assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
+
+        // Clicking Edit on Spotlight card populates input cleanly and keeps scanning paused
+        domMap.get('scannerManualInput').value = 'OLD-000';
+        await domMap.get('scannerManualResult').trigger('click', {
+          target: { closest: () => ({ getAttribute: (k) => (k === 'data-scanner-edit-code' ? 'SRCL-13050' : null) }) }
+        });
+        assert.equal(domMap.get('scannerManualInput').value, 'SRCL-13050');
+        await domMap.get('scannerManualInput').trigger('focus');
+        await domMap.get('scannerManualInput').trigger('blur');
+
+        // Resume scanning via #scannerResumeScanBtn
+        await domMap.get('scannerResumeScanBtn').trigger('click');
+        assert.equal(domMap.get('scannerResumeScanBtn').classList.contains('hidden'), true);
 
         // Stale Reading: pill recovery: noisy 1-frame tentative MJSA-01432 then empty frame OR re-confirmed SRCL-13050 restores confirmed pill without leaving Reading: stuck
         nextOcrBoxes = [{ text: 'MJSA-01432', score: 0.85, box: { x: 10, y: 10, w: 90, h: 20 } }];
         await ui.processFrameTick();
         assert.equal(domMap.get('scannerCodePill').textContent, 'Reading: MJSA-01432…');
+        // Tapping tentative Reading pill freezes & copies raw candidate (without Reading: prefix) into editable input
+        await domMap.get('scannerCodePill').trigger('click');
+        assert.equal(domMap.get('scannerManualInput').value, 'MJSA-01432');
+        assert.equal(domMap.get('scannerResumeScanBtn').classList.contains('hidden'), false);
+        await domMap.get('scannerResumeScanBtn').trigger('click');
+        nextOcrBoxes = [{ text: 'MJSA-01432', score: 0.85, box: { x: 10, y: 10, w: 90, h: 20 } }];
+        await ui.processFrameTick();
         nextOcrBoxes = [];
         await ui.processFrameTick();
         assert.equal(domMap.get('scannerCodePill').textContent, 'SRCL-13050');
@@ -670,6 +700,7 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         await ui.processFrameTick();
         await ui.processFrameTick();
         assert.equal(domMap.get('scannerCodePill').textContent, 'SRCL-13050');
+        await domMap.get('scannerResumeScanBtn').trigger('click');
 
         // Clear result pill reveals #scannerReticleLabel cleanly again
         domMap.get('scannerManualInput').value = '';

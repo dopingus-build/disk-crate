@@ -114,17 +114,28 @@ export async function runScannerE2e(env) {
       await assertReticleCenteredInVideo('Mobile 375px Scanner Viewfinder');
       await pageD.setViewportSize({ width: 1280, height: 800 });
 
-      // Background tab visibilitychange while camera + ZXing Worker are live -> closes modal & stops every stream track
+      // Background tab visibilitychange while camera + ZXing Worker are live -> stops every camera track in place, keeps modal open, & Resume Camera restarts stream
+      const trackCountBeforePause = await pageD.evaluate(() => window.__e2eCamTracks.length);
       await pageD.evaluate(() => {
         Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
         document.dispatchEvent(new Event('visibilitychange'));
         delete document.visibilityState;
       });
-      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
+      await pageD.waitForSelector('#scannerModal.open');
+      await pageD.waitForSelector('#scannerPauseOverlay:not(.hidden)');
       const endedOnHidden = await pageD.evaluate(() =>
         window.__e2eCamTracks.length > 0 && window.__e2eCamTracks.every((tr) => tr.readyState === 'ended')
       );
-      assert.equal(endedOnHidden, true, 'visibilitychange hidden must close scanner and stop all camera tracks');
+      assert.equal(endedOnHidden, true, 'visibilitychange hidden must stop all camera tracks in place');
+      await pageD.click('#scannerResumeCamBtn');
+      await pageD.waitForSelector('#scannerPauseOverlay', { state: 'hidden' });
+      const resumedLiveTrack = await pageD.evaluate(
+        (prevLen) => window.__e2eCamTracks.length > prevLen && window.__e2eCamTracks[window.__e2eCamTracks.length - 1].readyState === 'live',
+        trackCountBeforePause
+      );
+      assert.equal(resumedLiveTrack, true, 'Resume Camera must restart a live camera track');
+      await pageD.click('#closeScannerModalBtn');
+      await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
 
       // Reopen 100% offline -> opens straight into WASM Live (ZXing) with ZERO network fetches & decodes live canvas barcode offline
       env.setScannerOffline(true);
@@ -436,8 +447,13 @@ export async function runScannerE2e(env) {
       // Auto (⟳) detects vertical 2-line stacked SRCL / 13050 directly without switching orientation
       await pageD.evaluate(() => { window.__e2eSpine = { lines: ['SRCL', '13050'], vertical: true }; });
       await pageD.waitForFunction(() => (document.getElementById('scannerManualInput')?.value || '') === 'SRCL-13050', { timeout: 25000 });
+      await pageD.waitForSelector('#scannerResumeScanBtn:not(.hidden)');
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Spine OCR Album'), { timeout: 10000 });
       assert.equal(await pageD.textContent('#scannerCodePill'), 'SRCL-13050');
+      assert.ok((await pageD.textContent('#scannerSpineLiveText')).includes('Paused'));
+      // Tapping Edit on Spotlight card fills & focuses editable code bar right below viewfinder
+      await pageD.click('#scannerHudPrimaryCard [data-scanner-edit-code="SRCL-13050"]');
+      assert.equal(await pageD.evaluate(() => document.activeElement?.id), 'scannerManualInput');
       await pageD.waitForSelector('#scannerReticleLabel.hidden', { state: 'attached' });
       const resBox = await pageD.locator('#scannerManualResult').boundingBox();
       const dbgBox = await pageD.locator('#scannerDebugPanel').boundingBox();
@@ -477,6 +493,8 @@ export async function runScannerE2e(env) {
       await pageD.fill('#scannerManualInput', 'CPCA-1004');
       await pageD.click('#scannerManualSubmitBtn');
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Breath of Fire III OST'));
+      await pageD.click('#scannerResumeScanBtn');
+      await pageD.waitForSelector('#scannerResumeScanBtn', { state: 'hidden' });
 
       await pageD.setViewportSize({ width: 375, height: 812 });
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Spine mode with Zoom & Debug panel');
@@ -571,11 +589,13 @@ export async function runScannerE2e(env) {
       }));
       assert.ok(idbCoverCount >= 1, `Expected IndexedDB scanner_cover_index count >= 1, got ${idbCoverCount}`);
 
-      // Snap live camera frame matching VIS-001 -> Top-1 real ONNX match + Already Owned Spotlight HUD
+      // Snap live camera frame matching VIS-001 -> collapses viewfinder into Retake bar, shows Top-1 ONNX match + Already Owned Spotlight HUD
       await pageD.evaluate(() => { window.__e2eCoverPattern = true; });
       await new Promise((r) => setTimeout(r, 250));
       await pageD.click('#scannerSnapCoverBtn');
       await pageD.waitForSelector('#scannerCoverResultsBox:not(.hidden)', { timeout: 30000 });
+      await pageD.waitForSelector('#scannerCoverCollapsedBar:not(.hidden)');
+      await pageD.waitForSelector('#scannerViewfinderWrap', { state: 'hidden' });
       const topCandText = await pageD.textContent('#scannerCoverCandList [data-cover-cand-idx="0"]');
       assert.ok(topCandText && topCandText.includes('E2E Visual Cover'), `Expected Top-1 match to be E2E Visual Cover, got: ${topCandText}`);
       await pageD.waitForFunction(() => {
@@ -587,13 +607,28 @@ export async function runScannerE2e(env) {
       await assertNoHorizontalOverflow(pageD, 'Mobile 375px Scanner modal in Cover mode with Top-3 & Lens box');
       await pageD.setViewportSize({ width: 1280, height: 800 });
 
-      // Google Lens Paste fallback: bare opaque URL shows hint; MusicBrainz release URL resolves into Spotlight
+      // Simulate background app switch (Google Lens handoff): camera tracks stay ended & Lens modal/results stay open cleanly
+      await pageD.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        delete document.visibilityState;
+      });
+      await pageD.waitForSelector('#scannerModal.open');
+      await pageD.waitForSelector('#scannerCoverResultsBox:not(.hidden)');
+      await pageD.waitForSelector('#scannerLensInput:not(.hidden)');
+      const coverTracksStopped = await pageD.evaluate(() => window.__e2eCamTracks.every((tr) => tr.readyState === 'ended'));
+      assert.equal(coverTracksStopped, true, 'Cover review + app switch must leave all camera tracks stopped');
+
+      // Google Lens Paste fallback: bare opaque URL shows hint; MusicBrainz release URL resolves into Spotlight; Retake re-expands viewfinder
       await pageD.fill('#scannerLensInput', 'https://www.amazon.co.jp/dp/B000000001');
       await pageD.click('#scannerLensLookupBtn');
       await pageD.waitForSelector('#scannerLensHint:not(.hidden)');
       await pageD.fill('#scannerLensInput', 'https://musicbrainz.org/release/52605500-0000-4000-8000-000000000005');
       await pageD.click('#scannerLensLookupBtn');
       await pageD.waitForFunction(() => (document.getElementById('scannerHudOnlineStatus')?.innerHTML || '').includes('Sol-fa'), { timeout: 10000 });
+      await pageD.click('#scannerRetakeCoverBtn');
+      await pageD.waitForSelector('#scannerViewfinderWrap:not(.hidden)');
+      await pageD.waitForSelector('#scannerCoverCollapsedBar', { state: 'hidden' });
 
       await pageD.evaluate(() => { window.__e2eCoverPattern = false; });
       await pageD.click('#closeScannerModalBtn');
