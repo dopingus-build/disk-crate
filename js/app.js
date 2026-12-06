@@ -4449,9 +4449,27 @@
     }
 
     async function loadScannerRuntime() {
-      const ns = window.DiskCrate || window.CDHunt || {};
-      if (ns.scannerManager && ns.scannerDecoders && ns.scannerUI) {
-        return { scannerManager: ns.scannerManager, scannerDecoders: ns.scannerDecoders, scannerUI: ns.scannerUI };
+      const specs = [
+        ['scannerManager', './js/scanner-manager.js'],
+        ['scannerDecoders', './js/scanner-decoders.js'],
+        ['scannerDom', './js/scanner-dom.js'],
+        ['scannerHud', './js/scanner-hud.js'],
+        ['scannerCoverFlow', './js/scanner-cover-flow.js'],
+        ['scannerUI', './js/scanner-ui.js'],
+        ['scannerBridge', './js/scanner-bridge.js']
+      ];
+      const getNs = function () { return window.DiskCrate || window.CDHunt || {}; };
+      const initialNs = getNs();
+      if (specs.every(function (s) { return Boolean(initialNs[s[0]]); })) {
+        return {
+          scannerManager: initialNs.scannerManager,
+          scannerDecoders: initialNs.scannerDecoders,
+          scannerDom: initialNs.scannerDom,
+          scannerHud: initialNs.scannerHud,
+          scannerCoverFlow: initialNs.scannerCoverFlow,
+          scannerUI: initialNs.scannerUI,
+          scannerBridge: initialNs.scannerBridge
+        };
       }
       if (!scannerRuntimePromise) {
         scannerRuntimePromise = (async function () {
@@ -4467,26 +4485,23 @@
               }
             } catch (e) {}
           }
-          const latestNs = window.DiskCrate || window.CDHunt || {};
-          if (!latestNs.scannerManager) {
-            await loadScriptDynamically('./js/scanner-manager.js');
+          for (let i = 0; i < specs.length; i++) {
+            if (!getNs()[specs[i][0]]) {
+              await loadScriptDynamically(specs[i][1]);
+            }
           }
-          const afterMgrNs = window.DiskCrate || window.CDHunt || {};
-          if (!afterMgrNs.scannerDecoders) {
-            await loadScriptDynamically('./js/scanner-decoders.js');
-          }
-          const afterDecNs = window.DiskCrate || window.CDHunt || {};
-          if (!afterDecNs.scannerUI) {
-            await loadScriptDynamically('./js/scanner-ui.js');
-          }
-          const finalNs = window.DiskCrate || window.CDHunt || {};
-          if (!finalNs.scannerManager || !finalNs.scannerUI) {
+          const finalNs = getNs();
+          if (!finalNs.scannerManager || !finalNs.scannerUI || !finalNs.scannerBridge) {
             throw new Error('Scanner runtime modules failed to register');
           }
           return {
             scannerManager: finalNs.scannerManager,
             scannerDecoders: finalNs.scannerDecoders || null,
-            scannerUI: finalNs.scannerUI
+            scannerDom: finalNs.scannerDom || null,
+            scannerHud: finalNs.scannerHud || null,
+            scannerCoverFlow: finalNs.scannerCoverFlow || null,
+            scannerUI: finalNs.scannerUI,
+            scannerBridge: finalNs.scannerBridge
           };
         })().catch(function (err) {
           scannerRuntimePromise = null;
@@ -4496,603 +4511,81 @@
       return scannerRuntimePromise;
     }
 
-    const learnedBarcodeTargets = new Map();
-
-    function extractRecordCatCodes(record) {
-      if (!record) return [];
-      const codes = [];
-      if (record.catNo) codes.push(record.catNo);
-      if (record.regCatNo) codes.push(record.regCatNo);
-      if (Array.isArray(record.mbEditions)) {
-        record.mbEditions.forEach(function (ed) {
-          if (ed && (ed.catno || ed.catNo)) codes.push(ed.catno || ed.catNo);
-        });
-      }
-      if (collectionMod && typeof collectionMod.extractItemCatCodes === 'function') {
-        collectionMod.extractItemCatCodes(record).forEach(function (c) { codes.push(c); });
-      }
-      return codes;
-    }
-
-    function codeListMatchesTarget(codes, targetNormCat) {
-      if (!targetNormCat) return false;
-      const targetBase = targetNormCat.split(/[~/]/)[0].trim();
-      const targetCompact = targetNormCat.replace(/[\s-]+/g, '');
-      return codes.some(function (c) {
-        const nc = collectionMod
-          ? collectionMod.normalizeCatNo(c)
-          : String(c || '').trim().toUpperCase();
-        if (!nc) return false;
-        if (nc === targetNormCat || nc.split(/[~/]/)[0].trim() === targetNormCat || nc === targetBase) {
-          return true;
-        }
-        const ncCompact = nc.replace(/[\s-]+/g, '');
-        return targetCompact.length >= 6 && ncCompact === targetCompact;
-      });
-    }
-
-    function recordLearnedBarcode(scannedCode, targetRecord, isOwned) {
-      const digits = String(scannedCode || '').replace(/[\s-]+/g, '').trim();
-      if (!/^\d{8,14}$/.test(digits) || !targetRecord) return;
-      const key = isOwned
-        ? (targetRecord.catNo || targetRecord.id || '')
-        : (targetRecord.regCatNo || targetRecord.id || '');
-      if (key) learnedBarcodeTargets.set(digits, key);
-    }
-
-    function buildTextMatchKeySet(primary, secondary) {
-      const keys = new Set();
-      if (!collectionMod || typeof collectionMod.normalizeTextKey !== 'function') return keys;
-      const strip = typeof collectionMod.stripTrailingParens === 'function'
-        ? collectionMod.stripTrailingParens
-        : function (s) { return String(s || ''); };
-      [primary, secondary].forEach(function (raw) {
-        if (!raw) return;
-        [String(raw), strip(raw)].forEach(function (variant) {
-          const norm = collectionMod.normalizeTextKey(variant);
-          if (norm && norm.length >= 2) keys.add(norm);
-        });
-      });
-      return keys;
-    }
-
-    function matchRecordByArtistAndTitle(candArtistKeys, candTitleKeys, record) {
-      if (!record || candArtistKeys.size === 0 || candTitleKeys.size === 0) return false;
-      const itemArtists = buildTextMatchKeySet(record.artist, record.artistJa);
-      let artistHit = false;
-      itemArtists.forEach(function (k) { if (candArtistKeys.has(k)) artistHit = true; });
-      if (!artistHit) return false;
-      const itemTitles = buildTextMatchKeySet(record.title, record.titleJa);
-      let titleHit = false;
-      itemTitles.forEach(function (k) { if (candTitleKeys.has(k)) titleHit = true; });
-      return titleHit;
-    }
-
-    function lookupCodeLocally(rawCode, skipLearnedLookup) {
-      const cleanRaw = String(rawCode || '').trim();
-      if (!cleanRaw) return { status: 'unknown', code: '' };
-
-      const digitsOnly = cleanRaw.replace(/[\s-]+/g, '').trim();
-      const isBarcode = /^\d{8,14}$/.test(digitsOnly);
-      const normCat = collectionMod
-        ? collectionMod.normalizeCatNo(cleanRaw)
-        : cleanRaw.toUpperCase().replace(/[～〜]/g, '~');
-
-      for (let i = 0; i < ownedReleases.length; i++) {
-        const owned = ownedReleases[i];
-        if (!owned) continue;
-        if (isBarcode && owned.barcode && owned.barcode.replace(/[\s-]+/g, '') === digitsOnly) {
-          return { status: 'owned', owned: owned };
-        }
-        if (owned.id === cleanRaw || codeListMatchesTarget(extractRecordCatCodes(owned), normCat)) {
-          return { status: 'owned', owned: owned };
-        }
-      }
-
-      for (let j = 0; j < ALBUMS.length; j++) {
-        const hunt = ALBUMS[j];
-        if (!hunt) continue;
-        if (isBarcode && hunt.barcode && String(hunt.barcode).replace(/[\s-]+/g, '') === digitsOnly) {
-          return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
-        }
-        if (hunt.id === cleanRaw || codeListMatchesTarget(extractRecordCatCodes(hunt), normCat)) {
-          return { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] };
-        }
-      }
-
-      if (!skipLearnedLookup && isBarcode && learnedBarcodeTargets.has(digitsOnly)) {
-        const learnedTarget = learnedBarcodeTargets.get(digitsOnly);
-        if (learnedTarget && learnedTarget !== cleanRaw) {
-          const aliased = lookupCodeLocally(learnedTarget, true);
-          if (aliased.status === 'owned' || aliased.status === 'hunt') {
-            return Object.assign({}, aliased, { matchedVia: learnedTarget });
-          }
-        }
-      }
-
-      return { status: 'unknown', code: cleanRaw };
-    }
-
-    function lookupCandidateLocally(cand, scannedCode) {
-      if (!cand || typeof cand !== 'object') {
-        return { status: 'unknown', code: String(scannedCode || '') };
-      }
-
-      const probes = [];
-      if (cand.catNo) probes.push(cand.catNo);
-      if (Array.isArray(cand.catNos)) {
-        cand.catNos.forEach(function (c) {
-          if (c && probes.indexOf(c) === -1) probes.push(c);
-        });
-      }
-      if (cand.barcode && probes.indexOf(cand.barcode) === -1) probes.push(cand.barcode);
-
-      for (let i = 0; i < probes.length; i++) {
-        const hit = lookupCodeLocally(probes[i]);
-        if (hit.status === 'owned' || hit.status === 'hunt') {
-          recordLearnedBarcode(scannedCode, hit.owned || hit.hunt, hit.status === 'owned');
-          return Object.assign({}, hit, { matchedVia: probes[i] });
-        }
-      }
-
-      const mbid = String(cand.mbid || '').trim().toLowerCase();
-      if (mbid) {
-        const ownedMbid = ownedReleases.find(function (r) { return r && String(r.mbid || '').trim().toLowerCase() === mbid; });
-        if (ownedMbid) {
-          recordLearnedBarcode(scannedCode, ownedMbid, true);
-          return { status: 'owned', owned: ownedMbid, matchedVia: 'MusicBrainz ID' };
-        }
-        const huntMbid = ALBUMS.find(function (h) { return h && String(h.mbid || '').trim().toLowerCase() === mbid; });
-        if (huntMbid) {
-          recordLearnedBarcode(scannedCode, huntMbid, false);
-          return { status: 'hunt', hunt: huntMbid, acquired: !!state.acquiredMap[huntMbid.id], matchedVia: 'MusicBrainz ID' };
-        }
-      }
-
-      const candArtists = buildTextMatchKeySet(cand.artist, cand.artistJa);
-      const candTitles = buildTextMatchKeySet(cand.title, cand.titleJa);
-      if (candArtists.size > 0 && candTitles.size > 0) {
-        for (let i = 0; i < ownedReleases.length; i++) {
-          if (matchRecordByArtistAndTitle(candArtists, candTitles, ownedReleases[i])) {
-            recordLearnedBarcode(scannedCode, ownedReleases[i], true);
-            return { status: 'owned', owned: ownedReleases[i], matchedVia: 'Artist & Title' };
-          }
-        }
-        for (let j = 0; j < ALBUMS.length; j++) {
-          if (matchRecordByArtistAndTitle(candArtists, candTitles, ALBUMS[j])) {
-            recordLearnedBarcode(scannedCode, ALBUMS[j], false);
-            return { status: 'hunt', hunt: ALBUMS[j], acquired: !!state.acquiredMap[ALBUMS[j].id], matchedVia: 'Artist & Title' };
-          }
-        }
-      }
-
-      return { status: 'unknown', code: String(scannedCode || cand.barcode || cand.catNo || '') };
-    }
-
-    async function commitScannedBatch(draftEntries) {
-      if (!collectionMod || !db || typeof db.putOwnedReleasesBatch !== 'function') {
-        return { ok: false, count: 0 };
-      }
-      const list = Array.isArray(draftEntries) ? draftEntries : [];
-      if (list.length === 0) return { ok: false, count: 0 };
-
-      const usedIds = new Set(ownedAllReleases.map(function (r) { return r && r.id; }).filter(Boolean));
-      const nowMs = Date.now();
-      const toCreate = [];
-
-      for (let i = 0; i < list.length; i++) {
-        const entry = list[i] || {};
-        const d = entry.draft || entry;
-        const catNo = String(d.catNo || 'SCAN-' + (i + 1)).trim() || ('SCAN-' + (i + 1));
-        const newId = collectionMod.generateReleaseId(catNo, usedIds);
-        usedIds.add(newId);
-        toCreate.push(collectionMod.createOwnedRelease({
-          id: newId,
-          artist: String(d.artist || 'Unknown Artist').trim() || 'Unknown Artist',
-          artistJa: d.artistJa || '',
-          title: String(d.title || catNo).trim() || catNo,
-          titleJa: d.titleJa || '',
-          category: String(d.category || 'Uncategorized').trim() || 'Uncategorized',
-          catNo: catNo,
-          editionLabel: d.editionLabel || '',
-          barcode: d.barcode || '',
-          mbid: d.mbid || '',
-          tracks: Array.isArray(d.tracks) && d.tracks.length > 0 ? d.tracks : undefined,
-          trackSource: d.trackSource || undefined,
-          purchasePrice: d.purchasePrice || '',
-          purchaseShop: d.purchaseShop || '',
-          purchaseDate: d.purchaseDate || '',
-          notes: d.notes || '',
-          createdAt: nowMs + i,
-          clientUpdatedAt: nowMs + i,
-          deletedAt: null,
-          dirty: 1
-        }, nowMs + i));
-      }
-
-      const saved = await db.putOwnedReleasesBatch(toCreate);
-      const resolvedList = saved || toCreate;
-      for (let j = 0; j < resolvedList.length; j++) {
-        await upsertLocalOwnedState(resolvedList[j]);
-      }
-      renderCategoryPills();
-      renderAll();
-      scheduleCollectionSync();
-      showToast('Added ' + resolvedList.length + (resolvedList.length === 1 ? ' release' : ' releases') + ' to Owned Collection');
-      return { ok: true, count: resolvedList.length, records: resolvedList };
-    }
-
     function getSelectedCacheVariantUrl(entry) {
       if (!entry || !Array.isArray(entry.variants) || entry.variants.length === 0) return '';
       const idx = Math.max(0, Math.min(entry.selectedIndex || 0, entry.variants.length - 1));
       return (entry.variants[idx] && entry.variants[idx].url) || '';
     }
 
-    function recordsMatchByMeta(a, b) {
-      if (!a || !b) return false;
-      const normCatFn = collectionMod && typeof collectionMod.normalizeCatNo === 'function'
-        ? collectionMod.normalizeCatNo
-        : function (s) { return String(s || '').trim().replace(/[～〜]/g, '~').toUpperCase(); };
-      const mbidA = String(a.mbid || '').trim().toLowerCase();
-      const mbidB = String(b.mbid || '').trim().toLowerCase();
-      if (mbidA && mbidB && mbidA === mbidB) return true;
-      const bcA = String(a.barcode || '').replace(/[\s-]+/g, '').trim();
-      const bcB = String(b.barcode || '').replace(/[\s-]+/g, '').trim();
-      if (bcA && bcB && bcA === bcB) return true;
-      const catA = normCatFn(a.catNo || a.regCatNo);
-      const catB = normCatFn(b.catNo || b.regCatNo);
-      return Boolean(catA && catB && catA === catB);
-    }
+    let scannerBridge = null;
 
-    function getLocalCoverUrl(targetMode, itemId) {
-      if (!itemId) return '';
-      const primaryCache = targetMode === 'owned' ? collectionCoverCache : state.coverCache;
-      const primaryUrl = getSelectedCacheVariantUrl(primaryCache && primaryCache[itemId]);
-      if (primaryUrl) return primaryUrl;
-
-      if (targetMode === 'owned') {
-        const owned = findOwnedById(itemId);
-        if (!owned) return '';
-        if (owned.selectedVariant && owned.selectedVariant.url) {
-          return String(owned.selectedVariant.url);
-        }
-        const customUrl = getSelectedCacheVariantUrl(owned.customCovers);
-        if (customUrl) return customUrl;
-        const huntHit = ALBUMS.find(function (h) {
-          return h && state.coverCache[h.id] && recordsMatchByMeta(owned, h);
-        });
-        if (huntHit) {
-          collectionCoverCache[itemId] = {
-            variants: state.coverCache[huntHit.id].variants.map(function (v) { return Object.assign({}, v); }),
-            selectedIndex: state.coverCache[huntHit.id].selectedIndex || 0
+    function createScannerBridgeHost() {
+      return {
+        getAlbums: function () { return ALBUMS; },
+        getOwnedReleases: function () { return ownedReleases; },
+        getOwnedAllReleases: function () { return ownedAllReleases; },
+        getOwnedDisplayItems: function () { return ownedDisplayItems; },
+        getState: function () { return state; },
+        getCollectionCoverCache: function () { return collectionCoverCache; },
+        getAppMode: function () { return appMode; },
+        isCollectionMode: isCollectionMode,
+        setAppMode: setAppMode,
+        findOwnedById: findOwnedById,
+        toggleAcquired: toggleAcquired,
+        getEffectiveTracksInfo: getEffectiveTracksInfo,
+        resolveCoverForAlbum: resolveCoverForAlbum,
+        upsertLocalOwnedState: upsertLocalOwnedState,
+        readHuntAdditions: readHuntAdditions,
+        saveHuntAdditions: saveHuntAdditions,
+        ensureCategoryPresent: ensureCategoryPresent,
+        renderCategoryPills: renderCategoryPills,
+        renderAll: renderAll,
+        scheduleCloudPush: scheduleCloudPush,
+        scheduleCollectionSync: scheduleCollectionSync,
+        getActiveWritableGoogleSheetUrl: getActiveWritableGoogleSheetUrl,
+        getSyncContext: function () { return { sync: sync, syncSession: syncSession, syncApiUrl: syncApiUrl }; },
+        getModules: function () { return { collectionMod: collectionMod, trackResolver: trackResolver, db: db, storage: storage }; },
+        getConfig: function () { return ((window.DiskCrate || window.CDHunt || {}).config) || {}; },
+        getLocation: function () {
+          return {
+            search: window.location && window.location.search,
+            href: window.location && window.location.href
           };
-          return getSelectedCacheVariantUrl(collectionCoverCache[itemId]);
+        },
+        getSelectedCacheVariantUrl: getSelectedCacheVariantUrl,
+        showToast: showToast,
+        openReleaseFormModal: openReleaseFormModal,
+        jumpToItem: function (targetMode, targetId) {
+          if (targetMode === 'owned') {
+            if (!isCollectionMode()) setAppMode('collection');
+            collectionCategory = 'All';
+            collectionQuickFilter = 'all';
+          } else {
+            if (isCollectionMode()) setAppMode('hunt');
+            state.category = 'All';
+            state.huntingOnly = false;
+          }
+          state.search = '';
+          const si = document.getElementById('searchInput');
+          if (si) si.value = '';
+          pageByMode.hunt = 1;
+          pageByMode.collection = 1;
+          renderCategoryPills();
+          renderAll();
+          const visible = getFilteredAlbums();
+          const idx = visible.findIndex(function (x) { return x && x.id === targetId; });
+          openLightbox(idx >= 0 ? idx : 0);
         }
-        return '';
-      }
-
-      const hunt = ALBUMS.find(function (h) { return h && h.id === itemId; });
-      if (!hunt) return '';
-      const ownedHit = ownedReleases.find(function (o) {
-        return o && collectionCoverCache[o.id] && recordsMatchByMeta(hunt, o);
-      });
-      return ownedHit ? getSelectedCacheVariantUrl(collectionCoverCache[ownedHit.id]) : '';
-    }
-
-    function seedOwnedCoverFromScanner(owned, huntId, cand) {
-      if (!owned || !owned.id) return;
-      if (huntId && state.coverCache[huntId] && Array.isArray(state.coverCache[huntId].variants) && state.coverCache[huntId].variants.length > 0) {
-        collectionCoverCache[owned.id] = {
-          variants: state.coverCache[huntId].variants.map(function (v) { return Object.assign({}, v); }),
-          selectedIndex: state.coverCache[huntId].selectedIndex || 0
-        };
-        return;
-      }
-      if (cand && cand.coverUrl) {
-        collectionCoverCache[owned.id] = {
-          variants: [{ url: String(cand.coverUrl), label: 'Online Cover', catNo: owned.catNo || '', source: 'itunes', isRegular: true }],
-          selectedIndex: 0
-        };
-      }
-    }
-
-    async function resolveCoverForScanner(targetMode, itemId) {
-      const cached = getLocalCoverUrl(targetMode, itemId);
-      if (cached) return cached;
-      let item = null;
-      if (targetMode === 'owned') {
-        item = ownedDisplayItems.find(function (r) { return r && r.id === itemId; }) || null;
-        if (!item && collectionMod) {
-          const ownedRaw = findOwnedById(itemId);
-          if (ownedRaw) item = collectionMod.ownedToDisplayItem(ownedRaw);
-        }
-      } else if (targetMode === 'hunt') {
-        item = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
-      }
-      if (!item) return '';
-      const variants = await resolveCoverForAlbum(item, targetMode);
-      return (variants && variants[0] && variants[0].url) || getLocalCoverUrl(targetMode, itemId) || '';
-    }
-
-    function buildDraftFromScanCandidate(cand, fallbackCode) {
-      const c = cand || {};
-      const clean = String(fallbackCode || '').trim();
-      const digits = clean.replace(/[\s-]+/g, '').trim();
-      const isBc = /^\d{8,14}$/.test(digits);
-      return {
-        artist: c.artist || '',
-        artistJa: c.artistJa || '',
-        title: c.title || '',
-        titleJa: c.titleJa || '',
-        category: c.category || '',
-        catNo: c.catNo || (isBc ? '' : clean.toUpperCase()),
-        editionLabel: c.editionLabel || '',
-        barcode: c.barcode || (isBc ? digits : ''),
-        mbid: c.mbid || '',
-        tracks: Array.isArray(c.tracks) && c.tracks.length > 0 ? c.tracks : undefined,
-        trackSource: c.trackSource || undefined
       };
-    }
-
-    async function quickAddReleaseFromScanner(cand, fallbackCode) {
-      const draft = buildDraftFromScanCandidate(cand, fallbackCode);
-      const res = await commitScannedBatch([{ draft: draft }]);
-      const savedRecord = res && Array.isArray(res.records) ? res.records[0] || null : null;
-      if (savedRecord) {
-        seedOwnedCoverFromScanner(savedRecord, null, cand);
-      }
-      return {
-        ok: !!(res && res.ok),
-        owned: savedRecord
-      };
-    }
-
-    async function foundAndAddHuntItem(huntId, cand, scannedCode) {
-      const hunt = ALBUMS.find(function (a) { return a && a.id === huntId; }) || null;
-      if (!hunt) return { ok: false };
-      if (!state.acquiredMap[hunt.id]) toggleAcquired(hunt.id);
-      const c = cand || {};
-      const digits = String(scannedCode || '').replace(/[\s-]+/g, '').trim();
-      const barcodeVal = c.barcode || hunt.barcode || (/^\d{8,14}$/.test(digits) ? digits : '');
-      const effTracks = getEffectiveTracksInfo(hunt) || {};
-      const candHasTracks = Array.isArray(c.tracks) && c.tracks.length > 0;
-      const effHasTracks = Array.isArray(effTracks.tracks) && effTracks.tracks.length > 0;
-      const draft = {
-        artist: hunt.artist || c.artist || 'Unknown Artist',
-        artistJa: hunt.artistJa || c.artistJa || '',
-        title: hunt.title || c.title || hunt.regCatNo || 'Untitled Release',
-        titleJa: hunt.titleJa || c.titleJa || '',
-        category: hunt.category || 'Uncategorized',
-        catNo: hunt.regCatNo || c.catNo || '',
-        editionLabel: c.editionLabel || '',
-        barcode: barcodeVal,
-        mbid: hunt.mbid || c.mbid || '',
-        tracks: candHasTracks ? c.tracks : (effHasTracks ? effTracks.tracks : undefined),
-        trackSource: candHasTracks ? c.trackSource : effTracks.trackSource
-      };
-      const res = await commitScannedBatch([{ draft: draft }]);
-      const savedRecord = res && Array.isArray(res.records) ? res.records[0] || null : null;
-      if (savedRecord) {
-        seedOwnedCoverFromScanner(savedRecord, hunt.id, c);
-      }
-      return {
-        ok: !!(res && res.ok),
-        hunt: hunt,
-        owned: savedRecord
-      };
-    }
-
-    async function addScannedItemToHunt(cand, fallbackCode) {
-      const c = cand || {};
-      const clean = String(fallbackCode || c.barcode || c.catNo || '').trim();
-      const digits = clean.replace(/[\s-]+/g, '').trim();
-      const isBc = /^\d{8,14}$/.test(digits);
-      const existing = cand ? lookupCandidateLocally(c, clean) : lookupCodeLocally(clean);
-      if (existing && existing.status === 'hunt' && existing.hunt) {
-        return { ok: true, alreadyExists: true, hunt: existing.hunt, sheetAppended: false };
-      }
-
-      const regCatNo = String(c.catNo || (isBc ? '' : clean.toUpperCase()) || digits || 'SCAN-HUNT').trim().toUpperCase();
-      const barcodeVal = String(c.barcode || (isBc ? digits : '')).trim();
-      const slugBase = (regCatNo || barcodeVal || 'item').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'item';
-      const usedIds = new Set(ALBUMS.map(function (a) { return a && a.id; }).filter(Boolean));
-      let newId = 'hunt-scan-' + slugBase;
-      let suffix = 2;
-      while (usedIds.has(newId)) {
-        newId = 'hunt-scan-' + slugBase + '-' + suffix;
-        suffix++;
-      }
-
-      const categoryName = String(c.category || 'Scanned Hunt').trim() || 'Scanned Hunt';
-      const newHuntItem = {
-        id: newId,
-        category: categoryName,
-        artist: String(c.artist || 'Scanned Artist').trim(),
-        artistJa: String(c.artistJa || '').trim(),
-        title: String(c.title || (barcodeVal ? 'Barcode ' + barcodeVal : regCatNo)).trim(),
-        titleJa: String(c.titleJa || '').trim(),
-        regCatNo: regCatNo,
-        catalog: c.editionLabel && c.catNo ? (c.catNo + ' (' + c.editionLabel + ')') : regCatNo,
-        barcode: barcodeVal,
-        mbid: String(c.mbid || '').trim(),
-        kana: '—',
-        filing: 'Scanned' + (barcodeVal ? ' · Barcode ' + barcodeVal : ''),
-        price: '—',
-        priority: 'Medium',
-        addedAt: Date.now()
-      };
-      if (Array.isArray(c.tracks) && c.tracks.length > 0) {
-        newHuntItem.tracks = c.tracks;
-        newHuntItem.trackSource = c.trackSource || 'musicbrainz';
-      }
-
-      ALBUMS.push(newHuntItem);
-      const additions = readHuntAdditions();
-      additions.push(newHuntItem);
-      saveHuntAdditions(additions);
-      ensureCategoryPresent(categoryName);
-      renderCategoryPills();
-      renderAll();
-      scheduleCloudPush();
-
-      let sheetAppended = false;
-      const sheetUrl = getActiveWritableGoogleSheetUrl();
-      if (sheetUrl && syncSession && syncApiUrl && sync && typeof sync.appendHuntItemToGoogleSheet === 'function') {
-        const sheetRes = await sync.appendHuntItemToGoogleSheet(syncApiUrl, syncSession.token, sheetUrl, newHuntItem);
-        sheetAppended = Boolean(sheetRes && sheetRes.ok && sheetRes.appendedRows > 0);
-      }
-
-      showToast(sheetAppended ? 'Added to Hunt List & Google Sheet' : 'Added to Hunt List');
-      return {
-        ok: true,
-        alreadyExists: false,
-        hunt: newHuntItem,
-        sheetAppended: sheetAppended
-      };
-    }
-
-    function collectVariantEntriesForRecord(scope, itemId, meta, variantList) {
-      const seen = new Set();
-      const out = [];
-      (variantList || []).forEach(function (v) {
-        const url = v && v.url ? String(v.url).trim() : '';
-        if (!url || seen.has(url)) return;
-        seen.add(url);
-        out.push({
-          entryKey: scope + ':' + itemId + '|' + url,
-          scope: scope,
-          itemId: itemId,
-          title: meta.title || '',
-          artist: meta.artist || '',
-          catNo: meta.catNo || meta.regCatNo || '',
-          variantLabel: (v && v.label) || 'Jacket',
-          coverUrl: url
-        });
-      });
-      return out;
-    }
-
-    function getIndexableCovers() {
-      const covers = [];
-      const missingReleases = [];
-      ALBUMS.forEach(function (item) {
-        if (!item || !item.id) return;
-        const entry = state.coverCache[item.id];
-        const vars = entry && Array.isArray(entry.variants) ? entry.variants : [];
-        const itemEntries = collectVariantEntriesForRecord('hunt', item.id, item, vars);
-        if (itemEntries.length > 0) itemEntries.forEach(function (e) { covers.push(e); });
-        else missingReleases.push({ scope: 'hunt', itemId: item.id });
-      });
-      ownedReleases.forEach(function (owned) {
-        if (!owned || !owned.id) return;
-        const cacheEntry = collectionCoverCache[owned.id];
-        const combined = []
-          .concat(cacheEntry && Array.isArray(cacheEntry.variants) ? cacheEntry.variants : [])
-          .concat(owned.customCovers && Array.isArray(owned.customCovers.variants) ? owned.customCovers.variants : [])
-          .concat(owned.selectedVariant && owned.selectedVariant.url ? [owned.selectedVariant] : []);
-        const itemEntries = collectVariantEntriesForRecord('owned', owned.id, owned, combined);
-        if (itemEntries.length > 0) itemEntries.forEach(function (e) { covers.push(e); });
-        else missingReleases.push({ scope: 'owned', itemId: owned.id });
-      });
-      return {
-        totalReleases: ALBUMS.length + ownedReleases.length,
-        covers: covers,
-        missingReleases: missingReleases
-      };
-    }
-
-    async function resolveCoverForIndex(scope, itemId) {
-      await resolveCoverForScanner(scope, itemId);
-      const snapshot = getIndexableCovers();
-      return snapshot.covers.filter(function (c) {
-        return c.scope === scope && c.itemId === itemId;
-      });
     }
 
     async function openScannerModal(extraOpts) {
       try {
         const runtime = await loadScannerRuntime();
-        const ns = window.DiskCrate || window.CDHunt || {};
-        await runtime.scannerUI.open(Object.assign({
-          scannerManager: runtime.scannerManager,
-          scannerDecoders: runtime.scannerDecoders,
-          appMode: appMode,
-          config: ns.config || {},
-          locationSearch: window.location && window.location.search,
-          locationHref: window.location && window.location.href,
-          storage: storage,
-          db: db,
-          showToast: showToast,
-          getLocalCoverUrl: getLocalCoverUrl,
-          resolveLocalCover: resolveCoverForScanner,
-          getIndexableCovers: getIndexableCovers,
-          resolveCoverForIndex: resolveCoverForIndex,
-          lookupCodeLocally: lookupCodeLocally,
-          lookupCandidateLocally: lookupCandidateLocally,
-          lookupReleaseOnline: async function (code, lookupOpts) {
-            if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
-            return trackResolver.lookupReleaseCandidates(code, Object.assign({ maxCandidates: 3 }, lookupOpts || {}));
-          },
-          lookupExternalRelease: async function (parsedRef) {
-            if (!trackResolver || typeof trackResolver.lookupExternalReleaseReference !== 'function') return [];
-            return trackResolver.lookupExternalReleaseReference(parsedRef, { maxCandidates: 3 });
-          },
-          openAddReleaseWithCover: function (cand, fallbackCode, capturedCoverDataUrl) {
-            const draft = buildDraftFromScanCandidate(cand, fallbackCode);
-            if (capturedCoverDataUrl) draft.capturedCoverDataUrl = capturedCoverDataUrl;
-            if (!isCollectionMode()) setAppMode('collection');
-            openReleaseFormModal(draft, 'Add Scanned Release');
-          },
-          lookupLocalItemById: function (scope, itemId) {
-            if (scope === 'owned') {
-              const owned = findOwnedById(itemId);
-              return owned ? { status: 'owned', owned: owned } : { status: 'unknown' };
-            }
-            const hunt = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
-            return hunt ? { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] } : { status: 'unknown' };
-          },
-          onMarkHuntAcquired: function (huntId) {
-            if (!huntId) return false;
-            if (!state.acquiredMap[huntId]) toggleAcquired(huntId);
-            showToast('Marked acquired on Hunt list');
-            return true;
-          },
-          onJumpToItem: function (targetMode, targetId) {
-            if (targetMode === 'owned') {
-              if (!isCollectionMode()) setAppMode('collection');
-              collectionCategory = 'All';
-              collectionQuickFilter = 'all';
-            } else {
-              if (isCollectionMode()) setAppMode('hunt');
-              state.category = 'All';
-              state.huntingOnly = false;
-            }
-            state.search = '';
-            const si = document.getElementById('searchInput');
-            if (si) si.value = '';
-            pageByMode.hunt = 1;
-            pageByMode.collection = 1;
-            renderCategoryPills();
-            renderAll();
-            const visible = getFilteredAlbums();
-            const idx = visible.findIndex(function (x) { return x && x.id === targetId; });
-            openLightbox(idx >= 0 ? idx : 0);
-          },
-          openAddReleaseWithCandidate: function (cand, fallbackCode) {
-            const draft = buildDraftFromScanCandidate(cand, fallbackCode);
-            if (!isCollectionMode()) setAppMode('collection');
-            openReleaseFormModal(draft, 'Add Scanned Release');
-          },
-          openAddReleaseWithCode: function (rawCode) {
-            const draft = buildDraftFromScanCandidate(null, rawCode);
-            if (!isCollectionMode()) setAppMode('collection');
-            openReleaseFormModal(draft, 'Add Scanned Release');
-          },
-          quickAddReleaseFromScanner: quickAddReleaseFromScanner,
-          foundAndAddHuntItem: foundAndAddHuntItem,
-          addScannedItemToHunt: addScannedItemToHunt,
-          commitScannedBatch: commitScannedBatch
-        }, extraOpts || {}));
+        if (!scannerBridge) {
+          scannerBridge = runtime.scannerBridge.createScannerBridge(createScannerBridgeHost());
+        }
+        await runtime.scannerUI.open(scannerBridge.buildOpenOptions(runtime, extraOpts));
       } catch (err) {
         showToast('Unable to open scanner: ' + (err && err.message ? err.message : 'Load error'));
       }

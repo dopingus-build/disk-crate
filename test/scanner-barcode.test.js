@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const {
   dbMod, scannerManagerMod, scannerDecodersMod, scannerWorkerMod,
   DECODERS_PATH, MANAGER_PATH, UI_PATH,
-  makeMockCacheStorage, makeMemoryStorage
+  makeMockCacheStorage, makeMemoryStorage, runScannerUiInSandbox
 } = require('./helpers/scanner-harness.js');
 
 describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset Builder & HUD/Tray UI', () => {
@@ -564,7 +564,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
     uiBox.window = uiBox;
     uiBox.self = uiBox;
     uiBox.globalThis = uiBox;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+    runScannerUiInSandbox(uiBox);
     const ui = uiBox.DiskCrate.scannerUI;
 
     const committedPayloads = [];
@@ -728,7 +728,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         clearInterval: () => {}
       };
       throwAudioBox.window = throwAudioBox; throwAudioBox.self = throwAudioBox; throwAudioBox.globalThis = throwAudioBox;
-      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), throwAudioBox);
+      runScannerUiInSandbox(throwAudioBox);
       const uiOff = throwAudioBox.DiskCrate.scannerUI;
       await uiOff.open({
         appMode: 'collection',
@@ -957,7 +957,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
       clearInterval: () => {}
     };
     noDecBox.window = noDecBox; noDecBox.self = noDecBox; noDecBox.globalThis = noDecBox;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), noDecBox, { filename: UI_PATH });
+    runScannerUiInSandbox(noDecBox);
     const uiNoDec = noDecBox.DiskCrate.scannerUI;
 
     const fakeJsBuf = Buffer.from('self.ZXingWASM={};', 'utf8');
@@ -1042,7 +1042,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
       clearInterval: () => {}
     };
     decBox.window = decBox; decBox.self = decBox; decBox.globalThis = decBox;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), decBox, { filename: UI_PATH });
+    runScannerUiInSandbox(decBox);
     const uiDec = decBox.DiskCrate.scannerUI;
 
     let closeMidDetect = false;
@@ -1236,7 +1236,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         clearInterval: () => {}
       };
       throwingAudioBox.window = throwingAudioBox; throwingAudioBox.self = throwingAudioBox; throwingAudioBox.globalThis = throwingAudioBox;
-      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), throwingAudioBox);
+      runScannerUiInSandbox(throwingAudioBox);
       const uiMin = throwingAudioBox.DiskCrate.scannerUI;
       try {
         let throwFrameMsg = false;
@@ -1312,7 +1312,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         clearInterval: () => {}
       };
       corrBox.window = corrBox; corrBox.self = corrBox; corrBox.globalThis = corrBox;
-      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), corrBox, { filename: UI_PATH });
+      runScannerUiInSandbox(corrBox);
       const uiCorr = corrBox.DiskCrate.scannerUI;
       let acquiredCd10 = false;
       try {
@@ -1402,7 +1402,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         clearInterval: () => {}
       };
       shopBox.window = shopBox; shopBox.self = shopBox; shopBox.globalThis = shopBox;
-      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), shopBox, { filename: UI_PATH });
+      runScannerUiInSandbox(shopBox);
       const uiShop = shopBox.DiskCrate.scannerUI;
 
       class HintWorker {
@@ -1638,7 +1638,7 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
           document: { visibilityState: 'visible', body: { appendChild() {} }, createElement: (t) => mkEl(t), getElementById: (id) => noDecShopEls.get(id) || null, addEventListener() {} }
         });
         noDecShopBox.window = noDecShopBox; noDecShopBox.self = noDecShopBox; noDecShopBox.globalThis = noDecShopBox;
-        vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), noDecShopBox, { filename: UI_PATH });
+        runScannerUiInSandbox(noDecShopBox);
         const uiShopNoDec = noDecShopBox.DiskCrate.scannerUI;
         try {
           let foundNoIdxCalls = 0;

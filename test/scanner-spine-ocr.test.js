@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const {
   dbMod, scannerManagerMod, scannerDecodersMod, scannerWorkerMod,
   DECODERS_PATH, MANAGER_PATH, UI_PATH,
-  makeMockCacheStorage, makeMemoryStorage
+  makeMockCacheStorage, makeMemoryStorage, runScannerUiInSandbox
 } = require('./helpers/scanner-harness.js');
 
 describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder, ONNX Worker & Viewfinder UI)', () => {
@@ -498,7 +498,7 @@ describe('Stage 3b Tier 2 Spine Catalog OCR (Decoders, DependsOn, Asset Builder,
         }
       };
       uiBox.window = uiBox; uiBox.self = uiBox; uiBox.globalThis = uiBox;
-      vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+      runScannerUiInSandbox(uiBox);
       const ui = uiBox.DiskCrate.scannerUI;
 
       let nextOcrBoxes = [];

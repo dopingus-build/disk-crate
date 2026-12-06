@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const {
   dbMod, scannerManagerMod, scannerDecodersMod, scannerWorkerMod,
   DECODERS_PATH, MANAGER_PATH, UI_PATH,
-  makeMockCacheStorage, makeMemoryStorage
+  makeMockCacheStorage, makeMemoryStorage, runScannerUiInSandbox
 } = require('./helpers/scanner-harness.js');
 
 describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', () => {
@@ -303,7 +303,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     vm.createContext(context);
 
     vm.runInContext(fs.readFileSync(MANAGER_PATH, 'utf8'), context, { filename: MANAGER_PATH });
-    vm.runInContext(fs.readFileSync(UI_PATH, 'utf8'), context, { filename: UI_PATH });
+    runScannerUiInSandbox(context);
 
     assert.equal(context.DiskCrate, context.CDHunt);
     assert.ok(context.DiskCrate.scannerManager);
@@ -883,7 +883,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     uiCtx.window = uiCtx;
     uiCtx.self = uiCtx;
     uiCtx.globalThis = uiCtx;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiCtx, { filename: UI_PATH });
+    runScannerUiInSandbox(uiCtx);
     const uiMod = uiCtx.DiskCrate.scannerUI;
     assert.equal(uiMod.isOpen(), false);
     assert.equal(uiMod.getActiveWorker(), null);
@@ -1255,7 +1255,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
         formatBytes: scannerManagerMod.formatBytes
       }
     };
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), sweepCtx, { filename: UI_PATH });
+    runScannerUiInSandbox(sweepCtx);
     const uiSweep = sweepCtx.DiskCrate.scannerUI;
 
     let dlAllOk = false;
@@ -1551,7 +1551,6 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     assert.equal((await optStorageMgr.downloadAllAvailablePacks(manifest)).ok, true);
 
     // scanner-ui.js: downloadAllAvailablePacks { ok: false } w/o .error, capsText, missing manager, no reqPack, torch toggle, empty escHtml, closest(null)
-    const uiCode = fs.readFileSync(UI_PATH, 'utf8');
     const elements = new Map();
     function makeEl(id) {
       const classes = new Set();
@@ -1608,7 +1607,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     emptyMgrBox.window = emptyMgrBox;
     emptyMgrBox.self = emptyMgrBox;
     emptyMgrBox.globalThis = emptyMgrBox;
-    vm.runInNewContext(uiCode, emptyMgrBox, { filename: UI_PATH });
+    runScannerUiInSandbox(emptyMgrBox);
     const uiNoMgr = emptyMgrBox.DiskCrate.scannerUI;
     await assert.rejects(() => uiNoMgr.open(), /scanner-manager\.js must load/);
 
@@ -1627,7 +1626,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     uiSandbox.window = uiSandbox;
     uiSandbox.self = uiSandbox;
     uiSandbox.globalThis = uiSandbox;
-    vm.runInNewContext(uiCode, uiSandbox, { filename: UI_PATH });
+    runScannerUiInSandbox(uiSandbox);
     const ui = uiSandbox.DiskCrate.scannerUI;
     try {
       await ui.open({
@@ -1815,7 +1814,6 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     assert.equal(typeof uiCommon.open, 'function');
 
     let capturedTick = null;
-    const uiCode = fs.readFileSync(UI_PATH, 'utf8');
     const els = new Map();
     function mkEl(id) {
       const classes = new Set();
@@ -1868,7 +1866,7 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
     box.window = box;
     box.self = box;
     box.globalThis = box;
-    vm.runInNewContext(uiCode, box, { filename: UI_PATH });
+    runScannerUiInSandbox(box);
     const ui2 = box.DiskCrate.scannerUI;
     try {
       await ui2.open({

@@ -98,7 +98,7 @@ describe('PWA manifest, icons, HTML meta tags, and Pages staging', () => {
     assert.ok(html.includes('<meta id="themeColorMeta" name="theme-color" content="#11100f" />'));
     assert.ok(html.includes('<link rel="manifest" href="./manifest.webmanifest" />'));
     assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />'));
-    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-ui.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerScanner), false);
     }
 

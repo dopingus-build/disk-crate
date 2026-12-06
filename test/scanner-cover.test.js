@@ -11,7 +11,7 @@ const vm = require('node:vm');
 const {
   dbMod, scannerManagerMod, scannerDecodersMod, scannerWorkerMod,
   DECODERS_PATH, MANAGER_PATH, UI_PATH,
-  makeMockCacheStorage, makeMemoryStorage
+  makeMockCacheStorage, makeMemoryStorage, runScannerUiInSandbox
 } = require('./helpers/scanner-harness.js');
 
 describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fallback & Cover Pack Build', () => {
@@ -535,7 +535,7 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
       }
     };
     uiBox.window = uiBox; uiBox.self = uiBox; uiBox.globalThis = uiBox;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+    runScannerUiInSandbox(uiBox);
     const ui = uiBox.DiskCrate.scannerUI;
 
     let activeEmbedMode = 'high';
@@ -1117,7 +1117,7 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
       }
     };
     uiBox.window = uiBox; uiBox.self = uiBox; uiBox.globalThis = uiBox;
-    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+    runScannerUiInSandbox(uiBox);
 
     class MockDraftWorker {
       postMessage(m) {

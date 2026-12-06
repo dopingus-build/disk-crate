@@ -8,19 +8,11 @@
 (function (root) {
   'use strict';
 
-  function escHtml(s) {
-    return String(s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
   function createScannerUI(initOpts) {
     const baseOpts = initOpts || {};
     let modalCreated = false;
     let isOpen = false;
-    let currentContext = {};
+    let currentContext = Object.assign({}, baseOpts);
     let activeManager = null;
     let activeManifest = null;
     let activeWorker = null;
@@ -51,14 +43,6 @@
     let workerCoverReady = false;
     let workerCoverPromise = null;
     let coverOptInPending = false;
-    let lastCoverCapturedDataUrl = '';
-    let lastCoverCapturedRgba = null;
-    let lastCoverMatchResult = null;
-    let coverIndexEntries = [];
-    let coverSyncInFlight = false;
-    const COVER_MODEL_VERSION = 'mobileclip-s0-fp16';
-    const COVER_LENS_DRAFT_KEY = 'disk_crate_cover_lens_draft_v1';
-    const COVER_LENS_DRAFT_TTL_MS = 30 * 60 * 1000;
     const ZOOM_STORAGE_BARCODE = 'disk_crate_scanner_zoom_barcode';
     const ZOOM_STORAGE_SPINE = 'disk_crate_scanner_zoom_spine';
     const ZOOM_STORAGE_COVER = 'disk_crate_scanner_zoom_cover';
@@ -75,96 +59,39 @@
     const pendingEmbedResolvers = new Map();
     let embedRequestSeq = 0;
     let spineConsensus = null;
-    let batchMode = false;
     let soundEnabled = false;
     let scanCooldown = null;
-    let batchQueue = null;
-    let lastHudCode = '';
-    let lastHudLookupToken = 0;
-    let lastHudLookupState = 'idle';
-    let lastResolvedCandidates = [];
-    let lastHudMatchSnapshot = null;
     let reticleFlashTimer = null;
-    let batchDefaultsOpen = false;
     let cameraPausedReason = '';
     let coverViewfinderCollapsed = false;
     let scanPaused = false;
     let manualInputFocused = false;
     let lastPillCode = '';
-    const onlineLookupCache = new Map();
 
     function getEl(id) {
       return typeof document !== 'undefined' ? document.getElementById(id) : null;
     }
 
-    function getSessionStorageSafe() {
-      if (currentContext.sessionStorageImpl) return currentContext.sessionStorageImpl;
-      const g = currentContext.globalObj || root;
-      try {
-        return g && g.sessionStorage ? g.sessionStorage : null;
-      } catch (e) {
-        return null;
+    function resolveSiblingMod(ctxKey, nsKey, cjsPath) {
+      if (currentContext[ctxKey]) return currentContext[ctxKey];
+      const ns = root && (root.DiskCrate || root.CDHunt);
+      if (ns && ns[nsKey]) return ns[nsKey];
+      if (typeof require === 'function') {
+        try { return require(cjsPath); } catch (e) {}
       }
-    }
-
-    function clearCoverLensDraft() {
-      const ss = getSessionStorageSafe();
-      if (!ss || typeof ss.removeItem !== 'function') return;
-      try {
-        ss.removeItem(COVER_LENS_DRAFT_KEY);
-      } catch (e) {}
-    }
-
-    function saveCoverLensDraft(overrideSummary) {
-      const ss = getSessionStorageSafe();
-      if (!ss || typeof ss.setItem !== 'function') return;
-      if (!lastCoverCapturedDataUrl || lastCoverCapturedDataUrl.length > 220000) return;
-      const lensInput = getEl('scannerLensInput');
-      const sumEl = getEl('scannerCoverMatchSummary');
-      const payload = {
-        savedAt: Date.now(),
-        dataUrl: lastCoverCapturedDataUrl,
-        summary: overrideSummary !== undefined ? String(overrideSummary) : (sumEl ? String(sumEl.textContent || '') : ''),
-        lensInput: lensInput ? String(lensInput.value || '') : ''
-      };
-      try {
-        ss.setItem(COVER_LENS_DRAFT_KEY, JSON.stringify(payload));
-      } catch (e) {}
-    }
-
-    function readCoverLensDraft() {
-      const ss = getSessionStorageSafe();
-      if (!ss || typeof ss.getItem !== 'function') return null;
-      try {
-        const raw = ss.getItem(COVER_LENS_DRAFT_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object') return null;
-        if (!parsed.savedAt || (Date.now() - Number(parsed.savedAt)) > COVER_LENS_DRAFT_TTL_MS) {
-          clearCoverLensDraft();
-          return null;
-        }
-        return parsed;
-      } catch (e) {
-        return null;
-      }
+      return null;
     }
 
     function getManagerMod() {
-      return (
-        currentContext.scannerManager ||
-        (root && root.DiskCrate && root.DiskCrate.scannerManager) ||
-        null
-      );
+      return resolveSiblingMod('scannerManager', 'scannerManager', './scanner-manager.js');
     }
 
     function getDecodersMod() {
-      if (currentContext.scannerDecoders) return currentContext.scannerDecoders;
-      if (root && root.DiskCrate && root.DiskCrate.scannerDecoders) return root.DiskCrate.scannerDecoders;
-      if (typeof require === 'function') {
-        try { return require('./scanner-decoders.js'); } catch (e) {}
-      }
-      return null;
+      return resolveSiblingMod('scannerDecoders', 'scannerDecoders', './scanner-decoders.js');
+    }
+
+    function getDomMod() {
+      return resolveSiblingMod('scannerDom', 'scannerDom', './scanner-dom.js');
     }
 
     function normalizeCode(rawCode, normOpts) {
@@ -352,55 +279,18 @@
 
     function renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, luma) {
       if (!spineDebugOpen || scanMode !== 'spine') return;
-      const dbgCanvas = getEl('scannerDebugCanvas');
-      if (dbgCanvas && lastSpineDebugImg) {
-        dbgCanvas.width = lastSpineDebugImg.width;
-        dbgCanvas.height = lastSpineDebugImg.height;
-        const dctx = dbgCanvas.getContext('2d');
-        if (dctx && typeof dctx.putImageData === 'function') {
-          const id = dctx.createImageData(lastSpineDebugImg.width, lastSpineDebugImg.height);
-          id.data.set(lastSpineDebugImg.data);
-          dctx.putImageData(id, 0, 0);
-          dctx.strokeStyle = '#22c55e';
-          dctx.lineWidth = 2;
-          ocrBoxes.forEach(function (b) {
-            dctx.strokeRect(b.box.x, b.box.y, b.box.w, b.box.h);
-          });
-          dctx.font = 'bold 10px monospace';
-          ocrBoxes.forEach(function (b) {
-            const rect = b.box;
-            const lw = Math.max(30, b.text.length * 6 + 6);
-            const ly = rect.y >= 13 ? rect.y - 12 : rect.y + 1;
-            dctx.fillStyle = 'rgba(0,0,0,0.78)';
-            dctx.fillRect(rect.x, ly, lw, 12);
-            dctx.fillStyle = '#4ade80';
-            dctx.fillText(b.text, rect.x + 3, ly + 9);
-          });
-        }
-      }
-      const pre = getEl('scannerDebugText');
-      if (!pre) return;
-      const meta = lastSpineCropMeta || { vw: 0, vh: 0, visW: 0, visH: 0, srcW: 0, srcH: 0, frameW: 0, frameH: 0, angle: 0, zoom: currentZoom, zoomMode: 'dig' };
-      const lines = [
-        'ocr:' + (workerOcrReady ? 'ready' : 'off') + ' orient:' + spineOrientation + ' rot:' + meta.angle + '° zoom:' + meta.zoom + 'x(' + meta.zoomMode + ') luma:' + luma + ' ms:' + dbg.ms,
-        'crop vid:' + meta.vw + 'x' + meta.vh + ' vis:' + meta.visW + 'x' + meta.visH + ' src:' + meta.srcW + 'x' + meta.srcH + ' strip:' + meta.frameW + 'x' + meta.frameH + ' det:' + dbg.detW + 'x' + dbg.detH,
-        'detMax:' + dbg.detMaxProb + ' rawBoxes:' + dbg.rawBoxCount + ' recBoxes:' + dbg.recBoxCount,
-        'OCR: ' + (ocrBoxes.length
-          ? ocrBoxes.map(function (b) {
-              const r = b.box;
-              return '"' + b.text + '"(' + b.score + ')[' + r.x + ',' + r.y + ',' + r.w + 'x' + r.h + ']';
-            }).join(' | ')
-          : 'none'),
-        'Cands: ' + (cands.length
-          ? cands.map(function (c) { return c.code + '[' + c.tier + ' ' + c.score + ' ' + c.stitched + ']'; }).join(', ')
-          : 'none'),
-        'Consensus: ' + (cons && cons.confirmed
-          ? 'Confirmed ' + cons.confirmed.code + ' (' + cons.confirmed.reason + ')'
-          : cons && cons.tentative
-            ? 'Tentative ' + cons.tentative.code + ' (' + cons.tentative.hits + ')'
-            : 'waiting')
-      ];
-      pre.textContent = lines.join('\n');
+      getDomMod().renderSpineDebugPanel(
+        getEl('scannerDebugCanvas'),
+        getEl('scannerDebugText'),
+        {
+          debugImg: lastSpineDebugImg,
+          cropMeta: lastSpineCropMeta,
+          currentZoom: currentZoom,
+          workerOcrReady: workerOcrReady,
+          spineOrientation: spineOrientation
+        },
+        ocrBoxes, cands, cons, dbg, luma
+      );
     }
 
     function setLivePill(state, label) {
@@ -760,7 +650,7 @@
       if (coverBar && coverBar.classList) coverBar.classList.toggle('hidden', scanMode !== 'cover' || collapsedCover);
       const coverRes = getEl('scannerCoverResultsBox');
       if (coverRes && coverRes.classList) {
-        coverRes.classList.toggle('hidden', scanMode !== 'cover' || !lastCoverCapturedDataUrl);
+        coverRes.classList.toggle('hidden', scanMode !== 'cover' || !coverFlow.getCapturedDataUrl());
       }
       updateResumeScanBtn();
       const dbgPanel = getEl('scannerDebugPanel');
@@ -774,9 +664,10 @@
 
     function updateModeToggleButtons() {
       const batchBtn = getEl('scannerBatchToggleBtn');
+      const isBatch = hud.isBatchMode();
       if (batchBtn) {
-        batchBtn.textContent = batchMode ? 'Batch: On' : 'Batch: Off';
-        batchBtn.classList.toggle('btn-active-filter', batchMode);
+        batchBtn.textContent = isBatch ? 'Batch: On' : 'Batch: Off';
+        batchBtn.classList.toggle('btn-active-filter', isBatch);
       }
       const soundBtn = getEl('scannerSoundToggleBtn');
       if (soundBtn) {
@@ -788,92 +679,6 @@
         soundBtn.classList.toggle('btn-active-filter', soundEnabled);
       }
       updateScanModeUi();
-    }
-
-    function renderBatchTray() {
-      const trayEl = getEl('scannerBatchTray');
-      if (!trayEl) return;
-      if (!batchQueue) {
-        trayEl.classList.add('hidden');
-        return;
-      }
-      const entries = batchQueue.getEntries();
-      const summary = batchQueue.getSummary();
-      const shouldShow = entries.length > 0 || (batchMode && activePanel === 'viewfinder');
-      trayEl.classList.toggle('hidden', !shouldShow);
-
-      const defaultsRow = getEl('scannerBatchDefaultsRow');
-      if (defaultsRow && defaultsRow.classList) {
-        defaultsRow.classList.toggle('hidden', !batchDefaultsOpen);
-      }
-      const defaultsBtn = getEl('scannerBatchDefaultsToggleBtn');
-      if (defaultsBtn) {
-        defaultsBtn.textContent = batchDefaultsOpen ? 'Options ▴' : 'Options ▾';
-      }
-
-      const summaryEl = getEl('scannerBatchSummary');
-      if (summaryEl) {
-        const parts = [summary.total + ' queued'];
-        if (summary.ownedWarnings > 0) parts.push(summary.ownedWarnings + ' already owned');
-        if (summary.huntMatches > 0) parts.push(summary.huntMatches + ' on hunt');
-        if (summary.pendingLookups > 0) parts.push(summary.pendingLookups + ' resolving');
-        summaryEl.textContent = parts.join(' · ');
-      }
-
-      const commitBtn = getEl('scannerCommitBatchBtn');
-      if (commitBtn) {
-        commitBtn.disabled = summary.readyToAdd === 0;
-        commitBtn.textContent = 'Add All (' + summary.readyToAdd + ')';
-      }
-
-      const listEl = getEl('scannerBatchList');
-      if (!listEl) return;
-      if (entries.length === 0) {
-        listEl.innerHTML = '<div class="preset-sub">Point camera at a CD barcode to queue releases for batch save.</div>';
-        return;
-      }
-
-      listEl.innerHTML = entries.map(function (entry) {
-        let badgeHtml = '<span class="scanner-stage-badge">Ready</span>';
-        let titleHtml = escHtml(entry.code);
-        let subHtml = escHtml(entry.format || entry.codeType || 'SCAN');
-        let extraHtml = '';
-
-        if (entry.localStatus === 'owned' && entry.ownedItem) {
-          badgeHtml = '<span class="tag-sky tag-owned">Already Owned</span>';
-          titleHtml = escHtml(entry.ownedItem.artist + ' — ' + entry.ownedItem.title);
-          subHtml = escHtml([entry.ownedItem.catNo, entry.code].filter(Boolean).join(' · '));
-          extraHtml =
-            '<label class="scanner-batch-dup-label">' +
-              '<input type="checkbox" data-batch-dup="' + escHtml(entry.key) + '"' + (entry.includeOwnedDuplicate ? ' checked' : '') + ' /> Include duplicate' +
-            '</label>';
-        } else if (entry.localStatus === 'hunt' && entry.huntItem) {
-          badgeHtml = '<span class="tag-sky">On Hunt List</span>';
-          titleHtml = escHtml(entry.huntItem.artist + ' — ' + entry.huntItem.title);
-          subHtml = escHtml([entry.huntItem.regCatNo || entry.huntItem.catalog, entry.code].filter(Boolean).join(' · '));
-        } else if (entry.lookupStatus === 'loading') {
-          badgeHtml = '<span class="scanner-stage-badge scanner-stage-badge--loading"><span class="scanner-spinner-sm" aria-hidden="true"></span>Resolving…</span>';
-        } else if (entry.candidates && entry.candidates.length > 0) {
-          const cand = entry.candidates[entry.selectedCandidateIndex] || entry.candidates[0];
-          const trLen = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
-          badgeHtml = '<span class="tag-sky tag-success">' + escHtml(trLen > 0 ? trLen + ' tracks' : 'Resolved') + '</span>';
-          titleHtml = escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || entry.code));
-          subHtml = escHtml([cand.catNo, cand.editionLabel, entry.code].filter(Boolean).join(' · '));
-        } else {
-          badgeHtml = '<span class="scanner-stage-badge planned">Code Only</span>';
-        }
-
-        return (
-          '<div class="scanner-batch-row" data-batch-key="' + escHtml(entry.key) + '">' +
-            '<div class="scanner-batch-info">' +
-              '<div class="scanner-pack-title">' + badgeHtml + ' <span>' + titleHtml + '</span></div>' +
-              '<div class="preset-sub">' + subHtml + '</div>' +
-              extraHtml +
-            '</div>' +
-            '<button type="button" class="btn" data-batch-remove="' + escHtml(entry.key) + '" aria-label="Remove queued scan">✕</button>' +
-          '</div>'
-        );
-      }).join('');
     }
 
     async function refreshManagerPanel() {
@@ -890,37 +695,7 @@
 
       const listEl = getEl('scannerManagerPacksList');
       if (listEl) {
-        if (!status.packs || status.packs.length === 0) {
-          listEl.innerHTML = '<div class="preset-sub">Unable to load manifest online. Download packs while connected or wipe cache.</div>';
-        } else {
-          listEl.innerHTML = status.packs.map(function (p) {
-            const stateBadge = p.installed
-              ? '<span class="tag-sky tag-success">Verified · ' + escHtml(fmt(p.cachedBytes)) + '</span>'
-              : p.available
-                ? '<span class="scanner-stage-badge">' + escHtml(fmt(p.totalBytes)) + '</span>'
-                : '<span class="scanner-stage-badge planned">Stage ' + escHtml(p.stage) + ' Planned</span>';
-
-            const dlBytes = p.effectiveBytes !== undefined ? p.effectiveBytes : p.totalBytes;
-            const actionBtn = !p.available
-              ? '<button type="button" class="btn" disabled>Coming in ' + escHtml(p.stage) + '</button>'
-              : p.installed
-                ? '<button type="button" class="btn" data-scanner-del="' + escHtml(p.id) + '">Remove</button>'
-                : '<button type="button" class="btn btn-primary" data-scanner-dl="' + escHtml(p.id) + '">Download (' + escHtml(fmt(dlBytes)) + ')</button>';
-
-            return (
-              '<div class="scanner-pack-item" data-pack-id="' + escHtml(p.id) + '">' +
-                '<div class="scanner-pack-info">' +
-                  '<div class="scanner-pack-title">' +
-                    '<span>' + escHtml(p.title) + '</span>' +
-                    stateBadge +
-                  '</div>' +
-                  '<div class="scanner-pack-desc">' + escHtml(p.description) + '</div>' +
-                '</div>' +
-                '<div class="scanner-pack-actions">' + actionBtn + '</div>' +
-              '</div>'
-            );
-          }).join('');
-        }
+        listEl.innerHTML = getDomMod().buildManagerPacksHtml(status.packs, fmt);
       }
 
       const footEl = getEl('scannerCacheFootprint');
@@ -1028,7 +803,7 @@
           } else if (msg.type === 'cover-ready') {
             workerCoverReady = true;
             setHudStatus('MobileCLIP-S0 Cover Matcher Ready (' + (msg.provider || 'wasm') + ')');
-            setCoverStatus(coverIndexEntries.length + ' indexed — tap Scan Cover');
+            coverFlow.updateCoverIndexSummaryText();
             if (pendingCoverResolve) {
               const fnCov = pendingCoverResolve;
               pendingCoverResolve = null;
@@ -1075,7 +850,7 @@
               const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
               let spineAutoPaused = false;
               if (cons && cons.confirmed) {
-                handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
+                hud.handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
                   fromLiveCamera: true,
                   forceCodeType: 'catno',
                   skipBatchEnqueue: true
@@ -1087,7 +862,7 @@
               } else {
                 const pillEl = getEl('scannerCodePill');
                 if (pillEl && pillEl.textContent.indexOf('Reading:') === 0) {
-                  setCodePill(lastHudCode);
+                  setCodePill(hud.getLastHudCode());
                 }
               }
               const unconfirmableRead = cands.length === 0 || (
@@ -1120,7 +895,7 @@
               const matches = Array.isArray(msg.matches) ? msg.matches : [];
               matches.forEach(function (m) {
                 if (m && m.code) {
-                  handleDetectedCode(m.code, m.source || 'zxing-wasm', { fromLiveCamera: true });
+                  hud.handleDetectedCode(m.code, m.source || 'zxing-wasm', { fromLiveCamera: true });
                 }
               });
             }
@@ -1312,7 +1087,7 @@
         lastPillCode = '';
         setCodePill('');
         if (mode !== 'cover') {
-          clearCoverLensDraft();
+          coverFlow.clearCoverLensDraft();
         }
       }
       manualInputFocused = false;
@@ -1339,7 +1114,7 @@
 
       if (mode === 'cover') {
         startFrameSamplingLoop();
-        await loadCoverIndexFromDb();
+        await coverFlow.loadCoverIndexFromDb();
       }
 
       const isCover = mode === 'cover';
@@ -1462,7 +1237,7 @@
 
     async function enterViewfinderSafely() {
       showPanel('viewfinder');
-      renderBatchTray();
+      hud.renderBatchTray();
       try {
         await initScannerWorkerFromCache();
         await startCamera();
@@ -1626,7 +1401,7 @@
               if (!rawVal) continue;
               const norm = normalizeBarcode(rawVal);
               if (norm.valid) {
-                handleDetectedCode(norm.code, 'native-barcode', { fromLiveCamera: true });
+                hud.handleDetectedCode(norm.code, 'native-barcode', { fromLiveCamera: true });
               }
             }
           } catch (detErr) {
@@ -1674,472 +1449,6 @@
       frameInFlight = false;
       if (scanMode === 'cover') return;
       sampleTimer = setInterval(processFrameTick, scanMode === 'spine' ? 450 : 333);
-    }
-
-    function updateCoverIndexSummaryText() {
-      setCoverStatus(coverIndexEntries.length + ' indexed', false);
-    }
-
-    async function loadCoverIndexFromDb() {
-      const db = currentContext.db;
-      if (!db || typeof db.getAllScannerCoverEntries !== 'function') {
-        coverIndexEntries = [];
-        updateCoverIndexSummaryText();
-        return coverIndexEntries;
-      }
-      const all = await db.getAllScannerCoverEntries();
-      coverIndexEntries = (Array.isArray(all) ? all : []).filter(function (e) {
-        return e && e.modelVersion === COVER_MODEL_VERSION && e.vectors && e.vectors.full;
-      });
-      updateCoverIndexSummaryText();
-      return coverIndexEntries;
-    }
-
-    async function rasterizeCoverUrlToRgba(url) {
-      const g = currentContext.globalObj || root;
-      const ImgCtor = g && g.Image;
-      const urlApi = (g && g.URL) || URL;
-      if (!url || typeof ImgCtor !== 'function' || typeof document === 'undefined') return null;
-
-      let objectUrl = '';
-      try {
-        let imgSrc = String(url);
-        if (imgSrc.indexOf('data:') !== 0) {
-          const fetchFn = currentContext.fetchImpl || g.fetch;
-          const res = await fetchFn(imgSrc, { mode: 'cors' });
-          if (!res || !res.ok) return null;
-          const blob = await res.blob();
-          objectUrl = urlApi.createObjectURL(blob);
-          imgSrc = objectUrl;
-        }
-        const loadedImg = await new Promise(function (resolve) {
-          const img = new ImgCtor();
-          img.onload = function () { resolve(img); };
-          img.onerror = function () { resolve(null); };
-          img.src = imgSrc;
-        });
-        if (!loadedImg) return null;
-        const offscreen = document.createElement('canvas');
-        offscreen.width = 256;
-        offscreen.height = 256;
-        const octx = offscreen.getContext('2d', { willReadFrequently: true });
-        octx.fillStyle = '#000000';
-        octx.fillRect(0, 0, 256, 256);
-        octx.drawImage(loadedImg, 0, 0, 256, 256);
-        const imgData = octx.getImageData(0, 0, 256, 256);
-        return { width: 256, height: 256, data: new Uint8ClampedArray(imgData.data) };
-      } catch (e) {
-        return null;
-      } finally {
-        if (objectUrl) urlApi.revokeObjectURL(objectUrl);
-      }
-    }
-
-    async function syncCoverIndex(syncOpts) {
-      if (coverSyncInFlight) return { ok: false, busy: true };
-      const opts = syncOpts || {};
-      const db = currentContext.db;
-      const decMod = getDecodersMod();
-      if (!db || typeof db.putScannerCoverEntry !== 'function' || !decMod || typeof currentContext.getIndexableCovers !== 'function') {
-        setCoverStatus('Cover index database unavailable', true);
-        return { ok: false, indexed: 0, total: 0, failed: 0 };
-      }
-      coverSyncInFlight = true;
-      const syncBtn = getEl('scannerSyncCoverIndexBtn');
-      if (syncBtn) syncBtn.disabled = true;
-      try {
-        if (!workerCoverReady) {
-          await initCoverInWorkerFromCache();
-        }
-        if (!workerCoverReady) {
-          setCoverStatus('Download Front-Cover Matcher first', true);
-          return { ok: false, indexed: 0, total: 0, failed: 0 };
-        }
-
-        let snapshot = currentContext.getIndexableCovers();
-        if (
-          opts.resolveMissing !== false &&
-          isNavigatorOnline() &&
-          typeof currentContext.resolveCoverForIndex === 'function' &&
-          Array.isArray(snapshot.missingReleases) &&
-          snapshot.missingReleases.length > 0
-        ) {
-          for (let m = 0; m < snapshot.missingReleases.length; m++) {
-            const miss = snapshot.missingReleases[m];
-            setCoverStatus('Resolving covers (' + (m + 1) + '/' + snapshot.missingReleases.length + ')...');
-            try {
-              await currentContext.resolveCoverForIndex(miss.scope, miss.itemId);
-            } catch (e) {}
-          }
-          snapshot = currentContext.getIndexableCovers();
-        }
-
-        const existingList = await loadCoverIndexFromDb();
-        const existingMap = new Map();
-        existingList.forEach(function (entry) {
-          existingMap.set(entry.entryKey, entry);
-        });
-
-        const covers = snapshot.covers || [];
-        let newlyIndexed = 0;
-        let cachedCount = 0;
-        let failed = 0;
-
-        for (let i = 0; i < covers.length; i++) {
-          const c = covers[i];
-          const prev = existingMap.get(c.entryKey);
-          if (
-            prev &&
-            prev.coverUrl === c.coverUrl &&
-            prev.modelVersion === COVER_MODEL_VERSION &&
-            prev.vectors.full &&
-            prev.vectors.right80 &&
-            prev.vectors.top75
-          ) {
-            cachedCount++;
-            continue;
-          }
-
-          setCoverStatus('Indexing cover ' + (i + 1) + '/' + covers.length + '...');
-          const rgba = await rasterizeCoverUrlToRgba(c.coverUrl);
-          if (!rgba || !rgba.data) {
-            failed++;
-            continue;
-          }
-          const emb = await requestCoverEmbed(rgba.data, rgba.width, rgba.height, ['full', 'right80', 'top75']);
-          if (!emb || !emb.vectors.full) {
-            failed++;
-            continue;
-          }
-          await db.putScannerCoverEntry({
-            entryKey: c.entryKey,
-            scope: c.scope,
-            itemId: c.itemId,
-            title: c.title || '',
-            artist: c.artist || '',
-            catNo: c.catNo || '',
-            variantLabel: c.variantLabel || '',
-            coverUrl: c.coverUrl,
-            modelVersion: COVER_MODEL_VERSION,
-            vectors: {
-              full: decMod.encodeInt8Base64(emb.vectors.full),
-              right80: decMod.encodeInt8Base64(emb.vectors.right80),
-              top75: decMod.encodeInt8Base64(emb.vectors.top75)
-            },
-            updatedAt: Date.now()
-          });
-          newlyIndexed++;
-        }
-
-        await loadCoverIndexFromDb();
-        const relCount = snapshot.totalReleases || covers.length;
-        const summaryMsg =
-          coverIndexEntries.length +
-          ' indexed (' + relCount + ' releases' +
-          (failed > 0 ? ', ' + failed + ' skipped' : '') +
-          ')';
-        setCoverStatus(summaryMsg, false);
-        return {
-          ok: true,
-          indexed: newlyIndexed,
-          cached: cachedCount,
-          total: coverIndexEntries.length,
-          failed: failed
-        };
-      } finally {
-        coverSyncInFlight = false;
-        if (syncBtn) syncBtn.disabled = false;
-      }
-    }
-
-    async function captureSquareCoverFrame() {
-      const dim = 256;
-      if (typeof currentContext.captureCoverFrame === 'function') {
-        return currentContext.captureCoverFrame(dim);
-      }
-      const videoEl = getEl('scannerVideo');
-      const canvasEl = getEl('scannerCanvas');
-      if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight || !canvasEl || typeof canvasEl.getContext !== 'function') {
-        return null;
-      }
-      const box = computeViewfinderVisibleBox(videoEl);
-      const side = Math.min(box.vw, box.vh, Math.max(64, Math.round(Math.min(box.visW, box.visH) * 0.78)));
-      const srcX = Math.max(0, Math.min(box.vw - side, Math.round(box.visX + (box.visW - side) / 2)));
-      const srcY = Math.max(0, Math.min(box.vh - side, Math.round(box.visY + (box.visH - side) / 2)));
-      canvasEl.width = dim;
-      canvasEl.height = dim;
-      const ctx = canvasEl.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return null;
-      ctx.drawImage(videoEl, srcX, srcY, side, side, 0, 0, dim, dim);
-      const imgData = ctx.getImageData(0, 0, dim, dim);
-      const dataUrl = typeof canvasEl.toDataURL === 'function' ? canvasEl.toDataURL('image/jpeg', 0.82) : '';
-      return {
-        width: dim,
-        height: dim,
-        data: new Uint8ClampedArray(imgData.data),
-        dataUrl: dataUrl
-      };
-    }
-
-    function selectCoverCandidate(idx) {
-      if (!lastCoverMatchResult || !Array.isArray(lastCoverMatchResult.topMatches)) return;
-      const hit = lastCoverMatchResult.topMatches[idx];
-      if (!hit) return;
-
-      const listEl = getEl('scannerCoverCandList');
-      if (listEl && typeof listEl.querySelectorAll === 'function') {
-        const btns = listEl.querySelectorAll('[data-cover-cand-idx]');
-        for (let i = 0; i < btns.length; i++) {
-          btns[i].classList.toggle('active', i === idx);
-        }
-      }
-
-      const rawMatch = typeof currentContext.lookupLocalItemById === 'function'
-        ? currentContext.lookupLocalItemById(hit.scope, hit.itemId)
-        : { status: 'unknown', code: hit.catNo || hit.itemId };
-      const localMatch = Object.assign({}, rawMatch, {
-        matchedVia: Math.round(hit.score * 100) + '% visual (' + hit.matchedCrop + ')'
-      });
-      const norm = normalizeCode(hit.catNo || hit.title || hit.itemId, hit.catNo ? { forceCodeType: 'catno' } : undefined);
-      lastHudLookupToken++;
-      lastHudLookupState = 'resolved';
-      renderHudMatchCard(norm, localMatch, false);
-    }
-
-    function renderCoverResults(summaryText, matches) {
-      const boxEl = getEl('scannerCoverResultsBox');
-      if (!boxEl) return;
-      boxEl.classList.remove('hidden');
-
-      const imgEl = getEl('scannerCoverSnapImg');
-      if (imgEl) {
-        if (lastCoverCapturedDataUrl) {
-          imgEl.src = lastCoverCapturedDataUrl;
-          if (imgEl.classList) imgEl.classList.remove('hidden');
-        } else {
-          if (typeof imgEl.removeAttribute === 'function') imgEl.removeAttribute('src');
-          else imgEl.src = '';
-          if (imgEl.classList) imgEl.classList.add('hidden');
-        }
-      }
-      const addPhotoBtn = getEl('scannerCoverAddPhotoBtn');
-      if (addPhotoBtn && addPhotoBtn.classList) {
-        addPhotoBtn.classList.toggle('hidden', !lastCoverCapturedDataUrl);
-      }
-      const sumEl = getEl('scannerCoverMatchSummary');
-      if (sumEl) sumEl.textContent = summaryText;
-
-      const listEl = getEl('scannerCoverCandList');
-      if (listEl) {
-        listEl.innerHTML = matches.map(function (m, idx) {
-          const badge = m.scope === 'owned'
-            ? '<span class="tag-sky tag-owned">Owned</span>'
-            : '<span class="tag-sky">Hunt</span>';
-          const thumbHtml = m.coverUrl
-            ? '<img class="scanner-cover-cand-thumb" src="' + escHtml(m.coverUrl) + '" alt="" />'
-            : '<span class="scanner-cover-cand-thumb" aria-hidden="true">💿</span>';
-          const sub = [m.catNo, m.variantLabel, Math.round(m.score * 100) + '% (' + m.matchedCrop + ')'].filter(Boolean).join(' · ');
-          return (
-            '<button type="button" class="scanner-cover-cand-btn' + (idx === 0 ? ' active' : '') + '" data-cover-cand-idx="' + idx + '">' +
-              thumbHtml +
-              '<div class="scanner-cover-cand-meta">' +
-                '<div>' + badge + ' <strong>' + escHtml((m.artist ? m.artist + ' — ' : '') + (m.title || m.itemId)) + '</strong></div>' +
-                '<div class="preset-sub">' + escHtml(sub) + '</div>' +
-              '</div>' +
-            '</button>'
-          );
-        }).join('');
-      }
-    }
-
-    async function handleSnapCover() {
-      const decMod = getDecodersMod();
-      if (!workerCoverReady) {
-        await initCoverInWorkerFromCache();
-      }
-      if (!workerCoverReady || !decMod) {
-        setCoverStatus('Front-Cover Matcher not initialized', true);
-        return { ok: false };
-      }
-
-      const snapBtn = getEl('scannerSnapCoverBtn');
-      if (snapBtn) snapBtn.disabled = true;
-      setReticleState('loading');
-      try {
-        const frame = await captureSquareCoverFrame();
-        if (!frame || !frame.data) {
-          setCoverStatus('Camera frame unavailable', true);
-          setReticleState('idle');
-          return { ok: false };
-        }
-        lastCoverCapturedDataUrl = frame.dataUrl || '';
-        lastCoverCapturedRgba = frame;
-
-        if (coverIndexEntries.length === 0) {
-          lastCoverMatchResult = { topMatches: [], confidence: 'low', needsMultiCrop: false };
-          setReticleState('new', 1200);
-          renderCoverResults('No cover vectors indexed — tap Sync Index or try Google Lens below.', []);
-          setCoverViewfinderCollapsed(true);
-          saveCoverLensDraft();
-          return { ok: true, matches: [] };
-        }
-
-        const pass1 = await requestCoverEmbed(frame.data, frame.width, frame.height, ['full']);
-        if (!pass1 || !pass1.vectors.full) {
-          setCoverStatus('Cover embedding failed', true);
-          setReticleState('idle');
-          return { ok: false };
-        }
-
-        const queryVecs = { full: pass1.vectors.full };
-        let ranked = decMod.rankCoverMatches(queryVecs, coverIndexEntries, { maxResults: 3 });
-        let cropsUsed = 1;
-        let totalMs = pass1.ms || 0;
-
-        if (ranked.needsMultiCrop) {
-          const pass2 = await requestCoverEmbed(frame.data, frame.width, frame.height, ['right80', 'top75']);
-          if (pass2) {
-            queryVecs.right80 = pass2.vectors.right80;
-            queryVecs.top75 = pass2.vectors.top75;
-            ranked = decMod.rankCoverMatches(queryVecs, coverIndexEntries, { maxResults: 3 });
-            cropsUsed = 3;
-            totalMs += pass2.ms || 0;
-          }
-        }
-
-        lastCoverMatchResult = ranked;
-        const best = ranked.topMatches[0];
-        const summary = best
-          ? 'Top match: ' + Math.round(best.score * 100) + '% (' + ranked.confidence + ' · ' + cropsUsed + '-crop · ' + totalMs + 'ms)'
-          : 'No match found (' + cropsUsed + '-crop · ' + totalMs + 'ms)';
-        renderCoverResults(summary, ranked.topMatches);
-        setCoverViewfinderCollapsed(true);
-        saveCoverLensDraft();
-
-        if (best && (ranked.confidence === 'high' || ranked.confidence === 'medium')) {
-          triggerScanFeedback();
-          selectCoverCandidate(0);
-        } else {
-          setReticleState('new', 1200);
-        }
-        return {
-          ok: true,
-          cropsUsed: cropsUsed,
-          confidence: ranked.confidence,
-          matches: ranked.topMatches
-        };
-      } finally {
-        if (snapBtn) snapBtn.disabled = false;
-      }
-    }
-
-    function dataUrlToJpegBlob(dataUrl) {
-      const parts = String(dataUrl || '').split(',');
-      if (parts.length < 2) return null;
-      const g = currentContext.globalObj || root;
-      const bin = atob(parts[1]);
-      const u8 = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-      return typeof g.File === 'function'
-        ? new g.File([u8], 'disk-crate-cover.jpg', { type: 'image/jpeg' })
-        : new Blob([u8], { type: 'image/jpeg' });
-    }
-
-    async function handleShareToLens() {
-      if (!lastCoverCapturedDataUrl) {
-        const frame = await captureSquareCoverFrame();
-        if (frame && frame.dataUrl) {
-          lastCoverCapturedDataUrl = frame.dataUrl;
-          lastCoverCapturedRgba = frame;
-        }
-      }
-      if (!lastCoverCapturedDataUrl) {
-        setLensHint('Capture a cover photo first using Scan Cover.');
-        return { shared: false };
-      }
-      if (scanMode === 'cover') {
-        const resBox = getEl('scannerCoverResultsBox');
-        if (resBox && resBox.classList && resBox.classList.contains('hidden')) {
-          renderCoverResults('Ready for Google Lens lookup.', (lastCoverMatchResult && lastCoverMatchResult.topMatches) || []);
-        }
-        setCoverViewfinderCollapsed(true);
-      }
-      saveCoverLensDraft();
-
-      const fileObj = dataUrlToJpegBlob(lastCoverCapturedDataUrl);
-      const nav = currentContext.navigatorImpl || (root && root.navigator) || null;
-      if (fileObj && nav && typeof nav.share === 'function' && (!nav.canShare || nav.canShare({ files: [fileObj] }))) {
-        try {
-          await nav.share({ files: [fileObj], title: 'CD Cover' });
-          setLensHint('Shared to Google Lens — copy any result link or title back into the box below.');
-          return { shared: true, method: 'web-share' };
-        } catch (err) {
-          if (err && err.name === 'AbortError') return { shared: false, cancelled: true };
-        }
-      }
-
-      const g = currentContext.globalObj || root;
-      const urlApi = g.URL || URL;
-      if (fileObj && typeof document !== 'undefined') {
-        const dlUrl = urlApi.createObjectURL(fileObj);
-        const link = document.createElement('a');
-        link.href = dlUrl;
-        link.download = 'disk-crate-cover.jpg';
-        link.click();
-        urlApi.revokeObjectURL(dlUrl);
-      }
-      if (typeof g.open === 'function') {
-        g.open('https://lens.google.com/', '_blank', 'noopener');
-      }
-      setLensHint('Saved disk-crate-cover.jpg & opened lens.google.com — upload it to Lens, then paste a MusicBrainz, Apple Music, Spotify, Discogs, or title link below.');
-      return { shared: true, method: 'desktop-fallback' };
-    }
-
-    async function handleLensPasteLookup() {
-      const decMod = getDecodersMod();
-      const inputEl = getEl('scannerLensInput');
-      const raw = inputEl ? String(inputEl.value || '').trim() : '';
-      const parsed = decMod.parseExternalReleaseInput(raw);
-
-      if (parsed.kind === 'empty') {
-        setLensHint('Paste a link, album title, or catalog # from Google Lens.');
-        return { ok: false, kind: 'empty' };
-      }
-      if (parsed.kind === 'opaque-url') {
-        setLensHint(parsed.message);
-        return { ok: false, kind: 'opaque-url' };
-      }
-
-      setLensHint('');
-      if (parsed.kind === 'barcode' || parsed.kind === 'catno') {
-        handleDetectedCode(parsed.code, 'lens-paste', { forceCodeType: parsed.kind });
-        return { ok: true, kind: parsed.kind, code: parsed.code };
-      }
-
-      if (!isNavigatorOnline() || typeof currentContext.lookupExternalRelease !== 'function') {
-        setLensHint('External release lookup requires an internet connection.');
-        return { ok: false, offline: true };
-      }
-
-      lastHudLookupToken++;
-      const token = lastHudLookupToken;
-      const syntheticCode = String(parsed.mbid || parsed.itunesId || parsed.query || raw);
-      lastHudCode = syntheticCode;
-      lastHudLookupState = 'loading';
-      const norm = {
-        code: syntheticCode,
-        codeType: 'catno',
-        format: 'LENS',
-        isJapaneseJan: false,
-        checksumValid: true
-      };
-      renderHudMatchCard(norm, { status: 'unknown', code: syntheticCode }, true);
-      const cands = await currentContext.lookupExternalRelease(parsed);
-      renderOnlineCandidatesIntoHud(syntheticCode, cands, token);
-      if (cands.length === 0) {
-        setLensHint('No release match found — try pasting the catalog # or artist + title.');
-      }
-      return { ok: true, kind: parsed.kind, candidates: cands.length };
     }
 
     async function startCamera() {
@@ -2272,681 +1581,6 @@
       }
     }
 
-    function matchCandidateLocally(cand, rawCode) {
-      if (!cand || typeof cand !== 'object') {
-        return { status: 'unknown', code: String(rawCode || '') };
-      }
-      if (typeof currentContext.lookupCandidateLocally === 'function') {
-        const direct = currentContext.lookupCandidateLocally(cand, rawCode);
-        if (direct && (direct.status === 'owned' || direct.status === 'hunt')) {
-          return direct;
-        }
-      }
-      if (typeof currentContext.lookupCodeLocally === 'function') {
-        const probes = [cand.catNo]
-          .concat(Array.isArray(cand.catNos) ? cand.catNos : [])
-          .concat([cand.barcode])
-          .filter(Boolean);
-        for (let i = 0; i < probes.length; i++) {
-          const res = currentContext.lookupCodeLocally(probes[i]);
-          if (res && (res.status === 'owned' || res.status === 'hunt')) {
-            return Object.assign({}, res, { matchedVia: res.matchedVia || probes[i] });
-          }
-        }
-      }
-      return { status: 'unknown', code: String(rawCode || '') };
-    }
-
-    function resolveThumbInfo(targetMode, itemId, cand, itemRecord, opts) {
-      if (opts && opts.skipCoverHydrate) {
-        return { url: opts.resolvedCoverUrl ? String(opts.resolvedCoverUrl) : '', isGuessedMbid: false };
-      }
-      if (targetMode && itemId && typeof currentContext.getLocalCoverUrl === 'function') {
-        const localUrl = currentContext.getLocalCoverUrl(targetMode, itemId);
-        if (localUrl) return { url: localUrl, isGuessedMbid: false };
-      }
-      if (cand && cand.coverUrl) {
-        return { url: String(cand.coverUrl), isGuessedMbid: false };
-      }
-      if (cand && cand.mbid) {
-        return {
-          url: 'https://coverartarchive.org/release/' + encodeURIComponent(String(cand.mbid)) + '/front-500',
-          isGuessedMbid: Boolean(targetMode && itemId)
-        };
-      }
-      if (itemRecord && itemRecord.mbid) {
-        return {
-          url: 'https://coverartarchive.org/release/' + encodeURIComponent(String(itemRecord.mbid)) + '/front-500',
-          isGuessedMbid: Boolean(targetMode && itemId)
-        };
-      }
-      return { url: '', isGuessedMbid: false };
-    }
-
-    function buildLoadingThumbInnerHtml() {
-      return (
-        '<span class="scanner-spin-ring"></span>' +
-        '<svg class="scanner-spin-disc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">' +
-          '<circle cx="12" cy="12" r="9" />' +
-          '<circle cx="12" cy="12" r="2.6" />' +
-          '<path d="M12 3a9 9 0 0 1 6.36 2.64" stroke-linecap="round" />' +
-        '</svg>'
-      );
-    }
-
-    function buildThumbHtml(thumbUrl, altText, thumbOpts) {
-      const opts = thumbOpts || {};
-      if (thumbUrl) {
-        const fbAttrs = opts.fallbackMode && opts.fallbackId
-          ? ' data-cover-fallback-mode="' + escHtml(opts.fallbackMode) + '" data-cover-fallback-id="' + escHtml(opts.fallbackId) + '"'
-          : '';
-        return (
-          '<div class="scanner-thumb" data-scanner-thumb="1">' +
-            '<img src="' + escHtml(thumbUrl) + '" alt="' + escHtml(altText || 'Cover art') + '" loading="lazy"' + fbAttrs + ' />' +
-          '</div>'
-        );
-      }
-      if (opts.pendingCover) {
-        return '<div class="scanner-thumb scanner-thumb--loading" data-scanner-thumb="1" aria-hidden="true">' + buildLoadingThumbInnerHtml() + '</div>';
-      }
-      return '<div class="scanner-thumb" data-scanner-thumb="1" aria-hidden="true"><span>💿</span></div>';
-    }
-
-    function buildLoadingThumbHtml() {
-      return '<div class="scanner-thumb scanner-thumb--loading" aria-hidden="true">' + buildLoadingThumbInnerHtml() + '</div>';
-    }
-
-    function resetCoverSnapResults() {
-      lastCoverCapturedDataUrl = '';
-      lastCoverCapturedRgba = null;
-      lastCoverMatchResult = null;
-      const box = getEl('scannerCoverResultsBox');
-      if (box && box.classList) box.classList.add('hidden');
-      const candList = getEl('scannerCoverCandList');
-      if (candList) candList.innerHTML = '';
-      const lensInput = getEl('scannerLensInput');
-      if (lensInput) lensInput.value = '';
-      setLensHint('');
-    }
-
-    function clearHudResult() {
-      lastHudLookupToken++;
-      lastHudCode = '';
-      lastHudLookupState = 'idle';
-      lastResolvedCandidates = [];
-      lastHudMatchSnapshot = null;
-      lastPillCode = '';
-      manualInputFocused = false;
-      setCodePill('');
-      setReticleState('idle');
-      if (scanCooldown && typeof scanCooldown.clear === 'function') {
-        scanCooldown.clear();
-      }
-      const inputEl = getEl('scannerManualInput');
-      if (inputEl) inputEl.value = '';
-      const resultEl = getEl('scannerManualResult');
-      if (resultEl) {
-        resultEl.innerHTML = '';
-        resultEl.classList.add('hidden');
-      }
-      clearCoverLensDraft();
-      resetCoverSnapResults();
-      if (coverViewfinderCollapsed || cameraPausedReason) {
-        resumeCamera();
-      } else if (scanPaused) {
-        setScanPaused(false);
-      }
-    }
-
-    function buildMatchCardHtml(norm, match, viaLabel, cand, opts) {
-      const options = opts || {};
-      const clearBtnHtml = '<button type="button" class="btn scanner-clear-btn" data-scanner-clear="1" aria-label="Scan next">Scan Next</button>';
-      const editCodeBtnHtml = '<button type="button" class="btn scanner-clear-btn" data-scanner-edit-code="' + escHtml(norm.code) + '" aria-label="Edit code">Edit</button>';
-      const topActionsHtml = '<div class="scanner-hero-actions-top">' + editCodeBtnHtml + clearBtnHtml + '</div>';
-      const queueBtnHtml = batchQueue
-        ? '<button type="button" class="btn" data-scanner-queue="' + escHtml(norm.code) + '">+ Queue</button>'
-        : '';
-      const viaNote = viaLabel && viaLabel !== norm.code
-        ? ' · via ' + escHtml(viaLabel)
-        : '';
-
-      if (match.status === 'owned' && match.owned) {
-        const ownedThumbInfo = resolveThumbInfo('owned', match.owned.id, cand, match.owned, options);
-        const ownedThumb = buildThumbHtml(
-          ownedThumbInfo.url,
-          match.owned.artist + ' — ' + match.owned.title,
-          {
-            pendingCover: !ownedThumbInfo.url && Boolean(options.canHydrateCover),
-            fallbackMode: ownedThumbInfo.isGuessedMbid ? 'owned' : '',
-            fallbackId: ownedThumbInfo.isGuessedMbid ? match.owned.id : ''
-          }
-        );
-        return (
-          '<div class="scanner-hero-card scanner-hero-card--owned">' +
-            '<div class="scanner-hero-top">' +
-              ownedThumb +
-              '<div class="scanner-hero-body">' +
-                '<div class="scanner-hero-head">' +
-                  '<span class="tag-sky tag-owned">Already Owned</span>' +
-                '</div>' +
-                '<strong>' + escHtml(match.owned.artist + ' — ' + match.owned.title) + '</strong>' +
-                '<div class="preset-sub">' + escHtml(match.owned.catNo) + viaNote + '</div>' +
-              '</div>' +
-              topActionsHtml +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              '<button type="button" class="btn btn-primary" data-scanner-jump="owned" data-target-id="' + escHtml(match.owned.id) + '">View in Collection</button>' +
-            '</div>' +
-          '</div>'
-        );
-      }
-
-      if (match.status === 'hunt' && match.hunt) {
-        const huntThumbInfo = resolveThumbInfo('hunt', match.hunt.id, cand, match.hunt, options);
-        const huntThumb = buildThumbHtml(
-          huntThumbInfo.url,
-          match.hunt.artist + ' — ' + match.hunt.title,
-          {
-            pendingCover: !huntThumbInfo.url && Boolean(options.canHydrateCover),
-            fallbackMode: huntThumbInfo.isGuessedMbid ? 'hunt' : '',
-            fallbackId: huntThumbInfo.isGuessedMbid ? match.hunt.id : ''
-          }
-        );
-        const acquireBtn = match.acquired
-          ? ''
-          : '<button type="button" class="btn" data-scanner-acquire="' + escHtml(match.hunt.id) + '">✓ Mark Acquired</button>';
-        const candAttr = options.candIdx !== null && options.candIdx !== undefined
-          ? ' data-cand-idx="' + escHtml(options.candIdx) + '"'
-          : '';
-        const foundAddBtn = '<button type="button" class="btn btn-primary" data-scanner-found-add="' + escHtml(match.hunt.id) + '"' + candAttr + '>Found &amp; Add</button>';
-        return (
-          '<div class="scanner-hero-card scanner-hero-card--hunt">' +
-            '<div class="scanner-hero-top">' +
-              huntThumb +
-              '<div class="scanner-hero-body">' +
-                '<div class="scanner-hero-head">' +
-                  '<span class="tag-sky">' + (match.acquired ? 'On Hunt List · Acquired ✓' : 'On Hunt List') + '</span>' +
-                '</div>' +
-                '<strong>' + escHtml(match.hunt.artist + ' — ' + match.hunt.title) + '</strong>' +
-                '<div class="preset-sub">' + escHtml([match.hunt.regCatNo || match.hunt.catalog, match.hunt.price, match.hunt.filing].filter(Boolean).join(' · ')) + viaNote + '</div>' +
-              '</div>' +
-              topActionsHtml +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              acquireBtn +
-              foundAddBtn +
-              queueBtnHtml +
-              '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(match.hunt.id) + '">Open ↗</button>' +
-            '</div>' +
-          '</div>'
-        );
-      }
-
-      if (options.loadingOnline) {
-        return (
-          '<div class="scanner-hero-card scanner-hero-card--loading">' +
-            '<div class="scanner-hero-top">' +
-              buildLoadingThumbHtml() +
-              '<div class="scanner-hero-body">' +
-                '<div class="scanner-hero-head">' +
-                  '<span class="scanner-stage-badge scanner-stage-badge--loading"><span class="scanner-spinner-sm" aria-hidden="true"></span>Looking up…</span>' +
-                '</div>' +
-                '<strong>Checking <code>' + escHtml(norm.code) + '</code></strong>' +
-                '<div class="preset-sub">Searching MusicBrainz &amp; iTunes…</div>' +
-              '</div>' +
-              topActionsHtml +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              queueBtnHtml +
-              '<button type="button" class="btn" data-scanner-add="' + escHtml(norm.code) + '">Manual Add</button>' +
-            '</div>' +
-          '</div>'
-        );
-      }
-
-      if (cand) {
-        const idx = options.candIdx || 0;
-        const candThumbInfo = resolveThumbInfo('', '', cand, null, options);
-        const candThumb = buildThumbHtml(
-          candThumbInfo.url,
-          (cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)
-        );
-        const trCount = Array.isArray(cand.tracks) ? cand.tracks.length : 0;
-        const trackBadge = trCount > 0
-          ? '<span class="scanner-stage-badge">' + escHtml(trCount + ' tracks') + '</span>'
-          : '';
-        const queueCandBtn = batchQueue
-          ? '<button type="button" class="btn" data-scanner-queue-cand="' + idx + '">+ Queue</button>'
-          : '';
-        return (
-          '<div class="scanner-hero-card scanner-hero-card--new">' +
-            '<div class="scanner-hero-top">' +
-              candThumb +
-              '<div class="scanner-hero-body">' +
-                '<div class="scanner-hero-head">' +
-                  '<span class="tag-sky tag-success">New Release</span>' +
-                  trackBadge +
-                '</div>' +
-                '<strong>' + escHtml((cand.artist || 'Unknown Artist') + ' — ' + (cand.title || norm.code)) + '</strong>' +
-                '<div class="preset-sub">' + escHtml([cand.catNo, cand.editionLabel, cand.barcode || norm.code].filter(Boolean).join(' · ')) + '</div>' +
-              '</div>' +
-              topActionsHtml +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              '<button type="button" class="btn btn-primary" data-scanner-quick-add="' + idx + '">+ Collection</button>' +
-              '<button type="button" class="btn" data-scanner-edit-cand="' + idx + '">Edit &amp; Add</button>' +
-              '<button type="button" class="btn" data-scanner-add-hunt="' + idx + '">+ Hunt</button>' +
-              queueCandBtn +
-            '</div>' +
-          '</div>'
-        );
-      }
-
-      const offlineNote = options.offline
-        ? 'Offline — enter metadata manually or save code to Hunt.'
-        : 'No local or online match for ' + escHtml(norm.code) + '.';
-      return (
-        '<div class="scanner-hero-card scanner-hero-card--new">' +
-          '<div class="scanner-hero-top">' +
-            buildThumbHtml('', norm.code) +
-            '<div class="scanner-hero-body">' +
-              '<div class="scanner-hero-head">' +
-                '<span class="scanner-stage-badge planned">' + (options.offline ? 'Offline' : 'Not Found') + '</span>' +
-              '</div>' +
-              '<strong>Code <code>' + escHtml(norm.code) + '</code></strong>' +
-              '<div class="preset-sub">' + offlineNote + '</div>' +
-            '</div>' +
-            topActionsHtml +
-          '</div>' +
-          '<div class="scanner-match-actions">' +
-            queueBtnHtml +
-            '<button type="button" class="btn" data-scanner-add-hunt-code="' + escHtml(norm.code) + '">+ Hunt</button>' +
-            '<button type="button" class="btn btn-primary" data-scanner-add="' + escHtml(norm.code) + '">+ Collection</button>' +
-          '</div>' +
-        '</div>'
-      );
-    }
-
-    function hydrateMatchedCoverAsync(targetMode, itemId, token, codeSnapshot) {
-      if (!targetMode || !itemId || typeof currentContext.resolveLocalCover !== 'function' || !isNavigatorOnline()) return;
-      function applyResolvedCover(resolvedUrl) {
-        if (token !== lastHudLookupToken || lastHudCode !== codeSnapshot) return;
-        const primaryEl = getEl('scannerHudPrimaryCard');
-        const resultEl = getEl('scannerManualResult');
-        const thumbEl =
-          (primaryEl && typeof primaryEl.querySelector === 'function' ? primaryEl.querySelector('[data-scanner-thumb]') : null) ||
-          (resultEl && typeof resultEl.querySelector === 'function' ? resultEl.querySelector('[data-scanner-thumb]') : null);
-        if (thumbEl) {
-          thumbEl.className = 'scanner-thumb';
-          thumbEl.innerHTML = resolvedUrl
-            ? '<img src="' + escHtml(resolvedUrl) + '" alt="Cover art" loading="lazy" />'
-            : '<span>💿</span>';
-          return;
-        }
-        if (lastHudMatchSnapshot && primaryEl) {
-          const snap = lastHudMatchSnapshot;
-          const updatedHtml = buildMatchCardHtml(snap.norm, snap.match, snap.viaLabel, snap.cand, {
-            candIdx: snap.candIdx,
-            skipCoverHydrate: true,
-            resolvedCoverUrl: resolvedUrl || ''
-          });
-          primaryEl.innerHTML = updatedHtml;
-        }
-      }
-      Promise.resolve()
-        .then(function () { return currentContext.resolveLocalCover(targetMode, itemId); })
-        .then(function (resolvedUrl) {
-          applyResolvedCover(resolvedUrl ? String(resolvedUrl) : '');
-        })
-        .catch(function () {
-          applyResolvedCover('');
-        });
-    }
-
-    function renderOnlineCandidatesIntoHud(code, candidates, token) {
-      if (token !== lastHudLookupToken || lastHudCode !== code) return;
-      lastHudLookupState = 'resolved';
-      lastResolvedCandidates = Array.isArray(candidates) ? candidates : [];
-
-      const candMatches = lastResolvedCandidates.slice(0, 3).map(function (c) {
-        return { cand: c, localCheck: matchCandidateLocally(c, code) };
-      });
-      const firstLocalIdx = candMatches.findIndex(function (m) {
-        return m.localCheck && (m.localCheck.status === 'owned' || m.localCheck.status === 'hunt');
-      });
-
-      const norm = normalizeCode(code);
-      const primaryEl = getEl('scannerHudPrimaryCard');
-      const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
-      if (firstLocalIdx >= 0) {
-        const hit = candMatches[firstLocalIdx];
-        const viaLabel = hit.localCheck.matchedVia || hit.cand.catNo || '';
-        const mode = hit.localCheck.status;
-        const rec = hit.localCheck.owned || hit.localCheck.hunt;
-        setReticleState(mode, 1200);
-        lastHudMatchSnapshot = { norm: norm, match: hit.localCheck, viaLabel: viaLabel, cand: hit.cand, candIdx: firstLocalIdx };
-        if (primaryEl) {
-          primaryEl.innerHTML = buildMatchCardHtml(
-            norm,
-            hit.localCheck,
-            viaLabel,
-            hit.cand,
-            { candIdx: firstLocalIdx, canHydrateCover: canHydrateCover }
-          );
-        }
-        if (rec && rec.id && canHydrateCover && !resolveThumbInfo(mode, rec.id, hit.cand, rec).url) {
-          hydrateMatchedCoverAsync(mode, rec.id, token, code);
-        }
-      } else if (candMatches.length > 0) {
-        setReticleState('new', 1200);
-        lastHudMatchSnapshot = { norm: norm, match: { status: 'unknown', code: norm.code }, viaLabel: '', cand: candMatches[0].cand, candIdx: 0 };
-        if (primaryEl) {
-          primaryEl.innerHTML = buildMatchCardHtml(
-            norm,
-            { status: 'unknown', code: norm.code },
-            '',
-            candMatches[0].cand,
-            { candIdx: 0 }
-          );
-        }
-      } else {
-        setReticleState('new', 1200);
-        lastHudMatchSnapshot = { norm: norm, match: { status: 'unknown', code: norm.code }, viaLabel: '', cand: null, candIdx: null };
-        if (primaryEl) {
-          primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, {});
-        }
-      }
-
-      const drawer = getEl('scannerDetailsDrawer');
-      const summaryEl = getEl('scannerDetailsSummary');
-      if (drawer && drawer.classList) {
-        drawer.classList.toggle('hidden', candMatches.length === 0);
-      }
-      if (summaryEl) {
-        summaryEl.textContent = 'MusicBrainz details & editions (' + candMatches.length + ')';
-      }
-
-      const onlineBox = getEl('scannerHudOnlineStatus');
-      if (!onlineBox) return;
-
-      if (lastResolvedCandidates.length === 0) {
-        onlineBox.innerHTML = '<div class="preset-sub">No MusicBrainz / iTunes match found — add or queue code manually.</div>';
-        return;
-      }
-
-      onlineBox.innerHTML = candMatches.map(function (entry, idx) {
-        const c = entry.cand;
-        const localCheck = entry.localCheck;
-        let statusBadge = '';
-        let extraBtns = '';
-
-        if (localCheck && localCheck.status === 'owned' && localCheck.owned) {
-          statusBadge = '<span class="tag-sky tag-owned">Already Owned (' + escHtml(localCheck.owned.catNo) + ')</span> ';
-        } else if (localCheck && localCheck.status === 'hunt' && localCheck.hunt) {
-          statusBadge = '<span class="tag-sky">On Hunt List (' + escHtml(localCheck.hunt.regCatNo || localCheck.hunt.id) + ')</span> ';
-          if (!localCheck.acquired) {
-            extraBtns += '<button type="button" class="btn" data-scanner-acquire="' + escHtml(localCheck.hunt.id) + '">✓ Mark Acquired</button>';
-          }
-          extraBtns += '<button type="button" class="btn btn-primary" data-scanner-found-add="' + escHtml(localCheck.hunt.id) + '" data-cand-idx="' + idx + '">Found &amp; Add</button>';
-          extraBtns += '<button type="button" class="btn" data-scanner-jump="hunt" data-target-id="' + escHtml(localCheck.hunt.id) + '">Open ↗</button>';
-        } else {
-          extraBtns += '<button type="button" class="btn" data-scanner-quick-add="' + idx + '">+ Collection</button>';
-          extraBtns += '<button type="button" class="btn" data-scanner-add-hunt="' + idx + '">+ Hunt</button>';
-        }
-
-        const trList = Array.isArray(c.tracks) ? c.tracks : [];
-        const preview = trList.length > 0
-          ? '<div class="scanner-hud-tracks">' +
-              escHtml(trList.length + ' tracks: ' + trList.slice(0, 3).map(function (t) { return t.title; }).join(' / ') + (trList.length > 3 ? ' …' : '')) +
-            '</div>'
-          : '';
-        const queueBtn = batchQueue
-          ? '<button type="button" class="btn" data-scanner-queue-cand="' + idx + '">+ Queue</button>'
-          : '';
-
-        return (
-          '<div class="scanner-match-card scanner-cand-card">' +
-            '<div class="scanner-match-info">' +
-              '<div>' + statusBadge + '<strong>' + escHtml((c.artist || 'Unknown Artist') + ' — ' + (c.title || code)) + '</strong></div>' +
-              '<div class="preset-sub">' + escHtml([c.catNo, c.editionLabel, c.barcode].filter(Boolean).join(' · ') || 'No catalog #') + '</div>' +
-              preview +
-            '</div>' +
-            '<div class="scanner-match-actions">' +
-              extraBtns +
-              queueBtn +
-              '<button type="button" class="btn btn-primary" data-scanner-edit-cand="' + idx + '">Edit &amp; Add</button>' +
-            '</div>' +
-          '</div>'
-        );
-      }).join('');
-    }
-
-    function renderHudMatchCard(norm, match, loadingOnline) {
-      const resultEl = getEl('scannerManualResult');
-      if (!resultEl) return;
-
-      lastHudCode = norm.code;
-      lastResolvedCandidates = [];
-      setCodePill(norm.code);
-      resultEl.classList.remove('hidden');
-
-      if (match.status === 'owned' || match.status === 'hunt') {
-        setReticleState(match.status, 1200);
-      } else {
-        setReticleState(loadingOnline ? 'loading' : 'new', loadingOnline ? 0 : 1200);
-      }
-
-      const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
-      lastHudMatchSnapshot = { norm: norm, match: match, viaLabel: match.matchedVia || '', cand: null, candIdx: null };
-      const primaryHtml = buildMatchCardHtml(norm, match, match.matchedVia, null, {
-        loadingOnline: !!loadingOnline,
-        canHydrateCover: canHydrateCover
-      });
-      resultEl.innerHTML =
-        '<div id="scannerHudPrimaryCard">' +
-          primaryHtml +
-        '</div>' +
-        '<details id="scannerDetailsDrawer" class="scanner-more-details hidden">' +
-          '<summary id="scannerDetailsSummary">MusicBrainz details &amp; editions</summary>' +
-          '<div id="scannerHudOnlineStatus" class="scanner-cand-list"></div>' +
-        '</details>';
-      const primaryEl = getEl('scannerHudPrimaryCard');
-      if (primaryEl && !(typeof resultEl.contains === 'function' && resultEl.contains(primaryEl))) {
-        primaryEl.innerHTML = primaryHtml;
-      }
-      if ((match.status === 'owned' && match.owned) || (match.status === 'hunt' && match.hunt)) {
-        const matchedRec = match.owned || match.hunt;
-        if (matchedRec && matchedRec.id && canHydrateCover && !resolveThumbInfo(match.status, matchedRec.id, null, matchedRec).url) {
-          hydrateMatchedCoverAsync(match.status, matchedRec.id, lastHudLookupToken, norm.code);
-        }
-      }
-    }
-
-    function refreshCurrentHud() {
-      if (!lastHudCode) return;
-      const code = lastHudCode;
-      const norm = normalizeCode(code);
-      const match = typeof currentContext.lookupCodeLocally === 'function'
-        ? currentContext.lookupCodeLocally(norm.code)
-        : { status: 'unknown', code: norm.code };
-      if (lastResolvedCandidates.length > 0) {
-        renderOnlineCandidatesIntoHud(code, lastResolvedCandidates, lastHudLookupToken);
-        if (match.status === 'owned' || match.status === 'hunt') {
-          const primaryEl = getEl('scannerHudPrimaryCard');
-          const firstCand = lastResolvedCandidates[0];
-          const rec = match.owned || match.hunt;
-          const canHydrateCover = typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline();
-          lastHudMatchSnapshot = { norm: norm, match: match, viaLabel: match.matchedVia || '', cand: firstCand, candIdx: 0 };
-          if (primaryEl) {
-            setReticleState(match.status, 1200);
-            primaryEl.innerHTML = buildMatchCardHtml(norm, match, match.matchedVia, firstCand, {
-              candIdx: 0,
-              canHydrateCover: canHydrateCover
-            });
-          }
-          if (rec && rec.id && canHydrateCover && !resolveThumbInfo(match.status, rec.id, firstCand, rec).url) {
-            hydrateMatchedCoverAsync(match.status, rec.id, lastHudLookupToken, code);
-          }
-        }
-        return;
-      }
-      renderHudMatchCard(norm, match, false);
-    }
-
-    function enrichUnknownScan(norm, token, queuedEntryKey) {
-      const onlineBox = getEl('scannerHudOnlineStatus');
-      if (onlineLookupCache.has(norm.code)) {
-        const cachedList = onlineLookupCache.get(norm.code);
-        if (queuedEntryKey && batchQueue) {
-          batchQueue.setLookupState(queuedEntryKey, 'resolved', cachedList, currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
-          renderBatchTray();
-        }
-        renderOnlineCandidatesIntoHud(norm.code, cachedList, token);
-        return Promise.resolve(cachedList);
-      }
-
-      if (typeof currentContext.lookupReleaseOnline !== 'function' || !isNavigatorOnline()) {
-        lastHudLookupState = 'resolved';
-        const isOffline = !isNavigatorOnline();
-        const primaryEl = getEl('scannerHudPrimaryCard');
-        if (primaryEl) {
-          primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, { offline: isOffline });
-        }
-        setReticleState('new', 1200);
-        if (onlineBox) {
-          onlineBox.innerHTML = '<div class="preset-sub">Offline — enter metadata manually or queue code for later enrichment.</div>';
-        }
-        return Promise.resolve([]);
-      }
-      if (onlineBox) {
-        onlineBox.innerHTML = '<div class="preset-sub">Searching MusicBrainz &amp; iTunes...</div>';
-      }
-      if (queuedEntryKey && batchQueue) {
-        batchQueue.setLookupState(queuedEntryKey, 'loading', []);
-        renderBatchTray();
-      }
-      const lookupArg = norm.codeType === 'catno' ? { codeType: 'catno' } : undefined;
-      return Promise.resolve(currentContext.lookupReleaseOnline(norm.code, lookupArg))
-        .then(function (candidates) {
-          const list = Array.isArray(candidates) ? candidates : [];
-          if (list.length > 0) {
-            onlineLookupCache.set(norm.code, list);
-          }
-          if (queuedEntryKey && batchQueue) {
-            batchQueue.setLookupState(queuedEntryKey, 'resolved', list, currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
-            renderBatchTray();
-          }
-          renderOnlineCandidatesIntoHud(norm.code, list, token);
-          return list;
-        })
-        .catch(function () {
-          if (queuedEntryKey && batchQueue) {
-            batchQueue.setLookupState(queuedEntryKey, 'error', []);
-            renderBatchTray();
-          }
-          if (token === lastHudLookupToken && lastHudCode === norm.code) {
-            lastHudLookupState = 'error';
-            const primaryEl = getEl('scannerHudPrimaryCard');
-            if (primaryEl) {
-              primaryEl.innerHTML = buildMatchCardHtml(norm, { status: 'unknown', code: norm.code }, '', null, {});
-            }
-            setReticleState('new', 1200);
-            const box = getEl('scannerHudOnlineStatus');
-            if (box) box.innerHTML = '<div class="preset-sub">Online lookup unavailable — add or queue manually.</div>';
-          }
-          return [];
-        });
-    }
-
-    function handleDetectedCode(rawCode, source, opts) {
-      const options = opts || {};
-      const norm = normalizeCode(rawCode, options.forceCodeType ? { forceCodeType: options.forceCodeType } : undefined);
-      if (!norm.code) return false;
-
-      if (options.fromLiveCamera) {
-        if (norm.code === lastHudCode && (lastHudLookupState === 'loading' || lastHudLookupState === 'resolved')) {
-          if (scanCooldown) scanCooldown.shouldAccept(norm.code);
-          return false;
-        }
-        if (scanCooldown && !scanCooldown.shouldAccept(norm.code)) {
-          return false;
-        }
-        triggerScanFeedback();
-        const inputEl = getEl('scannerManualInput');
-        const isEditing = manualInputFocused || (typeof document !== 'undefined' && document.activeElement === inputEl);
-        if (inputEl && !isEditing) inputEl.value = norm.code;
-      }
-
-      const match = typeof currentContext.lookupCodeLocally === 'function'
-        ? currentContext.lookupCodeLocally(norm.code)
-        : { status: 'unknown', code: norm.code };
-
-      lastHudLookupToken++;
-      const token = lastHudLookupToken;
-      const isUnknown = match.status === 'unknown';
-      lastHudLookupState = isUnknown ? 'loading' : 'resolved';
-      renderHudMatchCard(norm, match, isUnknown);
-
-      let queuedKey = null;
-      if (options.fromLiveCamera && !options.skipBatchEnqueue && batchMode && batchQueue) {
-        const qRes = batchQueue.enqueue({
-          code: norm.code,
-          codeType: norm.codeType,
-          source: source || 'camera',
-          localMatch: match
-        });
-        if (qRes.added && qRes.entry) {
-          queuedKey = qRes.entry.key;
-        }
-        renderBatchTray();
-      }
-
-      if (isUnknown) {
-        enrichUnknownScan(norm, token, queuedKey);
-      }
-      return true;
-    }
-
-    function runManualLookup() {
-      const inputEl = getEl('scannerManualInput');
-      const resultEl = getEl('scannerManualResult');
-      if (!inputEl || !resultEl) return;
-      const code = inputEl.value.trim();
-      if (!code) {
-        clearHudResult();
-        return;
-      }
-      if (scanMode !== 'cover') {
-        setScanPaused(true);
-      }
-      handleDetectedCode(code, 'manual', { fromLiveCamera: false });
-    }
-
-    async function commitBatchQueue() {
-      if (!batchQueue || typeof currentContext.commitScannedBatch !== 'function') return;
-      const shopEl = getEl('scannerBatchShop');
-      const dateEl = getEl('scannerBatchDate');
-      const catEl = getEl('scannerBatchCategory');
-      const built = batchQueue.buildOwnedDrafts({
-        purchaseShop: shopEl ? shopEl.value.trim() : '',
-        purchaseDate: dateEl ? dateEl.value.trim() : '',
-        category: catEl ? catEl.value.trim() : ''
-      });
-      if (!built || built.drafts.length === 0) return;
-
-      const btn = getEl('scannerCommitBatchBtn');
-      if (btn) btn.disabled = true;
-      try {
-        const res = await currentContext.commitScannedBatch(built.drafts);
-        if (res && res.ok) {
-          batchQueue.removeMany(built.committedKeys);
-          renderBatchTray();
-        }
-      } finally {
-        if (btn) btn.disabled = batchQueue.getSummary().readyToAdd === 0;
-      }
-    }
-
     function ensureModalDom() {
       if (modalCreated || typeof document === 'undefined') return;
       modalCreated = true;
@@ -2959,195 +1593,7 @@
         backdrop.setAttribute('role', 'dialog');
         backdrop.setAttribute('aria-modal', 'true');
         backdrop.setAttribute('aria-label', 'Camera Scanner');
-        backdrop.innerHTML =
-          '<div class="scanner-dialog">' +
-            '<div class="scanner-header">' +
-              '<div class="scanner-title-group">' +
-                '<h2 class="scanner-title">Disk Crate</h2>' +
-                '<span id="scannerLivePill" class="scanner-live-pill idle">Idle</span>' +
-              '</div>' +
-              '<div class="scanner-btn-group">' +
-                '<button id="scannerBatchToggleBtn" type="button" class="btn">Batch: Off</button>' +
-                '<button id="scannerViewManagerBtn" type="button" class="btn">⚙ Engine</button>' +
-                '<button id="closeScannerModalBtn" type="button" class="btn" aria-label="Close scanner">✕</button>' +
-              '</div>' +
-            '</div>' +
-
-            '<!-- Opt-In Download Confirmation Gate -->' +
-            '<section id="scannerGatePanel" class="scanner-panel">' +
-              '<div class="scanner-gate-card">' +
-                '<strong class="scanner-gate-heading">Download Opt-In WASM Scanner Runtime?</strong>' +
-                '<p class="scanner-gate-desc">' +
-                  'Disk Crate loads 0 bytes of scanner runtime on startup. Confirm below to download and SHA-256 verify the local runtime pack into isolated Cache Storage so scanning works offline.' +
-                '</p>' +
-                '<div class="scanner-gate-meta">' +
-                  '<span id="scannerGateSizeText">Estimated download: checking manifest...</span>' +
-                  '<span>· Zero effect on Hunt or Owned databases · 1-click Wipe anytime</span>' +
-                '</div>' +
-                '<div id="scannerGateError" class="scanner-error-banner hidden"></div>' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerConfirmDownloadBtn" type="button" class="btn btn-primary">Download &amp; Enable Scanner</button>' +
-                  '<button id="scannerOpenManagerBtn" type="button" class="btn">Manage Packs</button>' +
-                  '<button id="scannerCancelGateBtn" type="button" class="btn">Cancel</button>' +
-                '</div>' +
-              '</div>' +
-            '</section>' +
-
-            '<!-- Continuous Live Viewfinder -->' +
-            '<section id="scannerViewfinderPanel" class="scanner-panel hidden">' +
-              '<div id="scannerCoverCollapsedBar" class="scanner-cover-collapsed-bar hidden">' +
-                '<span class="scanner-cover-collapsed-label">Cover captured · camera paused</span>' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerRetakeCoverBtn" type="button" class="btn btn-primary">Retake Cover</button>' +
-                  '<button id="scannerCollapsedToBarcodeBtn" type="button" class="btn">Barcode</button>' +
-                  '<button id="scannerCollapsedToSpineBtn" type="button" class="btn">Spine</button>' +
-                '</div>' +
-              '</div>' +
-              '<div id="scannerViewfinderWrap" class="scanner-viewfinder-wrap">' +
-                '<video id="scannerVideo" autoplay playsinline muted></video>' +
-                '<div class="scanner-mode-switch" role="tablist" aria-label="Scan mode">' +
-                  '<button id="scannerModeBarcodeBtn" type="button" class="scanner-mode-tab active">Barcode</button>' +
-                  '<button id="scannerModeSpineBtn" type="button" class="scanner-mode-tab">Spine</button>' +
-                  '<button id="scannerModeCoverBtn" type="button" class="scanner-mode-tab">Cover</button>' +
-                '</div>' +
-                '<div id="scannerReticle" class="scanner-reticle">' +
-                  '<span id="scannerReticleLabel" class="scanner-reticle-label">Align Barcode</span>' +
-                '</div>' +
-                '<div id="scannerLightHint" class="scanner-vf-pill scanner-vf-pill--top-left hidden"></div>' +
-                '<div class="scanner-vf-controls">' +
-                  '<button id="scannerZoomBtn" type="button" class="scanner-vf-btn" title="Cycle Zoom (1× / 2× / 3×)" aria-label="Cycle camera zoom">1×</button>' +
-                  '<button id="scannerSpineOrientBtn" type="button" class="scanner-vf-btn hidden" title="Auto-rotate text (0° / ±90°)" aria-label="Auto-rotate text (0° / ±90°)">⟳</button>' +
-                  '<button id="scannerTorchBtn" type="button" class="scanner-vf-btn hidden" title="Toggle Flashlight" aria-label="Toggle flashlight">⚡</button>' +
-                  '<button id="scannerSwitchCamBtn" type="button" class="scanner-vf-btn" title="Switch Camera" aria-label="Switch camera">🔄</button>' +
-                  '<button id="scannerSoundToggleBtn" type="button" class="scanner-vf-btn" title="Sound Off" aria-label="Sound Off">🔇</button>' +
-                '</div>' +
-                '<button id="scannerCodePill" type="button" class="scanner-vf-pill scanner-vf-pill--code hidden" title="Tap to edit detected code"></button>' +
-                '<div id="scannerSpineOptInOverlay" class="scanner-spine-optin hidden">' +
-                  '<div id="scannerSpineOptInText">Download offline Spine OCR pack?</div>' +
-                  '<div class="scanner-btn-group">' +
-                    '<button id="scannerEnableSpineOcrBtn" type="button" class="btn btn-primary">Download Spine OCR</button>' +
-                    '<button id="scannerCancelSpineOcrBtn" type="button" class="btn">Back to Barcode</button>' +
-                  '</div>' +
-                '</div>' +
-                '<div id="scannerCoverOptInOverlay" class="scanner-spine-optin hidden">' +
-                  '<div id="scannerCoverOptInText">Download offline Front-Cover Matcher pack?</div>' +
-                  '<div class="scanner-btn-group">' +
-                    '<button id="scannerEnableCoverBtn" type="button" class="btn btn-primary">Download Cover Matcher</button>' +
-                    '<button id="scannerCancelCoverBtn" type="button" class="btn">Back to Barcode</button>' +
-                  '</div>' +
-                '</div>' +
-                '<div id="scannerPauseOverlay" class="scanner-spine-optin hidden">' +
-                  '<div id="scannerPauseText">Camera paused while away</div>' +
-                  '<div class="scanner-btn-group">' +
-                    '<button id="scannerResumeCamBtn" type="button" class="btn btn-primary">Resume Camera</button>' +
-                  '</div>' +
-                '</div>' +
-                '<canvas id="scannerCanvas" class="scanner-canvas-hidden"></canvas>' +
-              '</div>' +
-              '<div id="scannerZoomBar" class="scanner-zoom-bar">' +
-                '<button id="scannerZoomOutBtn" type="button" class="btn scanner-zoom-step-btn" aria-label="Zoom out">−</button>' +
-                '<input id="scannerZoomSlider" class="scanner-zoom-slider" type="range" min="1" max="3" step="0.1" value="1" aria-label="Camera zoom" />' +
-                '<button id="scannerZoomInBtn" type="button" class="btn scanner-zoom-step-btn" aria-label="Zoom in">+</button>' +
-                '<span id="scannerZoomValue" class="scanner-zoom-val">1×</span>' +
-              '</div>' +
-              '<div id="scannerSpineLiveBar" class="scanner-spine-live-bar hidden">' +
-                '<span id="scannerSpineLiveText" class="scanner-spine-live-text">Spine OCR ready</span>' +
-                '<button id="scannerDebugToggleBtn" type="button" class="btn scanner-debug-toggle-btn" aria-expanded="false">Debug ▾</button>' +
-              '</div>' +
-              '<div id="scannerCoverActionBar" class="scanner-cover-bar hidden">' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerSnapCoverBtn" type="button" class="btn btn-primary">Scan Cover</button>' +
-                  '<button id="scannerSyncCoverIndexBtn" type="button" class="btn">Sync Index</button>' +
-                '</div>' +
-                '<span id="scannerCoverIndexSummary" class="scanner-spine-live-text">0 indexed</span>' +
-              '</div>' +
-              '<div id="scannerCamErrorRow" class="scanner-cam-error-row hidden">' +
-                '<div id="scannerCamError" class="scanner-error-banner hidden"></div>' +
-                '<button id="scannerStartCamBtn" type="button" class="btn">Retry Cam</button>' +
-              '</div>' +
-            '</section>' +
-
-            '<!-- Front-Cover Visual Match Results & Google Lens Fallback -->' +
-            '<div id="scannerCoverResultsBox" class="scanner-cover-results hidden">' +
-              '<div class="scanner-cover-snap-row">' +
-                '<img id="scannerCoverSnapImg" class="scanner-cover-snap-img" src="" alt="Captured cover" />' +
-                '<div class="scanner-cover-summary-wrap">' +
-                  '<div id="scannerCoverMatchSummary" class="scanner-cover-summary"></div>' +
-                  '<div class="scanner-btn-group scanner-cover-actions">' +
-                    '<button id="scannerCoverAddPhotoBtn" type="button" class="btn">+ Add with This Photo</button>' +
-                  '</div>' +
-                '</div>' +
-              '</div>' +
-              '<div id="scannerCoverCandList" class="scanner-cover-cand-list"></div>' +
-              '<div class="scanner-lens-box">' +
-                '<div class="scanner-lens-row">' +
-                  '<button id="scannerShareLensBtn" type="button" class="btn">Share to Google Lens</button>' +
-                  '<input id="scannerLensInput" class="drawer-input" type="text" placeholder="Paste Google Lens link, title, or catalog #" aria-label="Paste Google Lens link, title, or catalog number" />' +
-                  '<button id="scannerLensLookupBtn" type="button" class="btn btn-primary">Resolve</button>' +
-                '</div>' +
-                '<div id="scannerLensHint" class="scanner-lens-hint hidden"></div>' +
-              '</div>' +
-            '</div>' +
-
-            '<!-- Editable Code / Manual Lookup Bar -->' +
-            '<div class="scanner-manual-box">' +
-              '<div class="scanner-manual-row">' +
-                '<input id="scannerManualInput" class="drawer-input" type="text" placeholder="Barcode or catalog # (e.g. KSCL-737)" aria-label="Manual barcode or catalog number" />' +
-                '<button id="scannerManualSubmitBtn" type="button" class="btn">Lookup</button>' +
-                '<button id="scannerResumeScanBtn" type="button" class="btn btn-primary hidden">Resume</button>' +
-              '</div>' +
-            '</div>' +
-
-            '<!-- Immediate Shop-First Result Spotlight -->' +
-            '<div id="scannerManualResult" class="scanner-result-spotlight hidden"></div>' +
-
-            '<!-- Spine OCR Diagnostics (placed below Spotlight card so matches stay visible) -->' +
-            '<div id="scannerDebugPanel" class="scanner-debug-panel hidden">' +
-              '<canvas id="scannerDebugCanvas" class="scanner-debug-canvas"></canvas>' +
-              '<pre id="scannerDebugText" class="scanner-debug-pre">Waiting for Spine OCR frames...</pre>' +
-            '</div>' +
-
-            '<!-- Engine Manager -->' +
-            '<section id="scannerManagerPanel" class="scanner-panel hidden">' +
-              '<div id="scannerCapsText" class="preset-sub"></div>' +
-              '<div id="scannerCacheFootprint" class="count-mono scanner-cache-footprint">Offline Scanner Cache: 0 B</div>' +
-              '<div class="scanner-diag-box">' +
-                '<div class="scanner-hud-bar">' +
-                  '<span id="scannerHudStatus" class="scanner-hud-status">Initializing WASM Worker...</span>' +
-                  '<span id="scannerFrameCounter" class="count-mono">0 frames</span>' +
-                '</div>' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerGuideToggleBtn" type="button" class="btn">Guide: Barcode / Spine</button>' +
-                '</div>' +
-              '</div>' +
-              '<div id="scannerManagerPacksList" class="scanner-pack-list"></div>' +
-              '<div class="scanner-controls-row">' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerPreDownloadAllBtn" type="button" class="btn btn-primary">Pre-Download Available</button>' +
-                  '<button id="scannerBackToScanBtn" type="button" class="btn">← Back to Scanner</button>' +
-                '</div>' +
-                '<button id="scannerWipeBtn" type="button" class="btn btn-danger">Wipe Scanner Engine &amp; Cache</button>' +
-              '</div>' +
-            '</section>' +
-
-            '<!-- Phase 3b Batch Queue Tray -->' +
-            '<section id="scannerBatchTray" class="scanner-batch-tray hidden">' +
-              '<div class="scanner-batch-header">' +
-                '<strong id="scannerBatchSummary" class="scanner-batch-summary">0 queued</strong>' +
-                '<div class="scanner-btn-group">' +
-                  '<button id="scannerBatchDefaultsToggleBtn" type="button" class="btn">Options ▾</button>' +
-                  '<button id="scannerClearBatchBtn" type="button" class="btn">Clear</button>' +
-                  '<button id="scannerCommitBatchBtn" type="button" class="btn btn-primary" disabled>Add All (0)</button>' +
-                '</div>' +
-              '</div>' +
-              '<div id="scannerBatchDefaultsRow" class="scanner-batch-defaults hidden">' +
-                '<input id="scannerBatchShop" class="drawer-input" type="text" placeholder="Shop (optional)" />' +
-                '<input id="scannerBatchDate" class="drawer-input" type="text" placeholder="Date YYYY-MM-DD" />' +
-                '<input id="scannerBatchCategory" class="drawer-input" type="text" placeholder="Category (optional)" />' +
-              '</div>' +
-              '<div id="scannerBatchList" class="scanner-batch-list"></div>' +
-            '</section>' +
-          '</div>';
+        backdrop.innerHTML = getDomMod().buildScannerModalHtml();
         document.body.appendChild(backdrop);
       }
 
@@ -3168,7 +1614,7 @@
       function openManagerView() {
         stopCameraOnly();
         showPanel('manager');
-        renderBatchTray();
+        hud.renderBatchTray();
         refreshManagerPanel();
       }
       if (openMgrBtn) openMgrBtn.addEventListener('click', openManagerView);
@@ -3244,9 +1690,9 @@
       const batchToggleBtn = getEl('scannerBatchToggleBtn');
       if (batchToggleBtn) {
         batchToggleBtn.addEventListener('click', function () {
-          batchMode = !batchMode;
+          hud.toggleBatchMode();
           updateModeToggleButtons();
-          renderBatchTray();
+          hud.renderBatchTray();
         });
       }
 
@@ -3301,15 +1747,15 @@
       if (cancelCoverBtn) cancelCoverBtn.addEventListener('click', function () { return switchScanMode('barcode'); });
 
       const snapCoverBtn = getEl('scannerSnapCoverBtn');
-      if (snapCoverBtn) snapCoverBtn.addEventListener('click', handleSnapCover);
+      if (snapCoverBtn) snapCoverBtn.addEventListener('click', coverFlow.handleSnapCover);
       const syncCoverBtn = getEl('scannerSyncCoverIndexBtn');
-      if (syncCoverBtn) syncCoverBtn.addEventListener('click', function () { return syncCoverIndex(); });
+      if (syncCoverBtn) syncCoverBtn.addEventListener('click', function () { return coverFlow.syncCoverIndex(); });
 
       const coverAddPhotoBtn = getEl('scannerCoverAddPhotoBtn');
       if (coverAddPhotoBtn) {
         coverAddPhotoBtn.addEventListener('click', function () {
           if (typeof currentContext.openAddReleaseWithCover === 'function') {
-            const photo = lastCoverCapturedDataUrl;
+            const photo = coverFlow.getCapturedDataUrl();
             close();
             currentContext.openAddReleaseWithCover(null, '', photo);
           }
@@ -3325,27 +1771,27 @@
             : rawTarget;
           const idxAttr = btn && typeof btn.getAttribute === 'function' ? btn.getAttribute('data-cover-cand-idx') : null;
           if (idxAttr !== null) {
-            selectCoverCandidate(parseInt(idxAttr, 10));
+            coverFlow.selectCoverCandidate(parseInt(idxAttr, 10));
           }
         });
       }
 
       const shareLensBtn = getEl('scannerShareLensBtn');
-      if (shareLensBtn) shareLensBtn.addEventListener('click', handleShareToLens);
+      if (shareLensBtn) shareLensBtn.addEventListener('click', coverFlow.handleShareToLens);
       const lensLookupBtn = getEl('scannerLensLookupBtn');
       const lensInput = getEl('scannerLensInput');
-      if (lensLookupBtn) lensLookupBtn.addEventListener('click', handleLensPasteLookup);
+      if (lensLookupBtn) lensLookupBtn.addEventListener('click', coverFlow.handleLensPasteLookup);
       if (lensInput) {
         lensInput.addEventListener('input', function () {
           const resBox = getEl('scannerCoverResultsBox');
           if (resBox && resBox.classList && !resBox.classList.contains('hidden')) {
-            saveCoverLensDraft();
+            coverFlow.saveCoverLensDraft();
           }
         });
         lensInput.addEventListener('keydown', function (e) {
           if (e && e.key === 'Enter') {
             if (typeof e.preventDefault === 'function') e.preventDefault();
-            return handleLensPasteLookup();
+            return coverFlow.handleLensPasteLookup();
           }
         });
       }
@@ -3361,48 +1807,23 @@
 
       const batchDefaultsToggleBtn = getEl('scannerBatchDefaultsToggleBtn');
       if (batchDefaultsToggleBtn) {
-        batchDefaultsToggleBtn.addEventListener('click', function () {
-          batchDefaultsOpen = !batchDefaultsOpen;
-          renderBatchTray();
-        });
+        batchDefaultsToggleBtn.addEventListener('click', hud.toggleBatchDefaults);
       }
 
       const clearBatchBtn = getEl('scannerClearBatchBtn');
       if (clearBatchBtn) {
-        clearBatchBtn.addEventListener('click', function () {
-          if (batchQueue) batchQueue.clear();
-          renderBatchTray();
-        });
+        clearBatchBtn.addEventListener('click', hud.clearBatchQueue);
       }
 
       const commitBatchBtn = getEl('scannerCommitBatchBtn');
       if (commitBatchBtn) {
-        commitBatchBtn.addEventListener('click', commitBatchQueue);
+        commitBatchBtn.addEventListener('click', hud.commitBatchQueue);
       }
 
       const batchListEl = getEl('scannerBatchList');
       if (batchListEl) {
-        batchListEl.addEventListener('click', function (e) {
-          if (!batchQueue) return;
-          const rawTarget = e && e.target;
-          const rmBtn = rawTarget && typeof rawTarget.closest === 'function'
-            ? rawTarget.closest('[data-batch-remove]')
-            : rawTarget;
-          const rmKey = rmBtn && typeof rmBtn.getAttribute === 'function' ? rmBtn.getAttribute('data-batch-remove') : null;
-          if (rmKey) {
-            batchQueue.remove(rmKey);
-            renderBatchTray();
-          }
-        });
-        batchListEl.addEventListener('change', function (e) {
-          if (!batchQueue) return;
-          const target = e && e.target;
-          const dupKey = target && typeof target.getAttribute === 'function' ? target.getAttribute('data-batch-dup') : null;
-          if (dupKey) {
-            batchQueue.setIncludeOwnedDuplicate(dupKey, !!target.checked);
-            renderBatchTray();
-          }
-        });
+        batchListEl.addEventListener('click', hud.handleBatchListClick);
+        batchListEl.addEventListener('change', hud.handleBatchListChange);
       }
 
       const preDlBtn = getEl('scannerPreDownloadAllBtn');
@@ -3423,9 +1844,9 @@
       if (wipeBtn) {
         wipeBtn.addEventListener('click', async function () {
           if (!activeManager) return;
-          onlineLookupCache.clear();
-          coverIndexEntries = [];
-          resetCoverSnapResults();
+          hud.clearOnlineCache();
+          coverFlow.clearIndexEntries();
+          coverFlow.resetCoverSnapResults();
           await activeManager.wipeAll({ onBeforeWipe: teardownWorkerAndCamera });
           setHudStatus('Scanner Wiped (0 KB cached)');
           await refreshManagerPanel();
@@ -3469,7 +1890,7 @@
       const collapsedBarcodeBtn = getEl('scannerCollapsedToBarcodeBtn');
       const collapsedSpineBtn = getEl('scannerCollapsedToSpineBtn');
       const codePillBtn = getEl('scannerCodePill');
-      if (manualBtn) manualBtn.addEventListener('click', runManualLookup);
+      if (manualBtn) manualBtn.addEventListener('click', hud.runManualLookup);
       if (manualInput) {
         manualInput.addEventListener('focus', function () {
           manualInputFocused = true;
@@ -3483,7 +1904,7 @@
         manualInput.addEventListener('keydown', function (e) {
           if (e && e.key === 'Enter') {
             if (typeof e.preventDefault === 'function') e.preventDefault();
-            runManualLookup();
+            hud.runManualLookup();
           }
         });
       }
@@ -3491,8 +1912,8 @@
       if (resumeCamBtn) resumeCamBtn.addEventListener('click', resumeCamera);
       if (retakeCoverBtn) {
         retakeCoverBtn.addEventListener('click', function () {
-          clearCoverLensDraft();
-          resetCoverSnapResults();
+          coverFlow.clearCoverLensDraft();
+          coverFlow.resetCoverSnapResults();
           return resumeCamera();
         });
       }
@@ -3500,114 +1921,15 @@
       if (collapsedSpineBtn) collapsedSpineBtn.addEventListener('click', function () { return switchScanMode('spine'); });
       if (codePillBtn) {
         codePillBtn.addEventListener('click', function () {
-          const targetCode = lastPillCode || lastHudCode;
+          const targetCode = lastPillCode || hud.getLastHudCode();
           if (targetCode) beginCodeEdit(targetCode);
         });
       }
 
       const manualResult = getEl('scannerManualResult');
       if (manualResult) {
-        manualResult.addEventListener('error', function (e) {
-          const img = e && e.target;
-          if (!img || img.tagName !== 'IMG' || !img.parentNode) return;
-          const fbMode = typeof img.getAttribute === 'function' ? img.getAttribute('data-cover-fallback-mode') : '';
-          const fbId = typeof img.getAttribute === 'function' ? img.getAttribute('data-cover-fallback-id') : '';
-          if (fbMode && fbId && typeof currentContext.resolveLocalCover === 'function' && isNavigatorOnline()) {
-            img.parentNode.className = 'scanner-thumb scanner-thumb--loading';
-            img.parentNode.innerHTML = buildLoadingThumbInnerHtml();
-            hydrateMatchedCoverAsync(fbMode, fbId, lastHudLookupToken, lastHudCode);
-            return;
-          }
-          img.parentNode.innerHTML = '<span>💿</span>';
-        }, true);
-
-        manualResult.addEventListener('click', async function (e) {
-          const btn = e && e.target && (typeof e.target.closest === 'function'
-            ? e.target.closest('[data-scanner-clear], [data-scanner-edit-code], [data-scanner-jump], [data-scanner-add], [data-scanner-acquire], [data-scanner-found-add], [data-scanner-quick-add], [data-scanner-add-hunt], [data-scanner-add-hunt-code], [data-scanner-queue], [data-scanner-queue-cand], [data-scanner-edit-cand]')
-            : e.target);
-          if (!btn || typeof btn.getAttribute !== 'function') return;
-
-          if (btn.getAttribute('data-scanner-clear')) {
-            clearHudResult();
-            return;
-          }
-          const editCodeVal = btn.getAttribute('data-scanner-edit-code');
-          if (editCodeVal) {
-            beginCodeEdit(editCodeVal);
-            return;
-          }
-
-          const jumpMode = btn.getAttribute('data-scanner-jump');
-          const targetId = btn.getAttribute('data-target-id');
-          const addCode = btn.getAttribute('data-scanner-add');
-          const acquireId = btn.getAttribute('data-scanner-acquire');
-          const foundAddHuntId = btn.getAttribute('data-scanner-found-add');
-          const quickAddIdx = btn.getAttribute('data-scanner-quick-add');
-          const addHuntIdx = btn.getAttribute('data-scanner-add-hunt');
-          const addHuntCode = btn.getAttribute('data-scanner-add-hunt-code');
-          const queueCode = btn.getAttribute('data-scanner-queue');
-          const queueCandIdx = btn.getAttribute('data-scanner-queue-cand');
-          const editCandIdx = btn.getAttribute('data-scanner-edit-cand');
-
-          async function runAndRefresh(fn) {
-            btn.disabled = true;
-            try {
-              await fn();
-              refreshCurrentHud();
-              renderBatchTray();
-            } finally {
-              btn.disabled = false;
-            }
-          }
-
-          if (jumpMode && targetId && typeof currentContext.onJumpToItem === 'function') {
-            close();
-            currentContext.onJumpToItem(jumpMode, targetId);
-          } else if (foundAddHuntId && typeof currentContext.foundAndAddHuntItem === 'function') {
-            const candIdxAttr = btn.getAttribute('data-cand-idx');
-            const cand = candIdxAttr !== null
-              ? (lastResolvedCandidates[parseInt(candIdxAttr, 10)] || null)
-              : (lastResolvedCandidates[0] || null);
-            await runAndRefresh(function () { return currentContext.foundAndAddHuntItem(foundAddHuntId, cand, lastHudCode); });
-          } else if (quickAddIdx !== null && typeof currentContext.quickAddReleaseFromScanner === 'function') {
-            const cand = lastResolvedCandidates[parseInt(quickAddIdx, 10)] || null;
-            await runAndRefresh(function () { return currentContext.quickAddReleaseFromScanner(cand, lastHudCode); });
-          } else if (addHuntIdx !== null && typeof currentContext.addScannedItemToHunt === 'function') {
-            const cand = lastResolvedCandidates[parseInt(addHuntIdx, 10)] || null;
-            await runAndRefresh(function () { return currentContext.addScannedItemToHunt(cand, lastHudCode); });
-          } else if (addHuntCode && typeof currentContext.addScannedItemToHunt === 'function') {
-            await runAndRefresh(function () { return currentContext.addScannedItemToHunt(null, addHuntCode); });
-          } else if (acquireId && typeof currentContext.onMarkHuntAcquired === 'function') {
-            currentContext.onMarkHuntAcquired(acquireId);
-            refreshCurrentHud();
-            renderBatchTray();
-          } else if (queueCode && batchQueue) {
-            const norm = normalizeCode(queueCode);
-            const match = typeof currentContext.lookupCodeLocally === 'function'
-              ? currentContext.lookupCodeLocally(norm.code)
-              : { status: 'unknown', code: norm.code };
-            batchQueue.enqueue({ code: norm.code, codeType: norm.codeType, source: 'manual', localMatch: match });
-            renderBatchTray();
-          } else if (queueCandIdx !== null && batchQueue) {
-            const c = lastResolvedCandidates[parseInt(queueCandIdx, 10)];
-            const norm = normalizeCode(lastHudCode);
-            const match = typeof currentContext.lookupCodeLocally === 'function'
-              ? currentContext.lookupCodeLocally(norm.code)
-              : { status: 'unknown', code: norm.code };
-            const qRes = batchQueue.enqueue({ code: norm.code, codeType: norm.codeType, source: 'online-match', localMatch: match });
-            if (qRes.entry && c) {
-              batchQueue.setLookupState(qRes.entry.key, 'resolved', [c], currentContext.lookupCodeLocally, currentContext.lookupCandidateLocally);
-            }
-            renderBatchTray();
-          } else if (editCandIdx !== null && typeof currentContext.openAddReleaseWithCandidate === 'function') {
-            const cand = lastResolvedCandidates[parseInt(editCandIdx, 10)];
-            close();
-            currentContext.openAddReleaseWithCandidate(cand, lastHudCode);
-          } else if (addCode && typeof currentContext.openAddReleaseWithCode === 'function') {
-            close();
-            currentContext.openAddReleaseWithCode(addCode);
-          }
-        });
+        manualResult.addEventListener('error', hud.handleManualResultError, true);
+        manualResult.addEventListener('click', hud.handleManualResultClick);
       }
 
       if (!lifecycleBound && typeof document !== 'undefined') {
@@ -3640,14 +1962,14 @@
       const decMod = getDecodersMod();
       if (decMod) {
         scanCooldown = decMod.createScanCooldown(2000);
-        if (!batchQueue) batchQueue = decMod.createScanBatchQueue();
         if (typeof decMod.createSpineConsensusBuffer === 'function') {
           spineConsensus = decMod.createSpineConsensusBuffer();
         }
       }
+      hud.resetForOpen(decMod, currentContext.appMode === 'collection');
 
       const incomingLens = String(currentContext.initialLensQuery || '').trim();
-      const savedDraft = readCoverLensDraft();
+      const savedDraft = coverFlow.readCoverLensDraft();
       const manInputEl = getEl('scannerManualInput');
       if (manInputEl) manInputEl.value = '';
       scanMode = 'barcode';
@@ -3666,16 +1988,10 @@
       lastSpineCropMeta = null;
       lastSpineDebugImg = null;
       coverOptInPending = false;
-      coverIndexEntries = [];
+      coverFlow.clearIndexEntries();
       setSpineOptInOverlay(false);
       setCoverOptInOverlay(false);
-      resetCoverSnapResults();
-      batchMode = currentContext.appMode === 'collection';
-      batchDefaultsOpen = false;
-      lastHudLookupState = 'idle';
-      lastHudCode = '';
-      lastResolvedCandidates = [];
-      onlineLookupCache.clear();
+      coverFlow.resetCoverSnapResults();
       setCodePill('');
       setLightHint('');
       setReticleState('idle');
@@ -3732,42 +2048,42 @@
 
       if (incomingLens || (savedDraft && savedDraft.dataUrl)) {
         if (savedDraft && savedDraft.dataUrl) {
-          lastCoverCapturedDataUrl = savedDraft.dataUrl;
+          coverFlow.setCapturedDataUrl(savedDraft.dataUrl);
         }
         scanMode = 'cover';
         updateModeToggleButtons();
         if (status.ready) {
           showPanel('viewfinder');
-          renderBatchTray();
+          hud.renderBatchTray();
           updateScanModeUi();
           setCoverViewfinderCollapsed(true);
         } else {
           showPanel('gate');
-          renderBatchTray();
+          hud.renderBatchTray();
         }
         const restoredSummary = incomingLens
           ? 'Shared link received — resolving below.'
           : ((savedDraft && savedDraft.summary) || 'Restored captured cover.');
-        renderCoverResults(restoredSummary, []);
+        coverFlow.renderCoverResults(restoredSummary, []);
         const lensInputEl = getEl('scannerLensInput');
         if (lensInputEl) {
           lensInputEl.value = incomingLens || (savedDraft && savedDraft.lensInput) || '';
         }
-        saveCoverLensDraft(restoredSummary);
+        coverFlow.saveCoverLensDraft(restoredSummary);
         if (incomingLens) {
-          await handleLensPasteLookup();
+          await coverFlow.handleLensPasteLookup();
         }
       } else if (status.ready) {
         await enterViewfinderSafely();
       } else {
         showPanel('gate');
-        renderBatchTray();
+        hud.renderBatchTray();
       }
     }
 
     function close(closeOpts) {
       if (!(closeOpts && closeOpts.preserveCoverDraft)) {
-        clearCoverLensDraft();
+        coverFlow.clearCoverLensDraft();
       }
       isOpen = false;
       setReticleState('idle');
@@ -3779,20 +2095,74 @@
       if (modal) modal.classList.remove('open');
     }
 
+    const hudMod = resolveSiblingMod('scannerHud', 'scannerHud', './scanner-hud.js');
+    const coverFlowMod = resolveSiblingMod('scannerCoverFlow', 'scannerCoverFlow', './scanner-cover-flow.js');
+    if (!hudMod || typeof hudMod.createScannerHud !== 'function' || !coverFlowMod || typeof coverFlowMod.createScannerCoverFlow !== 'function') {
+      throw new Error('scanner-hud.js, scanner-cover-flow.js, and scanner-dom.js must load before scanner-ui.js');
+    }
+
+    let coverFlow = null;
+    const hud = hudMod.createScannerHud({
+      getEl: getEl,
+      getContext: function () { return currentContext; },
+      getDomMod: getDomMod,
+      getDecodersMod: getDecodersMod,
+      normalizeCode: normalizeCode,
+      isNavigatorOnline: isNavigatorOnline,
+      triggerScanFeedback: triggerScanFeedback,
+      setReticleState: setReticleState,
+      setCodePill: setCodePill,
+      setScanPaused: setScanPaused,
+      beginCodeEdit: beginCodeEdit,
+      getScanMode: function () { return scanMode; },
+      getActivePanel: function () { return activePanel; },
+      isManualInputFocused: function () { return manualInputFocused; },
+      clearPillAndFocusState: function () { manualInputFocused = false; lastPillCode = ''; },
+      getScanCooldown: function () { return scanCooldown; },
+      isCoverCollapsed: function () { return coverViewfinderCollapsed; },
+      isCameraPaused: function () { return Boolean(cameraPausedReason); },
+      isScanPaused: function () { return scanPaused; },
+      resumeCamera: resumeCamera,
+      clearCoverLensDraft: function () { coverFlow.clearCoverLensDraft(); },
+      resetCoverSnapResults: function () { coverFlow.resetCoverSnapResults(); },
+      closeScanner: close
+    });
+
+    coverFlow = coverFlowMod.createScannerCoverFlow({
+      root: root,
+      getEl: getEl,
+      getContext: function () { return currentContext; },
+      getDomMod: getDomMod,
+      getDecodersMod: getDecodersMod,
+      normalizeCode: normalizeCode,
+      isNavigatorOnline: isNavigatorOnline,
+      triggerScanFeedback: triggerScanFeedback,
+      setReticleState: setReticleState,
+      setCoverStatus: setCoverStatus,
+      setLensHint: setLensHint,
+      setCoverViewfinderCollapsed: setCoverViewfinderCollapsed,
+      computeViewfinderVisibleBox: computeViewfinderVisibleBox,
+      getScanMode: function () { return scanMode; },
+      isWorkerCoverReady: function () { return workerCoverReady; },
+      initCoverInWorkerFromCache: initCoverInWorkerFromCache,
+      requestCoverEmbed: requestCoverEmbed,
+      hud: hud
+    });
+
     return {
       open: open,
       close: close,
       isOpen: function () { return isOpen; },
       getActiveWorker: function () { return activeWorker; },
       getManager: function () { return activeManager; },
-      getBatchQueue: function () { return batchQueue; },
-      handleDetectedCode: handleDetectedCode,
+      getBatchQueue: function () { return hud.getBatchQueue(); },
+      handleDetectedCode: hud.handleDetectedCode,
       processFrameTick: processFrameTick,
       switchScanMode: switchScanMode,
-      syncCoverIndex: syncCoverIndex,
-      handleSnapCover: handleSnapCover,
-      handleShareToLens: handleShareToLens,
-      handleLensPasteLookup: handleLensPasteLookup
+      syncCoverIndex: coverFlow.syncCoverIndex,
+      handleSnapCover: coverFlow.handleSnapCover,
+      handleShareToLens: coverFlow.handleShareToLens,
+      handleLensPasteLookup: coverFlow.handleLensPasteLookup
     };
   }
 

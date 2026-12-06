@@ -21,7 +21,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(html.includes('manifest.webmanifest'), 'Expected PWA manifest link in live HTML');
     assert.ok(html.includes('name="theme-color"'), 'Expected theme-color meta tag in live HTML');
 
-    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-ui.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerPath), false, `index.html must not statically load ${eagerPath} on startup`);
     }
 
@@ -64,7 +64,11 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/track-resolver.js',
       'js/scanner-manager.js',
       'js/scanner-decoders.js',
+      'js/scanner-dom.js',
+      'js/scanner-hud.js',
+      'js/scanner-cover-flow.js',
       'js/scanner-ui.js',
+      'js/scanner-bridge.js',
       'js/scanner-worker.js',
       'css/tokens.css',
       'css/styles.css',
