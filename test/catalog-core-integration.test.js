@@ -19,10 +19,25 @@ describe('HTML entrypoint generalization & script wiring', () => {
     assert.equal(fs.existsSync(LEGACY_HTML_PATH), false, 'osaka_cd_cover_album.html should be removed');
     const html = readAppHtml();
     assert.ok(fs.existsSync(CSS_PATH), 'css/styles.css must exist');
+    assert.ok(fs.existsSync(path.join(ROOT_DIR, 'css', 'tokens.css')), 'css/tokens.css must exist');
+    assert.ok(fs.existsSync(path.join(ROOT_DIR, 'css', 'cards.css')), 'css/cards.css must exist');
+    assert.ok(fs.existsSync(path.join(ROOT_DIR, 'css', 'modals.css')), 'css/modals.css must exist');
     assert.ok(html.includes('<title>Disk Crate'), 'index.html should use generic Disk Crate default title');
+    assert.ok(
+      html.includes('<link rel="stylesheet" href="./css/tokens.css" />'),
+      'Expected <link rel="stylesheet" href="./css/tokens.css" /> in index.html'
+    );
     assert.ok(
       html.includes('<link rel="stylesheet" href="./css/styles.css" />'),
       'Expected <link rel="stylesheet" href="./css/styles.css" /> in index.html'
+    );
+    assert.ok(
+      html.includes('<link rel="stylesheet" href="./css/cards.css" />'),
+      'Expected <link rel="stylesheet" href="./css/cards.css" /> in index.html'
+    );
+    assert.ok(
+      html.includes('<link rel="stylesheet" href="./css/modals.css" />'),
+      'Expected <link rel="stylesheet" href="./css/modals.css" /> in index.html'
     );
     assert.equal(html.includes('./data/catalog.js'), false, 'data/catalog.js must not be bundled');
     assert.ok(html.includes('id="catalogFileInput"'), 'Local JSON file input should exist');
@@ -430,12 +445,12 @@ describe('Remote ?catalog=<url> JSON loading and derived storage persistence', (
 
 describe('Responsive CSS grid containment regression', () => {
   it('constrains .modal-stage tracks with minmax(0, 1fr) and .lb-details with min-width: 0', () => {
-    const css = fs.readFileSync(CSS_PATH, 'utf8');
+    const css = fs.readFileSync(path.join(ROOT_DIR, 'css', 'modals.css'), 'utf8');
     const stageMatch = css.match(/\.modal-stage\s*\{[^}]*\}/);
     const detailsMatch = css.match(/\.lb-details\s*\{[^}]*\}/);
 
-    assert.ok(stageMatch, '.modal-stage rule must exist in css/styles.css');
-    assert.ok(detailsMatch, '.lb-details rule must exist in css/styles.css');
+    assert.ok(stageMatch, '.modal-stage rule must exist in css/modals.css');
+    assert.ok(detailsMatch, '.lb-details rule must exist in css/modals.css');
     assert.ok(
       stageMatch[0].includes('minmax(0, 1fr)'),
       '.modal-stage must use minmax(0, 1fr) so variant strips do not widen the grid track'
@@ -446,8 +461,8 @@ describe('Responsive CSS grid containment regression', () => {
     );
   });
 
-  it('defines GPU-accelerated carousel transition animations with reduced-motion support in css/styles.css', () => {
-    const css = fs.readFileSync(CSS_PATH, 'utf8');
+  it('defines GPU-accelerated carousel transition animations with reduced-motion support in css/modals.css', () => {
+    const css = fs.readFileSync(path.join(ROOT_DIR, 'css', 'modals.css'), 'utf8');
     assert.ok(css.includes('@keyframes carouselSlideNext'));
     assert.ok(css.includes('@keyframes carouselSlidePrev'));
     assert.ok(css.includes('@keyframes carouselEditionFlip'));
