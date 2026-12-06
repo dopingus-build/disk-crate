@@ -1116,4 +1116,11 @@
   .scanner-cover-results {
     padding: 8px 10px;
   }
+  .scanner-lens-row #scannerShareLensBtn {
+    flex: 1 0 100%;
+    justify-content: center;
+  }
+  .scanner-lens-row .drawer-input {
+    flex: 1 1 0;
+  }
 }

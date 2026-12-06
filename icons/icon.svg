@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Disk Crate">
+  <defs>
+    <clipPath id="sleeveClip">
+      <rect x="98" y="132" width="232" height="248" rx="18" />
+    </clipPath>
+    <linearGradient id="discSheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f2ede4" />
+      <stop offset="48%" stop-color="#9a9286" />
+      <stop offset="100%" stop-color="#cdc6ba" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed Obi Dark background (safe for both any & maskable crops) -->
+  <rect width="512" height="512" fill="#11100f" />
+
+  <!-- Peeking CD / optical disc on right -->
+  <circle cx="304" cy="256" r="110" fill="url(#discSheen)" stroke="#f2ede4" stroke-width="8" />
+  <circle cx="304" cy="256" r="82" fill="none" stroke="#181715" stroke-opacity="0.35" stroke-width="3" />
+  <circle cx="304" cy="256" r="40" fill="#d93b2f" />
+  <circle cx="304" cy="256" r="16" fill="#11100f" />
+
+  <!-- CD Jewel Case + Left Obi Strip inside ~64% central safe zone -->
+  <g clip-path="url(#sleeveClip)">
+    <rect x="98" y="132" width="232" height="248" fill="#181715" />
+    <rect x="98" y="132" width="58" height="248" fill="#d93b2f" />
+    <rect x="116" y="170" width="22" height="78" rx="4" fill="#f2ede4" fill-opacity="0.92" />
+    <rect x="116" y="264" width="22" height="78" rx="4" fill="#11100f" fill-opacity="0.32" />
+    <rect x="178" y="168" width="122" height="122" rx="8" fill="#211f1c" stroke="#cdc6ba" stroke-opacity="0.35" stroke-width="4" />
+    <circle cx="239" cy="229" r="32" fill="none" stroke="#f2ede4" stroke-opacity="0.85" stroke-width="6" />
+    <circle cx="239" cy="229" r="9" fill="#d93b2f" />
+    <rect x="178" y="314" width="96" height="12" rx="6" fill="#f2ede4" fill-opacity="0.85" />
+    <rect x="178" y="336" width="64" height="10" rx="5" fill="#9a9286" fill-opacity="0.7" />
+  </g>
+  <rect x="98" y="132" width="232" height="248" rx="18" fill="none" stroke="#f2ede4" stroke-width="10" />
+</svg>

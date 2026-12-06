@@ -18,6 +18,8 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(html.includes('id="syncStatusPill"'), 'Expected #syncStatusPill in live HTML');
     assert.ok(html.includes('id="sheetSyncBotBanner"'), 'Expected #sheetSyncBotBanner in live HTML');
     assert.ok(html.includes('id="openScannerBtn"'), 'Expected opt-in #openScannerBtn in live HTML');
+    assert.ok(html.includes('manifest.webmanifest'), 'Expected PWA manifest link in live HTML');
+    assert.ok(html.includes('name="theme-color"'), 'Expected theme-color meta tag in live HTML');
 
     for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-ui.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerPath), false, `index.html must not statically load ${eagerPath} on startup`);
@@ -65,7 +67,13 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/scanner-ui.js',
       'js/scanner-worker.js',
       'css/styles.css',
-      'css/scanner.css'
+      'css/scanner.css',
+      'manifest.webmanifest',
+      'sw.js',
+      'icons/icon.svg',
+      'icons/icon-192.png',
+      'icons/icon-512.png',
+      'icons/apple-touch-icon.png'
     ]) {
       const res = await fetch(new URL(assetPath, SITE_URL));
       assert.equal(res.status, 200, `Expected ${assetPath} to return HTTP 200`);

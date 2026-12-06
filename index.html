@@ -4,6 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Disk Crate — Cover Album &amp; Checklist</title>
+  <meta id="themeColorMeta" name="theme-color" content="#11100f" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Disk Crate" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <script>
     (function () {
       try {
@@ -13,8 +22,18 @@
         var applied = pref === 'system'
           ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'washi-light' : 'obi-dark')
           : pref;
+        var themeColors = {
+          'obi-dark': '#11100f',
+          'washi-light': '#f6f3ec',
+          'crate-sepia': '#ede4d3',
+          'shibuya-night': '#0d111a'
+        };
         document.documentElement.setAttribute('data-theme', applied);
         document.documentElement.setAttribute('data-theme-pref', pref);
+        var meta = document.getElementById('themeColorMeta');
+        if (meta && themeColors[applied]) {
+          meta.setAttribute('content', themeColors[applied]);
+        }
       } catch (e) {}
     })();
   </script>

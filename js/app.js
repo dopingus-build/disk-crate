@@ -1253,6 +1253,12 @@
     'shibuya-night': 'themeBtnShibuyaNight',
     system: 'themeBtnSystem'
   };
+  const THEME_META_COLORS = {
+    'obi-dark': '#11100f',
+    'washi-light': '#f6f3ec',
+    'crate-sepia': '#ede4d3',
+    'shibuya-night': '#0d111a'
+  };
   const pageByMode = { hunt: 1, collection: 1 };
 
   const state = {
@@ -1286,6 +1292,11 @@
     if (document.documentElement) {
       document.documentElement.setAttribute('data-theme', applied);
       document.documentElement.setAttribute('data-theme-pref', normalized);
+    }
+    const themeMeta = document.getElementById('themeColorMeta') ||
+      (typeof document.querySelector === 'function' ? document.querySelector('meta[name="theme-color"]') : null);
+    if (themeMeta && THEME_META_COLORS[applied]) {
+      themeMeta.setAttribute('content', THEME_META_COLORS[applied]);
     }
     THEME_PREFS.forEach(function (key) {
       const btn = document.getElementById(THEME_BTN_MAP[key]);
@@ -2910,6 +2921,57 @@
       showToast('Copy failed');
     }
     document.body.removeChild(ta);
+  }
+
+  let triggerOpenScannerModal = null;
+
+  function registerPwaServiceWorker() {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    if (!nav || !nav.serviceWorker || typeof nav.serviceWorker.register !== 'function') return;
+    const loc = typeof window !== 'undefined' ? window.location : null;
+    if (!loc) return;
+    let protocol = loc.protocol;
+    let hostname = loc.hostname;
+    if (!protocol && loc.href) {
+      try {
+        const parsed = new URL(loc.href);
+        protocol = parsed.protocol;
+        hostname = parsed.hostname;
+      } catch (e) {}
+    }
+    if (protocol !== 'https:' && hostname !== 'localhost' && hostname !== '127.0.0.1') return;
+    Promise.resolve(nav.serviceWorker.register('./sw.js', { scope: './' })).catch(function () {});
+  }
+
+  function extractIncomingShareQuery(searchStr) {
+    if (!searchStr) return null;
+    const params = new URLSearchParams(String(searchStr));
+    const title = String(params.get('share_title') || '').trim();
+    const text = String(params.get('share_text') || '').trim();
+    const url = String(params.get('share_url') || '').trim();
+    const parts = [];
+    if (title && text.indexOf(title) === -1) parts.push(title);
+    if (text) parts.push(text);
+    if (url && text.indexOf(url) === -1 && title.indexOf(url) === -1) parts.push(url);
+    const combined = parts.join(' ').replace(/\s+/g, ' ').trim();
+    return combined || null;
+  }
+
+  function stripShareParamsFromUrl() {
+    if (!window.history || typeof window.history.replaceState !== 'function' || !window.location) return;
+    try {
+      const url = new URL(window.location.href);
+      let changed = false;
+      ['share_title', 'share_text', 'share_url'].forEach(function (key) {
+        if (url.searchParams.has(key)) {
+          url.searchParams.delete(key);
+          changed = true;
+        }
+      });
+      if (changed) {
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch (e) {}
   }
 
   function bindEvents() {
@@ -4947,95 +5009,101 @@
       });
     }
 
+    async function openScannerModal(extraOpts) {
+      try {
+        const runtime = await loadScannerRuntime();
+        const ns = window.DiskCrate || window.CDHunt || {};
+        await runtime.scannerUI.open(Object.assign({
+          scannerManager: runtime.scannerManager,
+          scannerDecoders: runtime.scannerDecoders,
+          appMode: appMode,
+          config: ns.config || {},
+          locationSearch: window.location && window.location.search,
+          locationHref: window.location && window.location.href,
+          storage: storage,
+          db: db,
+          showToast: showToast,
+          getLocalCoverUrl: getLocalCoverUrl,
+          resolveLocalCover: resolveCoverForScanner,
+          getIndexableCovers: getIndexableCovers,
+          resolveCoverForIndex: resolveCoverForIndex,
+          lookupCodeLocally: lookupCodeLocally,
+          lookupCandidateLocally: lookupCandidateLocally,
+          lookupReleaseOnline: async function (code, lookupOpts) {
+            if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
+            return trackResolver.lookupReleaseCandidates(code, Object.assign({ maxCandidates: 3 }, lookupOpts || {}));
+          },
+          lookupExternalRelease: async function (parsedRef) {
+            if (!trackResolver || typeof trackResolver.lookupExternalReleaseReference !== 'function') return [];
+            return trackResolver.lookupExternalReleaseReference(parsedRef, { maxCandidates: 3 });
+          },
+          openAddReleaseWithCover: function (cand, fallbackCode, capturedCoverDataUrl) {
+            const draft = buildDraftFromScanCandidate(cand, fallbackCode);
+            if (capturedCoverDataUrl) draft.capturedCoverDataUrl = capturedCoverDataUrl;
+            if (!isCollectionMode()) setAppMode('collection');
+            openReleaseFormModal(draft, 'Add Scanned Release');
+          },
+          lookupLocalItemById: function (scope, itemId) {
+            if (scope === 'owned') {
+              const owned = findOwnedById(itemId);
+              return owned ? { status: 'owned', owned: owned } : { status: 'unknown' };
+            }
+            const hunt = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
+            return hunt ? { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] } : { status: 'unknown' };
+          },
+          onMarkHuntAcquired: function (huntId) {
+            if (!huntId) return false;
+            if (!state.acquiredMap[huntId]) toggleAcquired(huntId);
+            showToast('Marked acquired on Hunt list');
+            return true;
+          },
+          onJumpToItem: function (targetMode, targetId) {
+            if (targetMode === 'owned') {
+              if (!isCollectionMode()) setAppMode('collection');
+              collectionCategory = 'All';
+              collectionQuickFilter = 'all';
+            } else {
+              if (isCollectionMode()) setAppMode('hunt');
+              state.category = 'All';
+              state.huntingOnly = false;
+            }
+            state.search = '';
+            const si = document.getElementById('searchInput');
+            if (si) si.value = '';
+            pageByMode.hunt = 1;
+            pageByMode.collection = 1;
+            renderCategoryPills();
+            renderAll();
+            const visible = getFilteredAlbums();
+            const idx = visible.findIndex(function (x) { return x && x.id === targetId; });
+            openLightbox(idx >= 0 ? idx : 0);
+          },
+          openAddReleaseWithCandidate: function (cand, fallbackCode) {
+            const draft = buildDraftFromScanCandidate(cand, fallbackCode);
+            if (!isCollectionMode()) setAppMode('collection');
+            openReleaseFormModal(draft, 'Add Scanned Release');
+          },
+          openAddReleaseWithCode: function (rawCode) {
+            const draft = buildDraftFromScanCandidate(null, rawCode);
+            if (!isCollectionMode()) setAppMode('collection');
+            openReleaseFormModal(draft, 'Add Scanned Release');
+          },
+          quickAddReleaseFromScanner: quickAddReleaseFromScanner,
+          foundAndAddHuntItem: foundAndAddHuntItem,
+          addScannedItemToHunt: addScannedItemToHunt,
+          commitScannedBatch: commitScannedBatch
+        }, extraOpts || {}));
+      } catch (err) {
+        showToast('Unable to open scanner: ' + (err && err.message ? err.message : 'Load error'));
+      }
+    }
+
+    triggerOpenScannerModal = openScannerModal;
+
     const openScannerBtn = document.getElementById('openScannerBtn');
     if (openScannerBtn) {
-      openScannerBtn.addEventListener('click', async function () {
-        try {
-          const runtime = await loadScannerRuntime();
-          const ns = window.DiskCrate || window.CDHunt || {};
-          await runtime.scannerUI.open({
-            scannerManager: runtime.scannerManager,
-            scannerDecoders: runtime.scannerDecoders,
-            appMode: appMode,
-            config: ns.config || {},
-            locationSearch: window.location && window.location.search,
-            locationHref: window.location && window.location.href,
-            storage: storage,
-            db: db,
-            showToast: showToast,
-            getLocalCoverUrl: getLocalCoverUrl,
-            resolveLocalCover: resolveCoverForScanner,
-            getIndexableCovers: getIndexableCovers,
-            resolveCoverForIndex: resolveCoverForIndex,
-            lookupCodeLocally: lookupCodeLocally,
-            lookupCandidateLocally: lookupCandidateLocally,
-            lookupReleaseOnline: async function (code, lookupOpts) {
-              if (!trackResolver || typeof trackResolver.lookupReleaseCandidates !== 'function') return [];
-              return trackResolver.lookupReleaseCandidates(code, Object.assign({ maxCandidates: 3 }, lookupOpts || {}));
-            },
-            lookupExternalRelease: async function (parsedRef) {
-              if (!trackResolver || typeof trackResolver.lookupExternalReleaseReference !== 'function') return [];
-              return trackResolver.lookupExternalReleaseReference(parsedRef, { maxCandidates: 3 });
-            },
-            openAddReleaseWithCover: function (cand, fallbackCode, capturedCoverDataUrl) {
-              const draft = buildDraftFromScanCandidate(cand, fallbackCode);
-              if (capturedCoverDataUrl) draft.capturedCoverDataUrl = capturedCoverDataUrl;
-              if (!isCollectionMode()) setAppMode('collection');
-              openReleaseFormModal(draft, 'Add Scanned Release');
-            },
-            lookupLocalItemById: function (scope, itemId) {
-              if (scope === 'owned') {
-                const owned = findOwnedById(itemId);
-                return owned ? { status: 'owned', owned: owned } : { status: 'unknown' };
-              }
-              const hunt = ALBUMS.find(function (a) { return a && a.id === itemId; }) || null;
-              return hunt ? { status: 'hunt', hunt: hunt, acquired: !!state.acquiredMap[hunt.id] } : { status: 'unknown' };
-            },
-            onMarkHuntAcquired: function (huntId) {
-              if (!huntId) return false;
-              if (!state.acquiredMap[huntId]) toggleAcquired(huntId);
-              showToast('Marked acquired on Hunt list');
-              return true;
-            },
-            onJumpToItem: function (targetMode, targetId) {
-              if (targetMode === 'owned') {
-                if (!isCollectionMode()) setAppMode('collection');
-                collectionCategory = 'All';
-                collectionQuickFilter = 'all';
-              } else {
-                if (isCollectionMode()) setAppMode('hunt');
-                state.category = 'All';
-                state.huntingOnly = false;
-              }
-              state.search = '';
-              const si = document.getElementById('searchInput');
-              if (si) si.value = '';
-              pageByMode.hunt = 1;
-              pageByMode.collection = 1;
-              renderCategoryPills();
-              renderAll();
-              const visible = getFilteredAlbums();
-              const idx = visible.findIndex(function (x) { return x && x.id === targetId; });
-              openLightbox(idx >= 0 ? idx : 0);
-            },
-            openAddReleaseWithCandidate: function (cand, fallbackCode) {
-              const draft = buildDraftFromScanCandidate(cand, fallbackCode);
-              if (!isCollectionMode()) setAppMode('collection');
-              openReleaseFormModal(draft, 'Add Scanned Release');
-            },
-            openAddReleaseWithCode: function (rawCode) {
-              const draft = buildDraftFromScanCandidate(null, rawCode);
-              if (!isCollectionMode()) setAppMode('collection');
-              openReleaseFormModal(draft, 'Add Scanned Release');
-            },
-            quickAddReleaseFromScanner: quickAddReleaseFromScanner,
-            foundAndAddHuntItem: foundAndAddHuntItem,
-            addScannedItemToHunt: addScannedItemToHunt,
-            commitScannedBatch: commitScannedBatch
-          });
-        } catch (err) {
-          showToast('Unable to open scanner: ' + (err && err.message ? err.message : 'Load error'));
-        }
+      openScannerBtn.addEventListener('click', function () {
+        return openScannerModal();
       });
     }
   }
@@ -5045,6 +5113,12 @@
     bindEvents();
     state.pageSize = parsePageSize(safeGetItem(PAGE_SIZE_KEY));
     applyTheme(safeGetItem(THEME_KEY), false);
+    registerPwaServiceWorker();
+
+    const incomingShare = extractIncomingShareQuery(window.location && window.location.search);
+    if (incomingShare) {
+      stripShareParamsFromUrl();
+    }
 
     const ns = window.DiskCrate || window.CDHunt || {};
     const cfg = ns.config || {};
@@ -5126,6 +5200,10 @@
 
       if (needsCloudBackfill && syncSession) {
         scheduleCloudPush();
+      }
+
+      if (incomingShare && typeof triggerOpenScannerModal === 'function') {
+        await triggerOpenScannerModal({ initialLensQuery: incomingShare });
       }
     } catch (err) {
       showErrorBanner('App Initialization Error: ' + (err && err.message ? err.message : String(err)));

@@ -57,6 +57,8 @@
     let coverIndexEntries = [];
     let coverSyncInFlight = false;
     const COVER_MODEL_VERSION = 'mobileclip-s0-fp16';
+    const COVER_LENS_DRAFT_KEY = 'disk_crate_cover_lens_draft_v1';
+    const COVER_LENS_DRAFT_TTL_MS = 30 * 60 * 1000;
     const ZOOM_STORAGE_BARCODE = 'disk_crate_scanner_zoom_barcode';
     const ZOOM_STORAGE_SPINE = 'disk_crate_scanner_zoom_spine';
     const ZOOM_STORAGE_COVER = 'disk_crate_scanner_zoom_cover';
@@ -93,6 +95,59 @@
 
     function getEl(id) {
       return typeof document !== 'undefined' ? document.getElementById(id) : null;
+    }
+
+    function getSessionStorageSafe() {
+      if (currentContext.sessionStorageImpl) return currentContext.sessionStorageImpl;
+      const g = currentContext.globalObj || root;
+      try {
+        return g && g.sessionStorage ? g.sessionStorage : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function clearCoverLensDraft() {
+      const ss = getSessionStorageSafe();
+      if (!ss || typeof ss.removeItem !== 'function') return;
+      try {
+        ss.removeItem(COVER_LENS_DRAFT_KEY);
+      } catch (e) {}
+    }
+
+    function saveCoverLensDraft(overrideSummary) {
+      const ss = getSessionStorageSafe();
+      if (!ss || typeof ss.setItem !== 'function') return;
+      if (!lastCoverCapturedDataUrl || lastCoverCapturedDataUrl.length > 220000) return;
+      const lensInput = getEl('scannerLensInput');
+      const sumEl = getEl('scannerCoverMatchSummary');
+      const payload = {
+        savedAt: Date.now(),
+        dataUrl: lastCoverCapturedDataUrl,
+        summary: overrideSummary !== undefined ? String(overrideSummary) : (sumEl ? String(sumEl.textContent || '') : ''),
+        lensInput: lensInput ? String(lensInput.value || '') : ''
+      };
+      try {
+        ss.setItem(COVER_LENS_DRAFT_KEY, JSON.stringify(payload));
+      } catch (e) {}
+    }
+
+    function readCoverLensDraft() {
+      const ss = getSessionStorageSafe();
+      if (!ss || typeof ss.getItem !== 'function') return null;
+      try {
+        const raw = ss.getItem(COVER_LENS_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (!parsed.savedAt || (Date.now() - Number(parsed.savedAt)) > COVER_LENS_DRAFT_TTL_MS) {
+          clearCoverLensDraft();
+          return null;
+        }
+        return parsed;
+      } catch (e) {
+        return null;
+      }
     }
 
     function getManagerMod() {
@@ -464,6 +519,7 @@
     }
 
     async function resumeCamera() {
+      const wasCollapsed = coverViewfinderCollapsed;
       cameraPausedReason = '';
       scanPaused = false;
       manualInputFocused = false;
@@ -483,7 +539,11 @@
       if (!activeWorker) {
         await initScannerWorkerFromCache();
       }
-      return startCamera();
+      const started = await startCamera();
+      if (wasCollapsed && scanMode === 'cover' && !workerCoverReady) {
+        await switchScanMode('cover');
+      }
+      return started;
     }
 
     function beginCodeEdit(code) {
@@ -1241,8 +1301,20 @@
 
     async function switchScanMode(nextMode) {
       const mode = nextMode === 'spine' ? 'spine' : nextMode === 'cover' ? 'cover' : 'barcode';
+      const prevMode = scanMode;
       scanMode = mode;
       scanPaused = false;
+      if (mode !== prevMode) {
+        const manInput = getEl('scannerManualInput');
+        if (manInput && !manualInputFocused) {
+          manInput.value = '';
+        }
+        lastPillCode = '';
+        setCodePill('');
+        if (mode !== 'cover') {
+          clearCoverLensDraft();
+        }
+      }
       manualInputFocused = false;
       if (mode !== 'cover' && coverViewfinderCollapsed) {
         coverViewfinderCollapsed = false;
@@ -1840,8 +1912,19 @@
       boxEl.classList.remove('hidden');
 
       const imgEl = getEl('scannerCoverSnapImg');
-      if (imgEl && lastCoverCapturedDataUrl) {
-        imgEl.src = lastCoverCapturedDataUrl;
+      if (imgEl) {
+        if (lastCoverCapturedDataUrl) {
+          imgEl.src = lastCoverCapturedDataUrl;
+          if (imgEl.classList) imgEl.classList.remove('hidden');
+        } else {
+          if (typeof imgEl.removeAttribute === 'function') imgEl.removeAttribute('src');
+          else imgEl.src = '';
+          if (imgEl.classList) imgEl.classList.add('hidden');
+        }
+      }
+      const addPhotoBtn = getEl('scannerCoverAddPhotoBtn');
+      if (addPhotoBtn && addPhotoBtn.classList) {
+        addPhotoBtn.classList.toggle('hidden', !lastCoverCapturedDataUrl);
       }
       const sumEl = getEl('scannerCoverMatchSummary');
       if (sumEl) sumEl.textContent = summaryText;
@@ -1897,6 +1980,7 @@
           setReticleState('new', 1200);
           renderCoverResults('No cover vectors indexed — tap Sync Index or try Google Lens below.', []);
           setCoverViewfinderCollapsed(true);
+          saveCoverLensDraft();
           return { ok: true, matches: [] };
         }
 
@@ -1930,6 +2014,7 @@
           : 'No match found (' + cropsUsed + '-crop · ' + totalMs + 'ms)';
         renderCoverResults(summary, ranked.topMatches);
         setCoverViewfinderCollapsed(true);
+        saveCoverLensDraft();
 
         if (best && (ranked.confidence === 'high' || ranked.confidence === 'medium')) {
           triggerScanFeedback();
@@ -1979,6 +2064,7 @@
         }
         setCoverViewfinderCollapsed(true);
       }
+      saveCoverLensDraft();
 
       const fileObj = dataUrlToJpegBlob(lastCoverCapturedDataUrl);
       const nav = currentContext.navigatorImpl || (root && root.navigator) || null;
@@ -2303,6 +2389,7 @@
         resultEl.innerHTML = '';
         resultEl.classList.add('hidden');
       }
+      clearCoverLensDraft();
       resetCoverSnapResults();
       if (coverViewfinderCollapsed || cameraPausedReason) {
         resumeCamera();
@@ -3249,6 +3336,12 @@
       const lensInput = getEl('scannerLensInput');
       if (lensLookupBtn) lensLookupBtn.addEventListener('click', handleLensPasteLookup);
       if (lensInput) {
+        lensInput.addEventListener('input', function () {
+          const resBox = getEl('scannerCoverResultsBox');
+          if (resBox && resBox.classList && !resBox.classList.contains('hidden')) {
+            saveCoverLensDraft();
+          }
+        });
         lensInput.addEventListener('keydown', function (e) {
           if (e && e.key === 'Enter') {
             if (typeof e.preventDefault === 'function') e.preventDefault();
@@ -3398,6 +3491,7 @@
       if (resumeCamBtn) resumeCamBtn.addEventListener('click', resumeCamera);
       if (retakeCoverBtn) {
         retakeCoverBtn.addEventListener('click', function () {
+          clearCoverLensDraft();
           resetCoverSnapResults();
           return resumeCamera();
         });
@@ -3528,7 +3622,7 @@
         });
         if (root && typeof root.addEventListener === 'function') {
           root.addEventListener('pagehide', function () {
-            if (isOpen) close();
+            if (isOpen) close({ preserveCoverDraft: true });
           });
         }
       }
@@ -3552,6 +3646,10 @@
         }
       }
 
+      const incomingLens = String(currentContext.initialLensQuery || '').trim();
+      const savedDraft = readCoverLensDraft();
+      const manInputEl = getEl('scannerManualInput');
+      if (manInputEl) manInputEl.value = '';
       scanMode = 'barcode';
       cameraPausedReason = '';
       coverViewfinderCollapsed = false;
@@ -3632,7 +3730,34 @@
         }
       }
 
-      if (status.ready) {
+      if (incomingLens || (savedDraft && savedDraft.dataUrl)) {
+        if (savedDraft && savedDraft.dataUrl) {
+          lastCoverCapturedDataUrl = savedDraft.dataUrl;
+        }
+        scanMode = 'cover';
+        updateModeToggleButtons();
+        if (status.ready) {
+          showPanel('viewfinder');
+          renderBatchTray();
+          updateScanModeUi();
+          setCoverViewfinderCollapsed(true);
+        } else {
+          showPanel('gate');
+          renderBatchTray();
+        }
+        const restoredSummary = incomingLens
+          ? 'Shared link received — resolving below.'
+          : ((savedDraft && savedDraft.summary) || 'Restored captured cover.');
+        renderCoverResults(restoredSummary, []);
+        const lensInputEl = getEl('scannerLensInput');
+        if (lensInputEl) {
+          lensInputEl.value = incomingLens || (savedDraft && savedDraft.lensInput) || '';
+        }
+        saveCoverLensDraft(restoredSummary);
+        if (incomingLens) {
+          await handleLensPasteLookup();
+        }
+      } else if (status.ready) {
         await enterViewfinderSafely();
       } else {
         showPanel('gate');
@@ -3640,7 +3765,10 @@
       }
     }
 
-    function close() {
+    function close(closeOpts) {
+      if (!(closeOpts && closeOpts.preserveCoverDraft)) {
+        clearCoverLensDraft();
+      }
       isOpen = false;
       setReticleState('idle');
       setLightHint('');

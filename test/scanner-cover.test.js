@@ -985,4 +985,230 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
     }
     await uiSparse.close();
   });
+
+  it('persists Cover/Lens draft in sessionStorage across pagehide, clears on Retake/mode switch, and handles initialLensQuery', async () => {
+    const { buildEngineShellWasmBytes, buildScannerManifest } = await import('../scripts/build-scanner-assets.mjs');
+    const shellWasm = buildEngineShellWasmBytes();
+    const fakeOrtJs = Buffer.from('self.ort={env:{wasm:{}},InferenceSession:{async create(){return{inputNames:["pixel_values"],outputNames:["emb"],async run(){return{emb:{data:new Float32Array([1,0,0])}}};};}}};\n');
+    const fakeOrtWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const manifest = buildScannerManifest(shellWasm, {
+      onnxRuntimePack: {
+        version: '1.18.0',
+        files: [
+          { path: 'onnx-runtime/ort.wasm.min.js', contentType: 'application/javascript', bytes: fakeOrtJs.length, sha256: await scannerManagerMod.sha256Hex(fakeOrtJs) },
+          { path: 'onnx-runtime/ort-wasm-simd.wasm', contentType: 'application/wasm', bytes: fakeOrtWasm.length, sha256: await scannerManagerMod.sha256Hex(fakeOrtWasm) }
+        ]
+      },
+      coverEmbedPack: {
+        version: 'mobileclip-s0-fp16',
+        files: [
+          { path: 'cover-embed/mobileclip_s0_vision_fp16.onnx', contentType: 'application/octet-stream', bytes: fakeOrtWasm.length, sha256: await scannerManagerMod.sha256Hex(fakeOrtWasm) }
+        ]
+      }
+    });
+    const fileMap = new Map([
+      ['https://assets.example/scanner/manifest.json', Buffer.from(JSON.stringify(manifest))],
+      ['https://assets.example/scanner/engine-shell.wasm', shellWasm],
+      ['https://assets.example/scanner/onnx-runtime/ort.wasm.min.js', fakeOrtJs],
+      ['https://assets.example/scanner/onnx-runtime/ort-wasm-simd.wasm', fakeOrtWasm],
+      ['https://assets.example/scanner/cover-embed/mobileclip_s0_vision_fp16.onnx', fakeOrtWasm]
+    ]);
+    const fetchImpl = async (u) => {
+      const b = fileMap.get(String(u));
+      return b ? new Response(b, { status: 200 }) : new Response('Missing', { status: 404 });
+    };
+    const caches = makeMockCacheStorage();
+    const storage = makeMemoryStorage();
+    const manager = scannerManagerMod.createScannerManager({
+      baseUrl: 'https://assets.example/scanner/',
+      fetchImpl, cachesImpl: caches, storage
+    });
+    await manager.downloadRequiredPacks(manifest);
+    await manager.downloadPack('cover-embed', manifest);
+
+    const domMap = new Map();
+    const makeEl = (id, tag) => {
+      const classes = new Set();
+      const attrs = {};
+      const listeners = new Map();
+      const el = {
+        id, tagName: (tag || 'DIV').toUpperCase(),
+        innerHTML: '', textContent: '', value: '', src: '',
+        width: 256, height: 256, videoWidth: 640, videoHeight: 480, clientWidth: 320, clientHeight: 240,
+        classList: {
+          add: (...c) => c.forEach((x) => classes.add(x)),
+          remove: (...c) => c.forEach((x) => classes.delete(x)),
+          toggle: (c, f) => (f === undefined ? (classes.has(c) ? (classes.delete(c), false) : (classes.add(c), true)) : (f ? (classes.add(c), true) : (classes.delete(c), false))),
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        removeAttribute: (k) => { delete attrs[k]; if (k === 'src') el.src = ''; },
+        getAttribute: (k) => (k in attrs ? attrs[k] : null),
+        addEventListener: (ev, fn) => {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        async trigger(ev, evObj) {
+          for (const fn of (listeners.get(ev) || [])) await fn(evObj || { target: el });
+        },
+        click() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getContext: () => ({
+          fillStyle: '', fillRect() {}, drawImage() {},
+          getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(180) })
+        }),
+        toDataURL: () => 'data:image/jpeg;base64,QUJD'
+      };
+      return el;
+    };
+    [
+      'scannerModal', 'scannerGatePanel', 'scannerViewfinderPanel', 'scannerManagerPanel',
+      'scannerGateSizeText', 'scannerGateError', 'scannerConfirmDownloadBtn', 'scannerCancelGateBtn',
+      'closeScannerModalBtn', 'scannerOpenManagerBtn', 'scannerViewManagerBtn', 'scannerBackToScanBtn',
+      'scannerVideo', 'scannerCanvas', 'scannerReticle', 'scannerReticleLabel', 'scannerLightHint',
+      'scannerCodePill', 'scannerLivePill', 'scannerHudStatus', 'scannerFrameCounter', 'scannerManualResult',
+      'scannerHudPrimaryCard', 'scannerHudOnlineStatus', 'scannerDetailsDrawer', 'scannerDetailsSummary',
+      'scannerManualInput', 'scannerManualSubmitBtn', 'scannerManagerPacksList', 'scannerPreDownloadAllBtn',
+      'scannerWipeBtn', 'scannerCacheFootprint', 'scannerCapsText', 'scannerBatchToggleBtn',
+      'scannerSoundToggleBtn', 'scannerGuideToggleBtn', 'scannerBatchTray', 'scannerBatchList',
+      'scannerBatchSummary', 'scannerCommitBatchBtn', 'scannerClearBatchBtn',
+      'scannerBatchDefaultsToggleBtn', 'scannerBatchDefaultsRow', 'scannerTorchBtn', 'scannerSwitchCamBtn',
+      'scannerStartCamBtn', 'scannerCamError', 'scannerCamErrorRow',
+      'scannerModeBarcodeBtn', 'scannerModeSpineBtn', 'scannerModeCoverBtn', 'scannerSpineOrientBtn',
+      'scannerSpineOptInOverlay', 'scannerSpineOptInText', 'scannerEnableSpineOcrBtn', 'scannerCancelSpineOcrBtn',
+      'scannerCoverOptInOverlay', 'scannerCoverOptInText', 'scannerEnableCoverBtn', 'scannerCancelCoverBtn',
+      'scannerSpineLiveBar', 'scannerSpineLiveText', 'scannerDebugToggleBtn', 'scannerDebugPanel',
+      'scannerDebugCanvas', 'scannerDebugText',
+      'scannerCoverActionBar', 'scannerSnapCoverBtn', 'scannerSyncCoverIndexBtn', 'scannerCoverIndexSummary',
+      'scannerCoverResultsBox', 'scannerCoverSnapImg', 'scannerCoverMatchSummary', 'scannerCoverAddPhotoBtn',
+      'scannerCoverCandList', 'scannerShareLensBtn', 'scannerLensInput', 'scannerLensLookupBtn', 'scannerLensHint',
+      'scannerViewfinderWrap', 'scannerZoomBtn', 'scannerZoomBar', 'scannerZoomOutBtn',
+      'scannerZoomSlider', 'scannerZoomInBtn', 'scannerZoomValue',
+      'scannerPauseOverlay', 'scannerPauseText', 'scannerResumeCamBtn',
+      'scannerCoverCollapsedBar', 'scannerRetakeCoverBtn', 'scannerCollapsedToBarcodeBtn', 'scannerCollapsedToSpineBtn',
+      'scannerResumeScanBtn'
+    ].forEach((id) => domMap.set(id, makeEl(id)));
+
+    const winListeners = {};
+    const ssMap = new Map();
+    const ssImpl = {
+      getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+      setItem: (k, v) => { ssMap.set(k, String(v)); },
+      removeItem: (k) => { ssMap.delete(k); }
+    };
+
+    const uiBox = {
+      console, URL, URLSearchParams, TextDecoder, Uint8Array, Uint8ClampedArray, ArrayBuffer, Response, Promise, Map, Set, Math, Date,
+      Blob, atob, btoa, setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+      open() {},
+      sessionStorage: ssImpl,
+      addEventListener: (ev, fn) => {
+        if (!winListeners[ev]) winListeners[ev] = [];
+        winListeners[ev].push(fn);
+      },
+      DiskCrate: { scannerManager: scannerManagerMod, scannerDecoders: scannerDecodersMod },
+      document: {
+        visibilityState: 'visible',
+        body: { appendChild() {} },
+        createElement: (tag) => makeEl('dyn-' + tag, tag),
+        getElementById: (id) => domMap.get(id) || null,
+        addEventListener() {}
+      }
+    };
+    uiBox.window = uiBox; uiBox.self = uiBox; uiBox.globalThis = uiBox;
+    vm.runInNewContext(fs.readFileSync(UI_PATH, 'utf8'), uiBox, { filename: UI_PATH });
+
+    class MockDraftWorker {
+      postMessage(m) {
+        if (m.type === 'init') this.onmessage({ data: { type: 'ready', engineVersion: 1 } });
+        else if (m.type === 'init-cover') this.onmessage({ data: { type: 'cover-ready', provider: 'wasm', coverEngine: 'mobileclip-s0-fp16' } });
+        else if (m.type === 'embed-cover') this.onmessage({ data: { type: 'cover-embedded', requestId: m.requestId, vectors: { full: new Int8Array([100, 0, 0]) }, ms: 3 } });
+      }
+      terminate() {}
+    }
+
+    const baseCtx = {
+      manager, fetchImpl, cachesImpl: caches, storage,
+      db: {
+        async getAllScannerCoverEntries() { return []; },
+        async saveScannerCoverEntries() {},
+        async clearScannerCoverIndex() {}
+      },
+      globalObj: uiBox,
+      WorkerCtor: MockDraftWorker,
+      navigatorImpl: { onLine: true, mediaDevices: { async getUserMedia() { return { getVideoTracks: () => [{}], getTracks: () => [{ stop() {} }] }; } } },
+      lookupCodeLocally: (code) => code === 'KSCL-737'
+        ? { status: 'hunt', code: 'KSCL-737', hunt: { id: 'h-kscl', title: 'Kessoku Band', catNo: 'KSCL-737' }, acquired: false }
+        : { status: 'unknown', code },
+      showToast() {}
+    };
+
+    const ui = uiBox.DiskCrate.scannerUI.createScannerUI();
+    await ui.open(baseCtx);
+
+    // Cross-mode manual input cleanup (Barcode -> Cover clears stale input unless focused)
+    domMap.get('scannerManualInput').value = 'SRCL-13050';
+    await ui.switchScanMode('cover');
+    assert.equal(domMap.get('scannerManualInput').value, '');
+
+    // Handle snap & type in #scannerLensInput -> saves Cover/Lens draft to sessionStorage
+    await ui.handleSnapCover();
+    assert.equal(domMap.get('scannerCoverResultsBox').classList.contains('hidden'), false);
+    domMap.get('scannerLensInput').value = 'KSCL-737';
+    await domMap.get('scannerLensInput').trigger('input');
+    const saved = JSON.parse(ssMap.get('disk_crate_cover_lens_draft_v1'));
+    assert.equal(saved.dataUrl, 'data:image/jpeg;base64,QUJD');
+    assert.equal(saved.lensInput, 'KSCL-737');
+
+    // pagehide preserves draft while closing modal cleanly
+    for (const fn of (winListeners.pagehide || [])) await fn();
+    assert.equal(ui.isOpen(), false);
+    assert.ok(ssMap.has('disk_crate_cover_lens_draft_v1'));
+
+    // Reopening restores collapsed Cover review with thumbnail & Lens query, without starting camera
+    const uiRestored = uiBox.DiskCrate.scannerUI.createScannerUI();
+    await uiRestored.open(baseCtx);
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerCoverResultsBox').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerCoverSnapImg').src, 'data:image/jpeg;base64,QUJD');
+    assert.equal(domMap.get('scannerCoverSnapImg').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerCoverAddPhotoBtn').classList.contains('hidden'), false);
+    assert.equal(domMap.get('scannerLensInput').value, 'KSCL-737');
+
+    // Retake Cover clears draft and boots camera + Cover mode cleanly
+    await domMap.get('scannerRetakeCoverBtn').trigger('click');
+    assert.equal(ssMap.has('disk_crate_cover_lens_draft_v1'), false);
+    assert.equal(domMap.get('scannerCoverCollapsedBar').classList.contains('hidden'), true);
+
+    // Expired TTL, corrupt JSON, and throwing sessionStorage are handled safely
+    ssMap.set('disk_crate_cover_lens_draft_v1', JSON.stringify({ savedAt: Date.now() - 40 * 60 * 1000, dataUrl: 'data:image/jpeg;base64,AA==' }));
+    await uiRestored.close();
+    ssMap.set('disk_crate_cover_lens_draft_v1', JSON.stringify({ savedAt: Date.now() - 40 * 60 * 1000, dataUrl: 'data:image/jpeg;base64,AA==' }));
+    await uiRestored.open(baseCtx);
+    assert.equal(ssMap.has('disk_crate_cover_lens_draft_v1'), false);
+    ssMap.set('disk_crate_cover_lens_draft_v1', '{bad json');
+    await uiRestored.close();
+    await uiRestored.open(Object.assign({}, baseCtx, {
+      sessionStorageImpl: {
+        getItem() { throw new Error('denied'); },
+        setItem() { throw new Error('quota'); },
+        removeItem() { throw new Error('denied'); }
+      },
+      initialLensQuery: 'KSCL-737'
+    }));
+    // Incoming Lens query without captured cover hides cover snap img & add-photo button and resolves HUD
+    assert.equal(domMap.get('scannerCoverSnapImg').classList.contains('hidden'), true);
+    assert.equal(domMap.get('scannerCoverAddPhotoBtn').classList.contains('hidden'), true);
+    assert.ok(domMap.get('scannerHudPrimaryCard').innerHTML.includes('KSCL-737'));
+
+    // img without removeAttribute fallback + throwing globalObj.sessionStorage getter
+    delete domMap.get('scannerCoverSnapImg').removeAttribute;
+    await uiRestored.close();
+    const throwGlobal = Object.assign({}, uiBox);
+    Object.defineProperty(throwGlobal, 'sessionStorage', { get() { throw new Error('sandbox'); } });
+    await uiRestored.open(Object.assign({}, baseCtx, { globalObj: throwGlobal, initialLensQuery: 'KSCL-737' }));
+    assert.equal(domMap.get('scannerCoverSnapImg').src, '');
+    await uiRestored.close();
+  });
 });

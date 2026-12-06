@@ -35,8 +35,8 @@ jobs:
         run: |
           rm -rf _site
           mkdir -p _site
-          cp .nojekyll index.html _site/
-          cp -r css js schemas docs _site/
+          cp .nojekyll index.html manifest.webmanifest sw.js _site/
+          cp -r css js icons schemas docs _site/
           node scripts/fetch-scanner-assets.mjs --out _site/scanner-assets/v1
 
       - name: Configure GitHub Pages
