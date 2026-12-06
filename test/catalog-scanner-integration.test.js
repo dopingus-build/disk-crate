@@ -125,7 +125,11 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
                   getAll: () => makeReq((r) => { r.result = Array.from(storeMeta.rows.values()).map((v) => JSON.parse(JSON.stringify(v))); if (r.onsuccess) r.onsuccess({ target: r }); }),
                   clear: () => makeReq((r) => { storeMeta.rows.clear(); if (r.onsuccess) r.onsuccess({ target: r }); })
                 });
-                setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+                queueMicrotask(() => {
+                  queueMicrotask(() => {
+                    if (tx.oncomplete) tx.oncomplete({ target: tx });
+                  });
+                });
                 return tx;
               }
             };
@@ -160,6 +164,7 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
 
     // Seed Owned item + mark Hunt checklist item before opening scanner
     app.triggerDocumentClick('toggle-acq', { 'data-id': 'hunt-scan-01' });
+    assert.equal(app.elements.get('progressBadge').textContent, '1 / 1');
     await app.clickElement('modeCollectionBtn');
     await app.clickElement('addReleaseBtn');
     await app.inputText('rfArtist', 'Owned Scanner Artist');
@@ -830,7 +835,11 @@ describe('Phase 3b Barcode, Spine OCR, Shop-First & Owned Sheet Scanner Integrat
                   getAll: () => makeReq((r) => { r.result = Array.from(storeMeta.rows.values()).map((v) => JSON.parse(JSON.stringify(v))); if (r.onsuccess) r.onsuccess({ target: r }); }),
                   clear: () => makeReq((r) => { storeMeta.rows.clear(); if (r.onsuccess) r.onsuccess({ target: r }); })
                 });
-                setTimeout(() => { if (tx.oncomplete) tx.oncomplete({ target: tx }); }, 0);
+                queueMicrotask(() => {
+                  queueMicrotask(() => {
+                    if (tx.oncomplete) tx.oncomplete({ target: tx });
+                  });
+                });
                 return tx;
               }
             };

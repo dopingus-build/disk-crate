@@ -1300,6 +1300,154 @@ describe('Worker Branch Sweeps, Hunt Sheet Append & Owned 2nd Tab Auto-Sync', ()
       assert.equal(calledPath404, 'https://sync.example/api/collection/sheet-sync-v2');
       assert.equal(unsupportedRes.unsupported, true);
       assert.equal(unsupportedRes.ok, false);
+
+      // I) Invalid JSON on pre-clear Hunt-header check (checkRes.json().catch fallback) + /api/hunt/sheet-append edge cases
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        if (s.includes('fields=sheets.properties')) return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 77, title: 'Owned' } }] }), { status: 200 });
+        if (s.includes('A1:F3') || s.includes('A1%3AF3')) return new Response('not-json', { status: 200 });
+        return new Response('{}', { status: 200 });
+      };
+      const invalidCheckJsonRes = await workerFetch(
+        new Request('https://sync.example/api/collection/sheet-sync', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit#gid=77' })
+        }),
+        env
+      );
+      assert.equal(invalidCheckJsonRes.status, 200);
+
+      // Missing body / non-object body on /api/hunt/sheet-append -> 400
+      const missingItemRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({ googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit' })
+        }),
+        env
+      );
+      assert.equal(missingItemRes.status, 400);
+
+      // Default GOOGLE_SHEETS_API_BASE_URL omitted + HTTP 500 on GET values + non-Error thrown string
+      const envDefaultSheetsBase = makeEnv({
+        DB: sqliteDb,
+        GOOGLE_SERVICE_ACCOUNT_JSON: env.GOOGLE_SERVICE_ACCOUNT_JSON
+      });
+      globalThis.fetch = async (u) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        if (s.startsWith('https://sheets.googleapis.com/') && s.includes('/values/')) {
+          return new Response('sheet read error', { status: 500 });
+        }
+        return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }), { status: 200 });
+      };
+      const readErrRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            item: { artist: 'A', title: 'T', regCatNo: 'READ-500' }
+          })
+        }),
+        envDefaultSheetsBase
+      );
+      assert.equal(readErrRes.status, 502);
+      assert.match((await readErrRes.json()).error, /read failed \(HTTP 500\)/);
+
+      // Non-Error primitive thrown -> String(err) catch branch
+      globalThis.fetch = async (u) => {
+        if (String(u) === 'https://oauth.google.mock/token') throw 'primitive-oauth-err';
+        return new Response('{}', { status: 200 });
+      };
+      const primErrRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            item: { artist: 'A', title: 'T', regCatNo: 'PRIM-1' }
+          })
+        }),
+        envDefaultSheetsBase
+      );
+      assert.equal(primErrRes.status, 502);
+      assert.equal((await primErrRes.json()).error, 'primitive-oauth-err');
+
+      // Duplicate artistJa/titleJa already inside artist/title, whitespace category, barcode filing without item.filing,
+      // and GET values with non-array / null rows + missing values key
+      const capturedAppendRows = [];
+      let readValuesPayload = {};
+      globalThis.fetch = async (u, init = {}) => {
+        const s = String(u);
+        if (s === 'https://oauth.google.mock/token') return new Response(JSON.stringify({ access_token: 'g_tok' }), { status: 200 });
+        if (s.includes('fields=sheets.properties')) return new Response(JSON.stringify({ sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }), { status: 200 });
+        if (s.includes('/values/') && String(init.method || 'GET').toUpperCase() === 'GET') {
+          return new Response(JSON.stringify(readValuesPayload), { status: 200 });
+        }
+        if (s.includes(':append')) {
+          capturedAppendRows.push(JSON.parse(init.body).values[0]);
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      };
+
+      const appendNoValuesRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            item: {
+              category: '   ',
+              artist: 'Hanatan (花たん)',
+              artistJa: '花たん',
+              title: 'gradation (グラデーション)',
+              titleJa: 'グラデーション',
+              regCatNo: 'HNT-77',
+              barcode: '4900000000777'
+            }
+          })
+        }),
+        env
+      );
+      assert.equal(appendNoValuesRes.status, 200);
+      assert.deepEqual(capturedAppendRows[0], [
+        'FALSE',
+        'Uncategorized',
+        'Hanatan (花たん)',
+        'gradation (グラデーション)',
+        'HNT-77',
+        'Barcode: 4900000000777',
+        '',
+        'Medium',
+        ''
+      ]);
+
+      readValuesPayload = { values: ['not-an-array', [null, null, null, null, null], [null, null, null, 'Text']] };
+      const appendSparseRowsRes = await workerFetch(
+        new Request('https://sync.example/api/hunt/sheet-append', {
+          method: 'POST',
+          headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt },
+          body: JSON.stringify({
+            googleSheetUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+            item: {
+              category: 'Anime',
+              artist: 'Art',
+              artistJa: 'アート',
+              title: 'Title',
+              titleJa: 'タイトル',
+              regCatNo: 'HNT-88'
+            }
+          })
+        }),
+        env
+      );
+      assert.equal(appendSparseRowsRes.status, 200);
+      assert.equal(capturedAppendRows[1][2], 'Art (アート)');
+      assert.equal(capturedAppendRows[1][3], 'Title (タイトル)');
     } finally {
       globalThis.fetch = prevFetch;
       sqlite.close();

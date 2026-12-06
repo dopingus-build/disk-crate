@@ -8,7 +8,7 @@
 - **Project Handover & Constraints:** [`docs/HANDOVER.md`](./docs/HANDOVER.md)
 - **Catalog Schema & Validator Rules:** [`docs/METADATA.md`](./docs/METADATA.md) and [`schemas/catalog.v1.schema.json`](./schemas/catalog.v1.schema.json)
 - **Cloud Sync Architecture:** [`docs/CLOUD_SYNC_ARCHITECTURE.md`](./docs/CLOUD_SYNC_ARCHITECTURE.md) and [`worker/README.md`](./worker/README.md)
-- **Architecture Roadmap:** [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–2 & Phase 3a completed; Phases 3b–3c planned)
+- **Architecture Roadmap:** [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–3c completed)
 
 ## Architectural Non-Negotiables
 1. Keep the frontend core strictly zero-dependency (no npm runtime packages, no CDN scripts/CSS frameworks). Normal page loads download **0 bytes** of camera scanner or WASM code; opt-in Stage 3a+ scanner packs load asynchronously only after user confirmation via `.github/workflows/deploy-pages.yml` (`scripts/fetch-scanner-assets.mjs` for local development) and must never be committed as binaries in Git.

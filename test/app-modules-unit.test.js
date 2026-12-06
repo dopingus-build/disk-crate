@@ -1,0 +1,964 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+
+const appMediaMod = require('../js/app-media.js');
+const appSyncMod = require('../js/app-sync.js');
+const appCollectionModalsMod = require('../js/app-collection-modals.js');
+const scannerBridgeMod = require('../js/scanner-bridge.js');
+const scannerCoverFlowMod = require('../js/scanner-cover-flow.js');
+
+function createEventTargetStub(extra = {}) {
+  const listeners = new Map();
+  const classes = new Set();
+  const attrs = new Map();
+  return Object.assign(
+    {
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      src: '',
+      checked: false,
+      disabled: false,
+      files: [],
+      offsetWidth: 0,
+      classList: {
+        add: (...names) => names.forEach((n) => classes.add(n)),
+        remove: (...names) => names.forEach((n) => classes.delete(n)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) {
+            classes.add(name);
+          } else {
+            classes.delete(name);
+          }
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => attrs.delete(k),
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async dispatch(type, ev = {}) {
+        const list = listeners.get(type) || [];
+        for (const fn of list) {
+          await fn(Object.assign({ type, preventDefault() {}, stopPropagation() {}, target: this }, ev));
+        }
+      },
+      click: () => {},
+      querySelectorAll: () => []
+    },
+    extra
+  );
+}
+
+function withPatchedGlobals(patches, fn) {
+  const saved = new Map();
+  for (const [k, v] of Object.entries(patches)) {
+    const had = Object.prototype.hasOwnProperty.call(globalThis, k);
+    saved.set(k, { had, value: globalThis[k] });
+    if (v === undefined) {
+      delete globalThis[k];
+    } else {
+      globalThis[k] = v;
+    }
+  }
+  const restore = () => {
+    for (const [k, prev] of saved.entries()) {
+      if (prev.had) globalThis[k] = prev.value;
+      else delete globalThis[k];
+    }
+  };
+  try {
+    const res = fn();
+    if (res && typeof res.then === 'function') {
+      return res.finally(restore);
+    }
+    restore();
+    return res;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+describe('Extracted frontend module unit tests', () => {
+  it('covers js/app-media.js fallbacks, queues, error paths, and track editor edge cases', async () => {
+    const els = new Map();
+    const getEl = (id) => {
+      if (!els.has(id)) els.set(id, createEventTargetStub());
+      return els.get(id);
+    };
+    const mockDoc = {
+      getElementById: (id) => getEl(id),
+      querySelectorAll: (sel) => {
+        if (sel === 'img[data-fallback-id]') {
+          return mockDoc._fallbackImgs || [];
+        }
+        return [];
+      },
+      _fallbackImgs: []
+    };
+
+    const toasts = [];
+    const state = {
+      lightboxIndex: 0,
+      search: '',
+      coverCache: { c1: { variants: [{ url: 'https://img/bad.jpg', label: 'Bad' }] } }
+    };
+    let collectionMode = false;
+    let ownedReleases = [];
+    let rebuildCount = 0;
+    let renderCount = 0;
+    let activeItem = { id: 'c1', artist: 'Art', title: 'Title', catNo: 'CAT-1' };
+    const albums = new Map([
+      ['c1', activeItem],
+      ['c2', { id: 'c2', artist: 'A2', title: 'T2', catNo: 'CAT-2' }],
+      ['c3', { id: 'c3', artist: 'A3', title: 'T3', catNo: 'CAT-3' }],
+      ['c4', { id: 'c4', artist: 'A4', title: 'T4', catNo: 'CAT-4' }]
+    ]);
+
+    let mods = {
+      db: {
+        getAllTrackCache: async () => null,
+        getAllManualTracks: async () => null,
+        putTrackCache: async () => {},
+        putManualTracks: async () => {}
+      },
+      coverResolver: {
+        normalizeForMatch: (s) =>
+          String(s || '')
+            .normalize('NFKD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase(),
+        tryMusicBrainzCovers: async () => [],
+        tryItunesCovers: async () => []
+      },
+      trackResolver: null
+    };
+
+    const ctrl = appMediaMod.createAppMediaController({
+      getModules: () => mods,
+      getState: () => state,
+      isCollectionMode: () => collectionMode,
+      getActiveCoverCache: () => state.coverCache,
+      getCollectionCoverCache: () => ({}),
+      findActiveItemById: (id) => albums.get(id) || null,
+      getOwnedReleases: () => ownedReleases,
+      hasLoadedCatalog: () => true,
+      rebuildOwnedStateAndCovers: () => { rebuildCount++; },
+      saveCoverCache: () => {},
+      persistOwnedCoverChange: () => {},
+      syncOwnedReleaseTracksChange: async () => {},
+      scheduleCloudPush: () => {},
+      getFilteredAlbums: () => [activeItem],
+      getActiveLightboxItem: () => activeItem,
+      renderAll: () => { renderCount++; },
+      renderLightbox: () => {},
+      renderLightboxTracksPanel: () => {},
+      buildCoverInnerHTML: () => '<div>cover</div>',
+      buildSingleVariantPillsHTML: () => '<span>pills</span>',
+      showToast: (m) => toasts.push(m)
+    });
+
+    await withPatchedGlobals({ document: mockDoc, window: {} }, async () => {
+      // Fallback getTrackReleaseKey & getEffectiveTracksInfo without trackResolver
+      assert.equal(ctrl.getTrackReleaseKey(null), '');
+      assert.equal(ctrl.getTrackReleaseKey({ mbid: 'm-1' }), 'm-1');
+      assert.equal(ctrl.getTrackReleaseKey({ regCatNo: 'R-1' }), 'R-1');
+      assert.equal(ctrl.getTrackReleaseKey({ id: 'i-1' }), 'i-1');
+      assert.equal(ctrl.getTrackReleaseKey({}), '');
+
+      assert.equal(ctrl.getEffectiveTracksInfo(null).tracks.length, 0);
+      const noTracks = ctrl.getEffectiveTracksInfo({ id: 'x' });
+      assert.equal(noTracks.trackSource, null);
+      assert.equal(noTracks.sourceDetail, 'Catalog');
+      const withTracks = ctrl.getEffectiveTracksInfo({
+        tracks: [{ title: 'T1' }],
+        trackSource: 'manual',
+        regCatNo: 'RC-1',
+        mbid: 'm-2'
+      });
+      assert.equal(withTracks.trackSource, 'manual');
+      assert.equal(withTracks.sourceDetail, 'RC-1');
+      assert.equal(withTracks.mbid, 'm-2');
+      const withDefaultSource = ctrl.getEffectiveTracksInfo({ tracks: [{ title: 'T1' }] });
+      assert.equal(withDefaultSource.trackSource, 'catalog');
+
+      // hydrateTracksFromDb: non-array rows + ownedReleases rebuild + catch path
+      ownedReleases = [{ id: 'o-1' }];
+      await ctrl.hydrateTracksFromDb();
+      assert.equal(rebuildCount, 1);
+      assert.ok(renderCount >= 1);
+
+      mods.db.getAllTrackCache = async () => { throw new Error('db read fail'); };
+      await ctrl.hydrateTracksFromDb();
+
+      // findMatchedTrackTitle edge cases (empty query, empty tracks, normalized fallback without trackResolver)
+      assert.equal(ctrl.findMatchedTrackTitle({ id: 'x' }, ''), '');
+      assert.equal(ctrl.findMatchedTrackTitle({ id: 'x', tracks: [] }, 'abc'), '');
+      assert.equal(
+        ctrl.findMatchedTrackTitle(
+          { id: 'x', tracks: [{ title: 'Opening' }, { titleJa: 'Café Song' }] },
+          'cafe'
+        ),
+        'Café Song'
+      );
+      const prevNorm = mods.coverResolver.normalizeForMatch;
+      mods.coverResolver.normalizeForMatch = null;
+      assert.equal(
+        ctrl.findMatchedTrackTitle({ id: 'x', tracks: [{ artist: 'Someone' }] }, 'missing'),
+        ''
+      );
+      mods.coverResolver.normalizeForMatch = prevNorm;
+
+      // fetchTracksForAlbum: omitted sourceMode, iTunes fallback without res.trackSource, and fetch rejection
+      mods.trackResolver = {
+        deriveTrackReleaseKey: (it) => (it && (it.regCatNo || it.catNo)) || '',
+        resolveEffectiveTracks: (it) => ({
+          tracks: it.tracks || [],
+          trackSource: null,
+          sourceDetail: '',
+          isOverride: false,
+          hasCatalogTracks: false,
+          mbid: ''
+        }),
+        parseTracklistText: (val) => (val ? [{ title: val }] : []),
+        formatTracklistForEdit: () => '01. Track',
+        fetchTracksForItem: async (it) => {
+          if (it.id === 'c2') {
+            return { tracks: [{ title: 'One' }] };
+          }
+          throw new Error('network error');
+        }
+      };
+
+      await ctrl.fetchTracksForAlbum(albums.get('c2'));
+      await ctrl.fetchTracksForAlbum({ id: 'c2', catNo: 'CAT-2' }, 'itunes', true);
+      assert.ok(toasts.some((t) => t.includes('Loaded 1 tracks (iTunes)')));
+
+      await ctrl.fetchTracksForAlbum(albums.get('c1'), 'auto', true);
+      assert.ok(toasts.includes('Failed to load tracks'));
+
+      // triggerCarouselAnimation(null)
+      ctrl.triggerCarouselAnimation(null, 'next');
+
+      // Queue skipping + pendingQueue splice on handlePerEntryRefresh + promise catch in pumpLookupQueue
+      const resolvers = [];
+      mods.coverResolver.tryMusicBrainzCovers = (it) => {
+        if (it.id === 'c2') {
+          return Promise.reject(new Error('mb err'));
+        }
+        return new Promise((resolve) => resolvers.push(resolve));
+      };
+      // c1 is already cached in state.coverCache -> clear c1 cache temporarily or test queue for c2/c3/c4/cached
+      delete state.coverCache.c1;
+      ctrl.enqueueCoverLookup('c1', false);
+      ctrl.enqueueCoverLookup('c2', false);
+      ctrl.enqueueCoverLookup('c3', false);
+      ctrl.enqueueCoverLookup('c4', false);
+      ctrl.enqueueCoverLookup('missing', false);
+
+      // c4 is queued behind 3 active workers -> refreshing c4 splices it out of pendingQueue
+      const refreshP = ctrl.handlePerEntryRefresh('c4', true);
+      await ctrl.handlePerEntryRefresh('missing', true);
+      while (resolvers.length > 0) {
+        resolvers.shift()([]);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await refreshP;
+
+      // attachImageErrorHandlers(null) fallback to document & entry without selectedIndex
+      state.coverCache.c1 = { variants: [{ url: 'https://bad', label: 'Bad' }] };
+      const imgStub = { getAttribute: () => 'c1', onerror: null };
+      mockDoc._fallbackImgs = [imgStub];
+      ctrl.attachImageErrorHandlers();
+      imgStub.onerror();
+      assert.equal(state.coverCache.c1.variants.length, 0);
+
+      // bindTrackEditorEvents: input without track.disc and saveManualTracksBtn when key is empty
+      ctrl.bindTrackEditorEvents();
+      getEl('lbTrackEditorInput').value = 'Track A';
+      await getEl('lbTrackEditorInput').dispatch('input');
+      assert.equal(getEl('lbTrackEditorPreview').textContent, '1 track');
+
+      activeItem = { id: 'no-key-item' };
+      await getEl('saveManualTracksBtn').dispatch('click');
+    });
+  });
+
+  it('covers js/app-sync.js config fallbacks, paused guards, and helper branches', async () => {
+    const els = new Map();
+    const getEl = (id) => {
+      if (id === 'ownedSheetAutoSyncHint' && mockDoc._hideHint) return null;
+      if (!els.has(id)) els.set(id, createEventTargetStub());
+      return els.get(id);
+    };
+    const mockDoc = {
+      _hideHint: false,
+      visibilityState: 'visible',
+      getElementById: (id) => getEl(id),
+      addEventListener: () => {}
+    };
+
+    const storageMap = new Map();
+    const storageStub = {
+      get: (k) => storageMap.get(k) || null,
+      set: (k, v) => storageMap.set(k, v)
+    };
+    const syncMetaStore = new Map();
+    const toasts = [];
+    let pushBehavior = { ok: false, paused: true, resetsAt: '2026-12-07T00:00:00Z' };
+    let ownedSheetBehavior = { ok: false, paused: true, resetsAt: '2026-12-07T00:00:00Z' };
+    let pushCalls = 0;
+
+    const mods = {
+      storage: storageStub,
+      db: {
+        getSyncMeta: async (k) => syncMetaStore.get(k) || null,
+        putSyncMeta: async (k, v) => syncMetaStore.set(k, v)
+      },
+      sync: {
+        resolveSyncApiUrl: () => 'https://sync.example',
+        captureAuthTokenFromHash: () => null,
+        getAuthSession: () => ({ token: 'jwt', user: { login: 'tester' } }),
+        clearAuthSession: () => {},
+        markPrefixUpdated: () => {},
+        buildLocalSyncPayload: () => ({ updatedAt: 100, catalogs: {} }),
+        pushCloudState: async () => {
+          pushCalls++;
+          return pushBehavior;
+        },
+        pushOwnedSheetSync: async () => ownedSheetBehavior,
+        syncOwnedCollection: async () => ({ ok: true, pulledCount: 0, pushedCount: 0, conflictCount: 0 }),
+        writeOwnedSheetPrefs: () => {}
+      },
+      sheetAdapter: {
+        isGoogleSheetCsvUrl: (u) => String(u).includes('docs.google.com')
+      }
+    };
+
+    const ctrl = appSyncMod.createAppSyncController({
+      getModules: () => mods,
+      getCatalogSyncContext: () => ({
+        activeCatalogUrl: 'https://docs.google.com/spreadsheets/d/s1/edit',
+        activeStoragePrefix: 'cd_hunt_test_00001111',
+        hasLoadedCatalog: false,
+        state: { acquiredMap: {} },
+        catalogMeta: null,
+        albums: []
+      }),
+      isCollectionMode: () => false,
+      getActiveWritableGoogleSheetUrl: () => 'https://docs.google.com/spreadsheets/d/s1/edit#gid=0',
+      hydrateOwnedFromDb: async () => {},
+      isCatalogIndex: () => false,
+      applyCatalogIndex: () => {},
+      getSheetSyncSecondTabSupported: () => true,
+      setSheetSyncSecondTabSupported: () => {},
+      loadSheetSyncBotInfo: async () => {},
+      copyText: () => {},
+      showToast: (m) => toasts.push(m)
+    });
+
+    const mockWindow = {
+      location: { href: 'https://app.example/', search: '', hash: '' },
+      history: { replaceState: () => {} },
+      addEventListener: () => {}
+    };
+
+    await withPatchedGlobals(
+      {
+        document: mockDoc,
+        window: mockWindow,
+        DiskCrate: undefined,
+        CDHunt: undefined,
+        fetch: async () => { throw new Error('offline'); }
+      },
+      async () => {
+        // Unauthenticated early return
+        await ctrl.flushCloudPush();
+        assert.equal(pushCalls, 0);
+
+        // initAuthSession when global DiskCrate/CDHunt are absent
+        ctrl.initAuthSession();
+        ctrl.updateSyncUI('');
+        assert.equal(els.get('syncStatusPill').textContent, '@tester');
+
+        // getSyncDebounceMs branches: undefined global ns, CDHunt fallback, invalid negative ms
+        ctrl.scheduleCloudPush();
+        globalThis.CDHunt = { config: { syncDebounceMs: 5 } };
+        ctrl.scheduleCloudPush();
+        globalThis.DiskCrate = { config: { syncDebounceMs: -10 } };
+        ctrl.scheduleCloudPush();
+        ctrl.flushPendingCloudPush();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.ok(pushCalls >= 1);
+
+        // Now syncPausedUntil is set -> flushCloudPush hits paused guard, and syncCollectionNow hits paused guards
+        await ctrl.flushCloudPush();
+        assert.equal(els.get('syncStatusPill').textContent, '@tester · Paused until 00:00 UTC');
+
+        const pausedQuiet = await ctrl.syncCollectionNow({ quietOnIdle: true });
+        assert.equal(pausedQuiet.paused, true);
+        const pausedLoud = await ctrl.syncCollectionNow({ quietOnIdle: false });
+        assert.equal(pausedLoud.paused, true);
+
+        // Clear pause via internal signout to test offline guard in syncCollectionNow & paused branch in autoSyncOwnedSheetNow
+        ctrl.bindAuthAndLifecycleEvents();
+        await els.get('githubSignOutBtn').dispatch('click');
+        const offlineRes = await ctrl.syncCollectionNow();
+        assert.equal(offlineRes.offline, true);
+
+        // Re-init auth for autoSyncOwnedSheetNow paused branch
+        ctrl.initAuthSession();
+        const autoRes = await ctrl.autoSyncOwnedSheetNow();
+        assert.equal(autoRes.paused, true);
+
+        // Helpers: renderOwnedSheetAutoSyncHint without DOM el, persistOwnedSheetPrefs(null), isSameGoogleSheetTab, setters, tryLoadUserMetadataRepo
+        mockDoc._hideHint = true;
+        ctrl.renderOwnedSheetAutoSyncHint();
+        mockDoc._hideHint = false;
+
+        await ctrl.persistOwnedSheetPrefs(null, true, false);
+        assert.equal(ctrl.getOwnedSheetUrl(), '');
+        ctrl.setOwnedSheetUrl(null);
+        ctrl.setOwnedSheetLastStatus(null);
+
+        assert.equal(ctrl.isSameGoogleSheetTab('', 'https://docs.google.com/spreadsheets/d/s1/edit'), false);
+        assert.equal(
+          ctrl.isSameGoogleSheetTab(
+            'https://docs.google.com/spreadsheets/d/s1/edit',
+            'https://docs.google.com/spreadsheets/d/s1/edit#gid=0'
+          ),
+          true
+        );
+        assert.equal(
+          ctrl.isSameGoogleSheetTab(
+            'https://docs.google.com/spreadsheets/d/s1/edit#gid=1',
+            'https://docs.google.com/spreadsheets/d/s1/edit#gid=2'
+          ),
+          false
+        );
+
+        assert.equal(await ctrl.tryLoadUserMetadataRepo(''), false);
+        assert.equal(await ctrl.tryLoadUserMetadataRepo('alice'), false);
+      }
+    );
+  });
+
+  it('covers js/scanner-bridge.js lookup fallbacks, cover matching, and open options', async () => {
+    let ownedReleases = [
+      null,
+      { id: 'o-no-cat', artist: 'Owned Artist', title: 'Owned Album', mbid: 'mbid-owned', mbEditions: [null, { catNo: 'CAT-ED-1' }] },
+      { id: 'o-bc', artist: 'BC Artist', title: 'BC Album', catNo: 'BC-100', barcode: '4900000000100' }
+    ];
+    let albums = [
+      null,
+      { id: 'h-no-cat', artist: 'Hunt Artist', title: 'Hunt Album', mbid: 'mbid-hunt' },
+      { id: 'h-blank', artist: 'Blank', title: 'Blank', catNo: '   ', mbEditions: [{ catno: '   ' }] },
+      { id: 'h-cov', artist: 'Cov', title: 'Cov', barcode: '4900000000200' }
+    ];
+    const state = {
+      acquiredMap: {},
+      coverCache: {
+        'h-cov': { variants: [{ url: 'https://img/hcov.jpg' }], selectedIndex: 0 }
+      }
+    };
+    const collectionCoverCache = {};
+    let appMode = 'hunt';
+    const openedForms = [];
+    const mods = {
+      collectionMod: null,
+      db: {
+        putOwnedReleasesBatch: async () => null
+      },
+      trackResolver: {}
+    };
+
+    const bridge = scannerBridgeMod.createScannerBridge({
+      getModules: () => mods,
+      getAlbums: () => albums,
+      getOwnedReleases: () => ownedReleases,
+      getOwnedAllReleases: () => ownedReleases.filter(Boolean),
+      getOwnedDisplayItems: () => [{ id: 'o-no-cat', artist: 'Owned Artist', title: 'Owned Album' }],
+      getState: () => state,
+      getCollectionCoverCache: () => collectionCoverCache,
+      getAppMode: () => appMode,
+      isCollectionMode: () => appMode === 'collection',
+      setAppMode: (m) => { appMode = m; },
+      findOwnedById: (id) => ownedReleases.find((r) => r && r.id === id) || null,
+      toggleAcquired: (id) => { state.acquiredMap[id] = !state.acquiredMap[id]; },
+      getEffectiveTracksInfo: () => null,
+      resolveCoverForAlbum: async () => [{ url: 'https://img/resolved.jpg' }],
+      upsertLocalOwnedState: async () => {},
+      readHuntAdditions: () => [],
+      saveHuntAdditions: () => {},
+      ensureCategoryPresent: () => {},
+      renderCategoryPills: () => {},
+      renderAll: () => {},
+      scheduleCloudPush: () => {},
+      scheduleCollectionSync: () => {},
+      getActiveWritableGoogleSheetUrl: () => '',
+      getSyncContext: () => ({}),
+      openReleaseFormModal: (draft, heading) => openedForms.push({ draft, heading }),
+      jumpToItem: () => {},
+      showToast: () => {},
+      getLocation: () => ({ search: '', href: 'https://app.example/' }),
+      getConfig: () => ({}),
+      getSelectedCacheVariantUrl: (entry) => (entry && entry.variants && entry.variants[0] ? entry.variants[0].url : '')
+    });
+
+    // lookupCodeLocally & lookupCandidateLocally without collectionMod
+    assert.equal(bridge.lookupCodeLocally('CAT-ED-1').status, 'owned');
+    assert.equal(bridge.lookupCandidateLocally(null, '123').status, 'unknown');
+    assert.equal(bridge.lookupCandidateLocally({ catNos: ['MISSING-1'], mbid: 'mbid-owned' }, '4900000000111').status, 'owned');
+
+    // Hunt MBID match + recordLearnedBarcode with empty scannedCode and hunt item lacking regCatNo
+    const huntMbidNoCode = bridge.lookupCandidateLocally({ mbid: 'mbid-hunt' }, '');
+    assert.equal(huntMbidNoCode.status, 'hunt');
+    const huntMbidBc = bridge.lookupCandidateLocally({ mbid: 'mbid-hunt' }, '4900000000222');
+    assert.equal(huntMbidBc.status, 'hunt');
+    assert.equal(bridge.lookupCodeLocally('4900000000222').status, 'hunt');
+
+    // collectionMod with normalizeTextKey but WITHOUT stripTrailingParens (covers `strip` fallback fn)
+    mods.collectionMod = {
+      normalizeCatNo: (s) => String(s || '').trim().toUpperCase(),
+      normalizeTextKey: (s) => String(s || '').toLowerCase().replace(/\s+/g, ''),
+      extractItemCatCodes: () => [],
+      generateReleaseId: (cat) => 'own-' + String(cat).toLowerCase(),
+      createOwnedRelease: (d) => d,
+      ownedToDisplayItem: (r) => r
+    };
+    assert.equal(bridge.lookupCandidateLocally({ artist: 'Owned Artist', title: 'Owned Album' }, '').status, 'owned');
+    assert.equal(bridge.lookupCandidateLocally({ barcode: '4999' }, '').code, '4999');
+    assert.equal(bridge.lookupCandidateLocally({ catNo: 'Z-9' }, '').code, 'Z-9');
+    assert.equal(bridge.lookupCandidateLocally({}, '').code, '');
+
+    // getLocalCoverUrl with recordsMatchByMeta without normalizeCatNo -> fallback `normCatFn` + barcode & catNo match
+    const savedNormCat = mods.collectionMod.normalizeCatNo;
+    mods.collectionMod.normalizeCatNo = undefined;
+    ownedReleases.push({ id: 'o-match-bc', barcode: '4900000000200' });
+    assert.equal(bridge.getLocalCoverUrl('owned', 'o-match-bc'), 'https://img/hcov.jpg');
+    ownedReleases.push({ id: 'o-match-cat', catNo: 'CAT-COV-1' });
+    albums.push({ id: 'h-cov-cat', regCatNo: 'cat-cov-1' });
+    state.coverCache['h-cov-cat'] = { variants: [{ url: 'https://img/hcat.jpg' }], selectedIndex: 0 };
+    assert.equal(bridge.getLocalCoverUrl('owned', 'o-match-cat'), 'https://img/hcat.jpg');
+    mods.collectionMod.normalizeCatNo = savedNormCat;
+
+    // commitScannedBatch when db.putOwnedReleasesBatch returns null + quickAddReleaseFromScanner + foundAndAddHuntItem
+    const qaOk = await bridge.quickAddReleaseFromScanner({ coverUrl: 'https://img/cand.jpg' }, 'SCAN-OK');
+    assert.equal(qaOk.ok, true);
+    const huntFound = await bridge.foundAndAddHuntItem('h-no-cat', { catNo: 'F-1' }, '');
+    assert.equal(huntFound.ok, true);
+
+    // Trigger failure paths for quickAddReleaseFromScanner & foundAndAddHuntItem when db lacks putOwnedReleasesBatch
+    const origPutBatch = mods.db.putOwnedReleasesBatch;
+    mods.db.putOwnedReleasesBatch = null;
+    assert.equal((await bridge.quickAddReleaseFromScanner({}, 'X')).ok, false);
+    assert.equal((await bridge.foundAndAddHuntItem('h-no-cat', {}, '')).ok, false);
+    mods.db.putOwnedReleasesBatch = origPutBatch;
+
+    // addScannedItemToHunt with punctuation-only catNo -> slugBase falls back to 'item'
+    const addedHunt = await bridge.addScannedItemToHunt({ catNo: '---', artist: 'S', title: 'T' }, '');
+    assert.equal(addedHunt.ok, true);
+    assert.equal(addedHunt.hunt.id, 'hunt-scan-item');
+
+    // resolveCoverForScanner & getIndexableCovers
+    assert.equal(await bridge.resolveCoverForScanner('hunt', 'h-no-cat'), 'https://img/resolved.jpg');
+    const idxSnap = bridge.getIndexableCovers();
+    assert.ok(idxSnap.covers.some((c) => c.variantLabel === 'Jacket'));
+
+    // buildOpenOptions callbacks (including lookupReleaseOnline, lookupExternalRelease, lookupLocalItemById, etc.)
+    const opts = bridge.buildOpenOptions({ scannerManager: null });
+    assert.deepEqual(await opts.lookupReleaseOnline('CAT-1'), []);
+    assert.deepEqual(await opts.lookupExternalRelease({ kind: 'title', query: 'X' }), []);
+    mods.trackResolver = {
+      lookupReleaseCandidates: async () => [{ catNo: 'MB-1' }],
+      lookupExternalReleaseReference: async () => [{ catNo: 'EXT-1' }]
+    };
+    assert.equal((await opts.lookupReleaseOnline('CAT-1')).length, 1);
+    assert.equal((await opts.lookupExternalRelease({ kind: 'title', query: 'X' })).length, 1);
+
+    opts.openAddReleaseWithCover({ title: 'T' }, 'C-1', 'data:image/png;base64,AA');
+    opts.openAddReleaseWithCandidate({ title: 'T2' }, 'C-2');
+    opts.openAddReleaseWithCode('C-3');
+    assert.equal(openedForms.length, 3);
+    assert.equal(appMode, 'collection');
+
+    assert.equal(opts.lookupLocalItemById('owned', 'o-no-cat').status, 'owned');
+    assert.equal(opts.lookupLocalItemById('owned', 'missing').status, 'unknown');
+    assert.equal(opts.lookupLocalItemById('hunt', 'h-no-cat').status, 'hunt');
+    assert.equal(opts.lookupLocalItemById('hunt', 'missing').status, 'unknown');
+    assert.equal(opts.onMarkHuntAcquired(''), false);
+    assert.equal(opts.onMarkHuntAcquired('h-no-cat'), true);
+  });
+
+  it('covers js/scanner-cover-flow.js error paths, Image onerror, Lens fallbacks, and storage guards', async () => {
+    const els = new Map();
+    const getEl = (id) => (els.has(id) ? els.get(id) : null);
+    let scanMode = 'cover';
+    let online = false;
+    const coverStatuses = [];
+    const lensHints = [];
+    const savedEntries = [];
+
+    let snapshotMode = 'no-covers';
+    let ctx = {
+      db: {
+        getAllScannerCoverEntries: async () => [],
+        putScannerCoverEntry: async (e) => savedEntries.push(e)
+      },
+      getIndexableCovers: () => {
+        if (snapshotMode === 'no-covers') return { totalReleases: 0 };
+        if (snapshotMode === 'with-entry') {
+          return {
+            totalReleases: 1,
+            covers: [
+              { entryKey: 'hunt:h1|u1', scope: 'hunt', itemId: 'h1', coverUrl: 'https://ex.com/a.jpg' }
+            ],
+            missingReleases: []
+          };
+        }
+        return { totalReleases: 0, covers: [] };
+      },
+      sessionStorageImpl: {
+        getItem: () => 'null',
+        setItem: () => { throw new Error('quota'); },
+        removeItem: () => {}
+      },
+      fetchImpl: async () => { throw new Error('network down'); }
+    };
+
+    const mockRoot = {
+      File: function MockFile(parts, name, opts) {
+        this.parts = parts;
+        this.name = name;
+        this.type = opts.type;
+      },
+      URL: {
+        createObjectURL: () => 'blob:mock',
+        revokeObjectURL: () => {}
+      },
+      open: () => {},
+      navigator: null
+    };
+
+    let rankResult = { topMatches: [], confidence: 'low', needsMultiCrop: false };
+    const coverFlow = scannerCoverFlowMod.createScannerCoverFlow({
+      root: mockRoot,
+      getEl,
+      getContext: () => ctx,
+      getDomMod: () => ({ buildCoverCandidatesHtml: () => '' }),
+      getDecodersMod: () => ({
+        rankCoverMatches: () => rankResult,
+        encodeInt8Base64: (v) => String(v),
+        parseExternalReleaseInput: (raw) => (raw ? { kind: 'text', query: raw } : { kind: 'empty' })
+      }),
+      normalizeCode: (c) => ({ code: c }),
+      isNavigatorOnline: () => online,
+      triggerScanFeedback: () => {},
+      setReticleState: () => {},
+      setCoverStatus: (msg, isErr) => coverStatuses.push({ msg, isErr }),
+      setLensHint: (msg) => lensHints.push(msg),
+      setCoverViewfinderCollapsed: () => {},
+      computeViewfinderVisibleBox: () => ({ vw: 256, vh: 256, visX: 0, visY: 0, visW: 256, visH: 256 }),
+      getScanMode: () => scanMode,
+      isWorkerCoverReady: () => true,
+      initCoverInWorkerFromCache: async () => {},
+      requestCoverEmbed: async () => ({ vectors: { full: [1], right80: [2], top75: [3] }, ms: 1 }),
+      hud: {
+        showResolvedMatch: () => {},
+        handleDetectedCode: () => {},
+        startExternalLookup: () => 1,
+        renderOnlineCandidatesIntoHud: () => {}
+      }
+    });
+
+    const mockDoc = {
+      createElement: (tag) => {
+        if (tag === 'canvas') {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              fillRect() {},
+              drawImage() {},
+              getImageData: () => ({ data: new Uint8ClampedArray(256 * 256 * 4) })
+            })
+          };
+        }
+        return { href: '', download: '', click() {} };
+      }
+    };
+
+    function FailImage() {
+      setTimeout(() => { if (this.onerror) this.onerror(); }, 0);
+    }
+    function OkImage() {
+      setTimeout(() => { if (this.onload) this.onload(); }, 0);
+    }
+
+    await withPatchedGlobals({ document: mockDoc, Image: FailImage }, async () => {
+      // saveCoverLensDraft when setItem throws + readCoverLensDraft returning 'null'
+      coverFlow.setCapturedDataUrl('data:image/jpeg;base64,AA==');
+      coverFlow.saveCoverLensDraft();
+      assert.equal(coverFlow.readCoverLensDraft(), null);
+
+      // renderCoverResults when scannerCoverResultsBox missing
+      coverFlow.renderCoverResults('summary', []);
+
+      // syncCoverIndex with snapshot.covers omitted
+      await coverFlow.syncCoverIndex({ resolveMissing: false });
+
+      // syncCoverIndex with fetch throwing -> rasterizeCoverUrlToRgba catch branch
+      snapshotMode = 'with-entry';
+      ctx.globalObj = { Image: FailImage, URL: mockRoot.URL };
+      const fetchErrRes = await coverFlow.syncCoverIndex({ resolveMissing: false });
+      assert.equal(fetchErrRes.failed, 1);
+
+      // syncCoverIndex with fetch OK, globalObj omitted (uses deps.root.Image = FailImage) -> Image onerror
+      ctx.globalObj = null;
+      mockRoot.Image = FailImage;
+      ctx.fetchImpl = async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      const imgErrRes = await coverFlow.syncCoverIndex({ resolveMissing: false });
+      assert.equal(imgErrRes.failed, 1);
+      delete mockRoot.Image;
+
+      // Now OkImage succeeds with entry missing optional metadata fields
+      ctx.globalObj = {
+        Image: OkImage,
+        URL: mockRoot.URL
+      };
+      const okSyncRes = await coverFlow.syncCoverIndex({ resolveMissing: false });
+      assert.equal(okSyncRes.indexed, 1);
+      assert.equal(savedEntries[0].title, '');
+
+      // handleSnapCover with no match found
+      ctx.captureCoverFrame = async () => ({
+        width: 256,
+        height: 256,
+        data: new Uint8ClampedArray(256 * 256 * 4),
+        dataUrl: 'data:image/jpeg;base64,AA=='
+      });
+      els.set('scannerCoverResultsBox', createEventTargetStub());
+      const snapRes = await coverFlow.handleSnapCover();
+      assert.equal(snapRes.ok, true);
+      assert.ok(els.get('scannerCoverResultsBox'));
+
+      // handleShareToLens: invalid data URL without comma + hidden resultsBox in 'cover' mode + desktop fallback
+      coverFlow.setCapturedDataUrl('not-a-data-url');
+      els.get('scannerCoverResultsBox').classList.add('hidden');
+      const badShare = await coverFlow.handleShareToLens();
+      assert.equal(badShare.method, 'desktop-fallback');
+
+      // handleShareToLens desktop fallback with valid data URL & omitted ctx.globalObj/navigatorImpl
+      coverFlow.setCapturedDataUrl('data:image/jpeg;base64,SGVsbG8=');
+      ctx.globalObj = undefined;
+      ctx.navigatorImpl = undefined;
+      const goodShare = await coverFlow.handleShareToLens();
+      assert.equal(goodShare.method, 'desktop-fallback');
+
+      // handleLensPasteLookup when scannerLensInput missing -> 'empty'
+      assert.equal((await coverFlow.handleLensPasteLookup()).kind, 'empty');
+      coverFlow.setCapturedDataUrl(null);
+      assert.equal(coverFlow.getCapturedDataUrl(), '');
+    });
+  });
+
+  it('covers js/app-collection-modals.js fallbacks and missing-DOM guards', async () => {
+    const els = new Map();
+    const skippedIds = new Set();
+    const getEl = (id) => {
+      if (skippedIds.has(id)) return null;
+      if (!els.has(id)) els.set(id, createEventTargetStub());
+      return els.get(id);
+    };
+    const mockDoc = {
+      getElementById: (id) => getEl(id),
+      createElement: () => ({ click() {}, href: '', download: '' }),
+      body: { appendChild() {}, removeChild() {} }
+    };
+
+    const toasts = [];
+    let collectionCat = 'All';
+    const ownedMap = new Map([
+      [
+        'own-1',
+        {
+          id: 'own-1',
+          artist: 'Artist 1',
+          title: 'Title 1',
+          category: 'OST',
+          catNo: 'CAT-1',
+          customCovers: { variants: [null, { url: 'data:image/jpeg;base64,AA' }, { url: 'https://keep.example/a.jpg' }] }
+        }
+      ]
+    ]);
+    let albums = [{ id: 'h-1', artist: 'A', title: 'T', regCatNo: 'H-1' }];
+    let activeItem = albums[0];
+    let ownedIndex = { byCatNo: new Map() };
+
+    const mods = {
+      db: {
+        putOwnedRelease: async () => null,
+        putOwnedReleasesBatch: async () => null
+      },
+      trackResolver: {
+        formatTracklistForEdit: (tracks) => tracks.map((t) => t.title).join('\n'),
+        parseTracklistText: (val) => (String(val).trim() ? [{ title: 'Parsed Track' }] : []),
+        deriveTrackReleaseKey: () => 'catno:CAT-1',
+        lookupReleaseCandidates: async () => [{ artist: 'MB Art', title: 'MB Title', tracks: [{ title: 'T1' }] }]
+      },
+      sync: {
+        pushOwnedSheetSync: async () => ({ ok: true, createdTab: true, writtenRows: 1 })
+      },
+      sheetAdapter: {
+        isGoogleSheetCsvUrl: (u) => String(u).includes('docs.google.com')
+      },
+      collectionMod: {
+        normalizeCatNo: (s) => String(s || '').trim().toUpperCase(),
+        ownedToDisplayItem: (r) => r,
+        generateReleaseId: () => 'own-new',
+        createOwnedRelease: (d) => d,
+        graduateHuntItemToOwned: (h) => ({ id: 'own-grad', artist: h.artist, title: h.title, catNo: h.regCatNo }),
+        crossReferenceHuntItem: () => ({ status: 'none' }),
+        exportCollectionJson: (list) => ({ schemaVersion: 1, items: list })
+      },
+      coverResolver: { escapeHTML: (s) => String(s) }
+    };
+
+    const ctrl = appCollectionModalsMod.createCollectionModalsController({
+      getModules: () => mods,
+      normalizeCatalogUrl: (u) => u,
+      getAlbums: () => albums,
+      getState: () => ({ acquiredMap: { 'h-1': true }, coverCache: {} }),
+      isCollectionMode: () => false,
+      getCollectionCategory: () => collectionCat,
+      getOwnedAllReleases: () => Array.from(ownedMap.values()),
+      getOwnedReleases: () => Array.from(ownedMap.values()),
+      getOwnedIndex: () => ownedIndex,
+      findOwnedById: (id) => ownedMap.get(id) || null,
+      getActiveLightboxItem: () => activeItem,
+      getActiveVariant: () => null,
+      getEffectiveTracksInfo: () => ({ tracks: [] }),
+      getSelectedCacheVariantUrl: () => '',
+      setManualTracksEntry: () => {},
+      upsertLocalOwnedState: async (r) => { ownedMap.set(r.id, r); },
+      hydrateOwnedFromDb: async () => {},
+      softDeleteOwnedRelease: async () => {},
+      renderCategoryPills: () => {},
+      renderAll: () => {},
+      renderLightbox: () => {},
+      getActiveWritableGoogleSheetUrl: () => 'https://docs.google.com/spreadsheets/d/s1/edit',
+      renderSheetSyncBotBanner: () => {},
+      getSheetSyncBotInfo: () => ({ sheetSyncBotEmail: 'bot@example.com', sheetSyncOwnedSecondTabSupported: true }),
+      loadSheetSyncBotInfo: async () => {},
+      setSheetSyncSecondTabSupported: () => {},
+      copyText: () => {},
+      showToast: (m) => toasts.push(m),
+      syncController: {
+        getOwnedSheetUrl: () => '',
+        getSyncSession: () => ({ token: 'tok', user: { login: 'u' } }),
+        getSyncShareUrl: () => '',
+        getSyncApiUrl: () => 'https://sync.example',
+        isAutoSyncOwnedSheet: () => true,
+        isSameGoogleSheetTab: () => false,
+        setOwnedSheetLastStatus: () => {},
+        renderOwnedSheetAutoSyncHint: () => {},
+        persistOwnedSheetPrefs: async () => {},
+        syncCollectionNow: async () => ({ ok: true }),
+        scheduleCollectionSync: () => {}
+      }
+    });
+
+    class MockFileReaderNonString {
+      readAsDataURL() {
+        this.result = new ArrayBuffer(8);
+        if (this.onload) this.onload();
+      }
+    }
+    class MockFileReaderString {
+      readAsDataURL() {
+        this.result = 'data:image/png;base64,AAAA';
+        if (this.onload) this.onload();
+      }
+    }
+
+    await withPatchedGlobals({ document: mockDoc, FileReader: MockFileReaderNonString, Image: undefined }, async () => {
+      ctrl.bindEvents();
+
+      // openReleaseFormModal with null + customCovers containing null variant entry
+      ctrl.openReleaseFormModal(null);
+      assert.equal(getEl('releaseFormHeading').textContent, 'Add Owned Release');
+      ctrl.openReleaseFormModal(
+        { customCovers: { variants: [null, { url: 'data:image/jpeg;base64,AA' }] } },
+        'Custom Heading'
+      );
+
+      // openReleaseFormForEdit without collectionMod -> fallback owned.tracks
+      const savedColMod = mods.collectionMod;
+      mods.collectionMod = null;
+      ctrl.openReleaseFormForEdit('own-1');
+      mods.collectionMod = savedColMod;
+
+      // batchGraduateBtn without collectionMod
+      mods.collectionMod = null;
+      await getEl('batchGraduateBtn').dispatch('click');
+      mods.collectionMod = savedColMod;
+
+      // batchGraduateBtn without ownedIndex and db returning null
+      ownedIndex = null;
+      await getEl('batchGraduateBtn').dispatch('click');
+      assert.ok(toasts.some((t) => t.includes('Added 1 release')));
+
+      // lbGraduateBtn with getActiveVariant returning null
+      await getEl('lbGraduateBtn').dispatch('click');
+
+      // rfTracksInput with track missing .disc
+      getEl('rfTracksInput').value = '01. Track';
+      await getEl('rfTracksInput').dispatch('input');
+      assert.equal(getEl('rfTracksPreview').textContent, '1 track');
+
+      // rfCoverFileInput with non-string FileReader result, then missing Image ctor
+      getEl('rfCoverFileInput').files = [{ name: 'a.png' }];
+      await getEl('rfCoverFileInput').dispatch('change');
+      assert.ok(toasts.includes('Unable to read image file'));
+
+      globalThis.FileReader = MockFileReaderString;
+      await getEl('rfCoverFileInput').dispatch('change');
+
+      // Lookup candidate with tracks & missing trackSource
+      getEl('releaseLookupInput').value = 'CAT-1';
+      await getEl('releaseLookupBtn').dispatch('click');
+      await getEl('releaseLookupResults').dispatch('click', {
+        target: { closest: () => ({ getAttribute: () => '0' }) }
+      });
+
+      // saveReleaseFormBtn with rfCoverRemoved = true and null variant in customCovers
+      ctrl.openReleaseFormForEdit('own-1');
+      await getEl('rfClearCoverBtn').dispatch('click');
+      await getEl('saveReleaseFormBtn').dispatch('click');
+
+      // saveReleaseFormBtn with rfDraftCapturedCoverUrl & null entry in existingOwned.customCovers.variants & db returning null
+      ctrl.openReleaseFormForEdit('own-1');
+      await getEl('rfCoverFileInput').dispatch('change');
+      await getEl('saveReleaseFormBtn').dispatch('click');
+
+      // Missing DOM element branches for backup/sheet modals
+      skippedIds.add('collectionBackupTextarea');
+      await getEl('downloadCollectionJsonBtn').dispatch('click');
+      skippedIds.delete('collectionBackupTextarea');
+
+      skippedIds.add('ownedSheetUrlInput');
+      await getEl('importOwnedSheetBtn').dispatch('click');
+      await getEl('pushOwnedSheetBtn').dispatch('click');
+      assert.ok(toasts.some((t) => t.includes('Created "Owned Collection" tab')));
+    });
+  });
+});

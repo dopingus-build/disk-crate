@@ -18,12 +18,12 @@ This document describes the as-built architecture, deployment topology, API cont
 
 | Component | Location / Live Coordinate | Role |
 | --- | --- | --- |
-| **Static Web App** | [`https://dopingus-build.github.io/disk-crate/`](https://dopingus-build.github.io/disk-crate/) ([`index.html`](../index.html), [`css/styles.css`](../css/styles.css)) | Zero-build UI shell hosting toolbar sync controls (`#syncStatusPill`, `#githubAuthBtn`, `#copyAgentLinkBtn`, `#githubSignOutBtn`). |
+| **Static Web App** | [`https://dopingus-build.github.io/disk-crate/`](https://dopingus-build.github.io/disk-crate/) ([`index.html`](../index.html), [`sw.js`](../sw.js), `css/{tokens,styles,cards,modals}.css`) | Zero-build UI shell hosting toolbar sync controls (`#syncStatusPill`, `#githubAuthBtn`, `#copyAgentLinkBtn`, `#githubSignOutBtn`). |
 | **Frontend Config** | [`js/config.js`](../js/config.js) | Exposes `window.DiskCrate.config.syncApiUrl = 'https://cd-hunt-sync.tndo.workers.dev'` (with legacy alias `window.CDHunt.config`; setting `''` disables cloud sync cleanly for forks or local standalone bundles). *(Worker hostname intentionally kept stable for now; see [`plans/OVERVIEW.md`](./plans/OVERVIEW.md).)* |
 | **Frontend Sync Client** | [`js/sync.js`](../js/sync.js) | Session JWT capture (`#auth_token=`) & validation, loopback-only `?syncApi=` override resolution (`cd_hunt_sync_api_url_v1`), custom-cover extraction, state merge, and `/api/state` HTTP calls. |
 | **Google Sheet CSV Adapter** | [`js/sheet-adapter.js`](../js/sheet-adapter.js) | RFC-4180 CSV parser supporting both Dashboard and Flat Table canonical 9-column Google Sheets, hybrid JSON overlay merging (`meta.googleSheetUrl`), and catalog-number checklist mapping for write-back. |
-| **App Controller** | [`js/app.js`](../js/app.js) | Startup pull/merge/backfill, `<login>/cd-metadata` discovery, Google Sheet & hybrid JSON loading, 2.5s debounced explicit-mutation push (including optional `sheetSync` payload), mobile `visibilitychange`/`pagehide` `keepalive` flush, **Agent Link** clipboard copy, and pill status transitions. |
-| **Cloudflare Worker** | `cd-hunt-sync` (`https://cd-hunt-sync.tndo.workers.dev`, [`worker/index.mjs`](../worker/index.mjs) -> [`worker/index.js`](../worker/index.js)) | Stateless OAuth handler, CORS origin checker, HMAC-SHA256 JWT signer/verifier (`session` + `read_share`), semi-private `/api/share/<token>` JSON/Markdown reader, RS256 Google Service Account Sheets API v4 Column A write-back, payload validator, rate limiter, and daily circuit breaker. |
+| **App Sync & Shell Controllers** | [`js/app-sync.js`](../js/app-sync.js), [`js/app.js`](../js/app.js) | Startup pull/merge/backfill, `<login>/cd-metadata` discovery, Google Sheet & hybrid JSON loading, 2.5s debounced explicit-mutation push (including optional `sheetSync` payload), Owned delta & 2nd-tab Sheet auto-sync, mobile `visibilitychange`/`pagehide` `keepalive` flush, **Agent Link** clipboard copy, and pill status transitions. |
+| **Cloudflare Worker** | `cd-hunt-sync` (`https://cd-hunt-sync.tndo.workers.dev`, [`worker/index.mjs`](../worker/index.mjs) -> [`worker/index.js`](../worker/index.js), `worker/lib/*`, `worker/routes/*`) | Stateless OAuth handler, CORS origin checker, HMAC-SHA256 JWT signer/verifier (`session` + `read_share`), semi-private `/api/share/<token>` JSON/Markdown reader, RS256 Google Service Account Sheets API v4 Column A / Owned Sheet write-back, payload validator, rate limiter, and daily circuit breaker. |
 | **Cloudflare D1** | `cd-hunt-db` (UUID `d09adf93-b9ba-4198-896a-5faa1bfcda08`, [`worker/schema.sql`](../worker/schema.sql)) | SQLite storage for per-user synced state JSON, hourly per-user write counters, and global daily UTC usage counters. |
 
 - **Wrangler Configuration ([`worker/wrangler.toml`](../worker/wrangler.toml)):** Pins public `GITHUB_CLIENT_ID = "Ov23liJMYOGioIFPGvzK"`, comma-separated `ALLOWED_ORIGINS = "https://dopingus-build.github.io"`, `APP_REDIRECT_URL = "https://dopingus-build.github.io/disk-crate/"`, `DAILY_REQ_LIMIT = "80000"`, `DAILY_WRITE_LIMIT = "80000"`, `USER_HOURLY_WRITE_LIMIT = "60"`, `MAX_PAYLOAD_BYTES = "131072"`, and `PAUSE_SYNC = "false"`.
@@ -67,7 +67,7 @@ sequenceDiagram
     Worker-->>Browser: 200 { ok, paused, updatedAt, resetsAt }
 ```
 
-### Worker Endpoints ([`worker/index.js`](../worker/index.js))
+### Worker Endpoints ([`worker/index.js`](../worker/index.js) + `worker/routes/*`)
 
 | Endpoint | Method | Auth | Behavior & Responses |
 | --- | --- | --- | --- |
@@ -238,7 +238,7 @@ When `(window.DiskCrate || window.CDHunt).config.syncApiUrl === ''`, `#syncStatu
 
 ## 7. Security Model
 
-- **Publicly Committed Files (`disk-crate/worker/`):** [`worker/index.js`](../worker/index.js), [`worker/index.mjs`](../worker/index.mjs), [`worker/schema.sql`](../worker/schema.sql), [`worker/wrangler.toml`](../worker/wrangler.toml) (public `GITHUB_CLIENT_ID`, D1 UUID, non-secret `[vars]`).
+- **Publicly Committed Files (`disk-crate/worker/`):** [`worker/index.js`](../worker/index.js), [`worker/index.mjs`](../worker/index.mjs), `worker/lib/*`, `worker/routes/*`, [`worker/schema.sql`](../worker/schema.sql), [`worker/wrangler.toml`](../worker/wrangler.toml) (public `GITHUB_CLIENT_ID`, D1 UUID, non-secret `[vars]`).
 - **Encrypted Cloudflare Secrets (`wrangler secret put`):** `GITHUB_CLIENT_SECRET`, `JWT_SECRET`, and optional `GOOGLE_SERVICE_ACCOUNT_JSON` for two-way Column A Google Sheet checkoff sync (never committed; local `.dev.vars` and `.wrangler/` are gitignored).
 - **Origin & Token Controls:**
   - CORS and OAuth `?redirect=` validate strictly against comma-separated `ALLOWED_ORIGINS` (plus localhost/127.0.0.1 only when `ALLOW_LOCALHOST = "true"`).
@@ -254,7 +254,7 @@ Every automated layer uses Node's built-in `node:test` and `node:sqlite` (`zero`
 
 | Layer | Files | Workflow | Coverage / Scope |
 | --- | --- | --- | --- |
-| **Frontend Unit Tests** | [`test/catalog-validation.test.js`](../test/catalog-validation.test.js) | [`test.yml`](../.github/workflows/test.yml) | Schema validator, storage derivation, cover resolver, `js/config.js`, `js/sync.js` merge/JWT/keepalive, Wrangler secret hygiene. |
+| **Frontend Unit Tests** | [`test/catalog-validation.test.js`](../test/catalog-validation.test.js), [`test/app-modules-unit.test.js`](../test/app-modules-unit.test.js), [`test/architecture-contracts.test.js`](../test/architecture-contracts.test.js) | [`test.yml`](../.github/workflows/test.yml) | Schema validator, storage derivation, cover resolver, `js/config.js`, `js/sync.js` merge/JWT/keepalive, modular frontend unit tests, architecture & token contracts, Wrangler secret hygiene. |
 | **Worker Unit Tests** | [`test/worker-sync.test.js`](../test/worker-sync.test.js), [`test/worker-sheets-share.test.js`](../test/worker-sheets-share.test.js), [`test/worker-collection-sheets-edge.test.js`](../test/worker-collection-sheets-edge.test.js) | [`test.yml`](../.github/workflows/test.yml) | OAuth zero-scope URLs & state tampering, JWT verify, comma-separated `ALLOWED_ORIGINS`, `413`/`429`/`503`/`PAUSE_SYNC`, `/api/share`, RS256 Google Sheets write-back & 2nd-tab sync. |
 | **Frontend Integration** | [`test/catalog-core-integration.test.js`](../test/catalog-core-integration.test.js), [`test/catalog-sync-sheets-integration.test.js`](../test/catalog-sync-sheets-integration.test.js), [`test/catalog-tracks-collection-integration.test.js`](../test/catalog-tracks-collection-integration.test.js), [`test/catalog-edge-coverage-integration.test.js`](../test/catalog-edge-coverage-integration.test.js), [`test/catalog-scanner-integration.test.js`](../test/catalog-scanner-integration.test.js) | [`test.yml`](../.github/workflows/test.yml) | DOM/UI wiring, presets, Crate Flip lightbox, tracks/collection, pagination, cloud restore/sign-out, `keepalive`, `413`/`429`/`503`/`401`/offline degradation, write coalescing, Phase 3a/3b/3c scanner integration. |
 | **Worker HTTP + SQLite Integration** | [`test/worker-integration.test.js`](../test/worker-integration.test.js) | [`test.yml`](../.github/workflows/test.yml) | Live HTTP Worker + `node:sqlite` multi-session round trips, user isolation, atomic `ON CONFLICT` limits, CORS preflight. |

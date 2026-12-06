@@ -4,7 +4,7 @@ A mobile-first, zero-dependency web application (formerly **CD Hunt**) for hunti
 
 Catalog metadata lives externally (such as the companion flat repository [`dopingus-build/cd-metadata`](https://github.com/dopingus-build/cd-metadata), which hosts `index.json` and `2026-japan.json`). Users can pick a built-in preset, paste a direct JSON file URL or bare GitHub metadata repository URL, or load a local `.json` file from their device.
 
-> **Roadmap Status:** Architecture specifications live in [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–2, Phase 3a Opt-In Scanner Shell, & Phase 3b Tier 1 Live Barcode Scanner + Batch Queue Tray implemented; Phase 3b Tier 2 Spine OCR and Phase 3c Cover Matcher remain planned).
+> **Roadmap Status:** Architecture specifications live in [`docs/plans/OVERVIEW.md`](./docs/plans/OVERVIEW.md) (Phases 0–3c completed: Rename, Track Lists, Owned Collection, Opt-In Barcode / Spine PP-OCRv4 / Front-Cover MobileCLIP-S0 Visual Matcher on `scanner-assets-v4`, Offline App-Shell PWA & 4-Theme Token System).
 
 ## Key Features
 
@@ -14,7 +14,8 @@ Catalog metadata lives externally (such as the companion flat repository [`dopin
 - **Isolated Storage per Catalog:** Progress, cover caches, view mode, and banner dismissal are automatically namespaced (`deriveStoragePrefix`) so separate catalogs never collide in `localStorage`.
 - **Schema Validation (`schemaVersion: 1`):** Loaded catalogs are validated client-side by `js/validate.js` against [`schemas/catalog.v1.schema.json`](./schemas/catalog.v1.schema.json).
 - **Multi-Disc Track Lists & Track Search:** Optional `tracks[]`, `barcode`, and `mbid` schema fields, lazy on-demand MusicBrainz (`1 req/s`) / Apple iTunes track fetching cached locally in IndexedDB (`disk_crate_db_v1`), fast paste/edit manual overrides inside **Crate Flip**, and track-title search across Grid and 1-Column views (`js/db.js`, `js/track-resolver.js`).
-- **Opt-In Camera Barcode Scanner (Stage 3a/3b Tier 1) & Owned Collection:** Dedicated **Collection** mode (`Hunt | Collection`) with IndexedDB storage, incremental D1 `sync_seq` sync, lossless JSON / 11-column Sheet backup, Hunt ↔ Owned overlap badges + 1-click graduation (`js/collection.js`), plus zero-cost opt-in **Scan** modal (`js/scanner-manager.js`, `js/scanner-decoders.js`, `js/scanner-ui.js`, `js/scanner-worker.js`) featuring SHA-256 verified Cache Storage (`scanner-assets-v2`), 1-click Wipe, live JAN-13/EAN-13/EAN-8/UPC-A decoding (native `BarcodeDetector` or `zxing-wasm`), online MusicBrainz/iTunes HUD enrichment, and a Rapid Batch Queue Tray.
+- **Opt-In Camera Scanner (Phases 3a–3c) & Owned Collection:** Dedicated **Collection** mode (`Hunt | Collection`) with IndexedDB storage, incremental D1 `sync_seq` sync, lossless JSON / 11-column Sheet backup, Hunt ↔ Owned overlap badges + 1-click graduation (`js/collection.js`), plus zero-cost opt-in **Scan** modal (`js/scanner-bridge.js`, `js/scanner-manager.js`, `js/scanner-decoders.js`, `js/scanner-dom.js`, `js/scanner-hud.js`, `js/scanner-cover-flow.js`, `js/scanner-ui.js`, `js/scanner-worker.js`) featuring SHA-256 verified Cache Storage (`disk-crate-scanner-assets-v1`, `scanner-assets-v4` packs), 1-click Wipe, live JAN-13/EAN-13/EAN-8/UPC-A decoding (`BarcodeDetector` or `zxing-wasm`), offline PP-OCRv4 spine catalog OCR, MobileCLIP-S0 Front-Cover visual matching + Google Lens round-trip, online MusicBrainz/iTunes HUD enrichment, and a Rapid Batch Queue Tray.
+- **Offline App-Shell PWA & 4-Theme Design System:** Service Worker (`sw.js`, `disk-crate-app-shell-v1`), `manifest.webmanifest` with Android `share_target` support, and tokenized theming in [`css/tokens.css`](./css/tokens.css) (`Obi Dark`, `Washi Light`, `Crate Sepia`, `Shibuya Night`, and `Auto`).
 - **通常盤-Priority Cover Art Resolution:** Instant offline SVG jewel-case + obi strip covers (`buildJewelCaseDataURI`), lazy two-stage resolution via MusicBrainz/Cover Art Archive (`mbEditions`) and Apple iTunes Search API (`itunesQuery` + `requiredGroups`), multi-edition carousel, and separation of `digitalOnly: true` tracks from the physical shelf-hunting counter.
 
 ## Project Structure
@@ -33,24 +34,38 @@ disk-crate/
 ├── AGENTS.md                      # Repository instructions & non-negotiables for coding agents
 ├── README.md
 ├── index.html                     # Main app HTML shell & Catalog Loader screen
+├── manifest.webmanifest           # PWA manifest (standalone install & Android share_target)
+├── sw.js                          # Offline app-shell Service Worker (precaches core shell only)
+├── icons/                         # PWA raster (180/192/512px) and SVG app icons
 ├── css/
-│   ├── styles.css                 # Zero-CDN responsive dark UI styles
-│   └── scanner.css                # Lazily loaded Stage 3a opt-in scanner modal & viewfinder styles
+│   ├── tokens.css                 # Shared design tokens & 4-theme definitions (Obi Dark, Washi Light, Crate Sepia, Shibuya Night)
+│   ├── styles.css                 # Core layout, header, search/filter rail, & notices
+│   ├── cards.css                  # Grid, 1-Column, badges, & album card styles
+│   ├── modals.css                 # Crate Flip lightbox, Collection forms, backup modals & animations
+│   └── scanner.css                # Lazily loaded opt-in scanner modal & viewfinder styles
 ├── js/
 │   ├── validate.js                # Versioned schema validator, GitHub & Google Sheets URL normalizer
 │   ├── storage.js                 # Sandbox-safe localStorage wrapper & derived key prefixing
-│   ├── db.js                      # IndexedDB track cache & manual override storage with memory fallback
+│   ├── db.js                      # IndexedDB track cache, Owned DB, sync meta, & cover index with memory fallback
 │   ├── cover-resolver.js          # Offline SVG obi generator + MusicBrainz/iTunes cover lookup
 │   ├── track-resolver.js          # Multi-disc MusicBrainz/iTunes track resolver, paste parser & variant matcher
 │   ├── config.js                  # Static frontend sync endpoint config (window.DiskCrate.config)
-│   ├── collection.js              # Owned Collection domain model, Hunt↔Owned matcher, graduation, JSON/CSV I/O
 │   ├── sync.js                    # GitHub session JWT handling, Hunt state merge, & incremental Collection sync
 │   ├── sheet-adapter.js           # 9-column Hunt CSV overlay & 11-column Owned Collection CSV parser/exporter
-│   ├── scanner-manager.js         # Lazily loaded Stage 3a/3b manifest, SHA-256 Cache Storage manager & Wipe API
-│   ├── scanner-decoders.js        # Lazily loaded Stage 3b GS1 barcode validator, cooldown & Batch Queue engine
-│   ├── scanner-ui.js              # Lazily loaded Stage 3b gate, Manager, live viewfinder, MB HUD & Batch Queue tray
-│   ├── scanner-worker.js          # Isolated single-threaded WASM Web Worker (engine-shell + zxing-wasm decoding)
-│   └── app.js                     # App state, Hunt & Collection modes, rendering, modals, & sync wiring
+│   ├── collection.js              # Owned Collection domain model, Hunt↔Owned matcher, graduation, JSON/CSV I/O
+│   ├── app-render.js              # Pure HTML/DOM rendering helpers (cards, 1-Col rows, badges, Lightbox panels)
+│   ├── app-sync.js                # Auth session UI, debounced cloud push/pull, Owned delta sync & Sheet auto-sync
+│   ├── app-media.js               # Cover resolution queue, IntersectionObserver loader, variant carousel & track editor
+│   ├── app-collection-modals.js   # Owned release form modal, MB/iTunes lookup, graduation, JSON & Sheet backup UI
+│   ├── app.js                     # App state shell, catalog loader, navigation, & lazy scanner orchestrator
+│   ├── scanner-bridge.js          # Lazily loaded bridge between app state and Camera Scanner UI
+│   ├── scanner-manager.js         # Lazily loaded manifest, SHA-256 Cache Storage manager & Wipe API
+│   ├── scanner-decoders.js        # Lazily loaded GS1 barcode, spine OCR post-processor, cover ranker & Batch Queue
+│   ├── scanner-dom.js             # Lazily loaded scanner modal shell, gate, viewfinder & HUD markup builders
+│   ├── scanner-hud.js             # Lazily loaded HUD resolution cards, duplicate warnings & Batch Queue controller
+│   ├── scanner-cover-flow.js      # Lazily loaded MobileCLIP-S0 cover index sync, capture, & Google Lens flow
+│   ├── scanner-ui.js              # Lazily loaded scanner modal orchestrator, camera/worker lifecycle & frame loop
+│   └── scanner-worker.js          # Isolated single-threaded WASM/ONNX Web Worker (barcode, OCR, cover embed)
 ├── schemas/
 │   ├── catalog.v1.schema.json     # JSON Schema (Draft 2020-12) for schemaVersion: 1 Hunt catalogs
 │   └── collection.v1.schema.json  # JSON Schema (Draft 2020-12) for schemaVersion: 1 Owned Collection backups
@@ -67,15 +82,26 @@ disk-crate/
 │   ├── fetch-scanner-assets.mjs   # Pinned SHA-256 downloader/verifier for local dev & Actions Pages deploy
 │   ├── smoke-live.mjs             # Live GitHub Pages + Cloudflare Worker HTTP/CORS/OAuth smoke tests
 │   ├── e2e-browser.mjs            # Headless Chromium E2E entrypoint orchestrating scripts/e2e/*.mjs
-│   └── e2e/                       # Modular E2E harness + Hunt, Collection/Sheets, Scanner & Pagination scenarios
+│   └── e2e/                       # Modular E2E harness + Hunt, Collection/Sheets, Scanner, Pagination & PWA scenarios
 ├── worker/
 │   ├── README.md                  # Worker API reference, deployment runbook, & Pages config
 │   ├── wrangler.toml              # Cloudflare Worker config, limits, & public [vars]
 │   ├── schema.sql                 # Cloudflare D1 SQLite schema (user_state, daily_usage, user_sync_state, owned_releases)
 │   ├── index.mjs                  # ESM entrypoint re-exporting worker/index.js
-│   └── index.js                   # Zero-scope GitHub OAuth, JWT auth, D1 API & circuit breaker
+│   ├── index.js                   # Worker request router & CommonJS facade
+│   ├── lib/
+│   │   ├── core.js                # Config, JWT crypto, CORS, D1 helpers, & quota circuit breaker
+│   │   ├── validation.js          # Sync payload, huntAdditions, & Owned Collection validation/sanitization
+│   │   └── google-sheets.js       # RS256 Service Account auth, Sheet tab discovery/creation & row formatters
+│   └── routes/
+│       ├── auth-state.js          # Zero-scope GitHub OAuth & /api/state GET/PUT handlers
+│       ├── collection-sheets.js   # /api/collection*, /api/collection/sheet-sync(-v2) & /api/hunt/sheet-append
+│       └── share.js               # Capability-JWT /api/share JSON/Markdown & /api/status handlers
 └── test/
     ├── helpers/                   # Shared VM, scanner, full-stack SQLite & worker test harnesses
+    ├── app-modules-unit.test.js   # Direct unit tests for modular frontend UI/bridge/cover-flow controllers
+    ├── architecture-contracts.test.js # Contract checks for index.html↔sw.js parity, tokens, smoke & Worker modules
+    ├── pwa-offline.test.js        # Unit & integration tests for manifest.webmanifest, sw.js & share_target
     ├── catalog-validation.test.js # Unit tests for validator, storage, cover resolver, & sync
     ├── tracks.test.js             # Unit tests for track schema, IndexedDB wrapper, resolver, & matcher
     ├── collection.test.js         # Unit tests for Owned Collection schema, CRUD, CSV/JSON I/O, sync, & cross-ref
