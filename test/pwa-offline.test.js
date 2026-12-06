@@ -136,7 +136,7 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.deepEqual(await sw.activateCleanup(null), []);
 
     const caches = makeMockCaches();
-    await caches.open('disk-crate-app-shell-v1');
+    await caches.open('disk-crate-app-shell-v2');
     await caches.open('disk-crate-scanner-assets-v1');
     await caches.open('unrelated-bucket');
 
@@ -145,12 +145,13 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.equal(precached.some((u) => u.includes('scanner')), false);
     const shellBucket = await caches.open(sw.APP_SHELL_CACHE);
     assert.ok(await shellBucket.match('https://example.com/disk-crate/index.html'));
+    assert.ok(await shellBucket.match('https://example.com/disk-crate/js/theme-init.js'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app.js'));
 
     const deleted = await sw.activateCleanup(caches);
-    assert.deepEqual(deleted, ['disk-crate-app-shell-v1']);
+    assert.deepEqual(deleted, ['disk-crate-app-shell-v2']);
     assert.deepEqual((await caches.keys()).sort(), [
-      'disk-crate-app-shell-v2',
+      'disk-crate-app-shell-v3',
       'disk-crate-scanner-assets-v1',
       'unrelated-bucket'
     ]);

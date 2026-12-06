@@ -2,6 +2,9 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
 
 const appMediaMod = require('../js/app-media.js');
 const appRenderMod = require('../js/app-render.js');
@@ -1079,5 +1082,153 @@ describe('Extracted frontend module unit tests', () => {
     await withPatchedGlobals({ document: { getElementById: () => null } }, async () => {
       appRenderMod.renderSortControl('hunt', 'default');
     });
+  });
+
+  it('covers js/theme-init.js bootstrap paths and js/app-render.js modal focus helpers', async () => {
+    const themeInitPath = path.join(__dirname, '..', 'js', 'theme-init.js');
+    const themeInitSrc = fs.readFileSync(themeInitPath, 'utf8');
+
+    function runThemeInit({ savedTheme = null, lightOs = false, includeMeta = true, throwStorage = false } = {}) {
+      const attrs = {};
+      const metaAttrs = {};
+      const sandbox = {
+        localStorage: {
+          getItem() {
+            if (throwStorage) throw new Error('blocked');
+            return savedTheme;
+          }
+        },
+        window: null,
+        matchMedia: () => ({ matches: lightOs }),
+        document: {
+          documentElement: {
+            setAttribute(k, v) { attrs[k] = v; }
+          },
+          getElementById(id) {
+            if (!includeMeta || id !== 'themeColorMeta') return null;
+            return { setAttribute(k, v) { metaAttrs[k] = v; } };
+          }
+        }
+      };
+      sandbox.window = sandbox;
+      vm.runInNewContext(themeInitSrc, sandbox, { filename: themeInitPath });
+      return { attrs, metaAttrs };
+    }
+
+    assert.deepEqual(runThemeInit({ savedTheme: 'washi-light' }), {
+      attrs: { 'data-theme': 'washi-light', 'data-theme-pref': 'washi-light' },
+      metaAttrs: { content: '#f6f3ec' }
+    });
+    assert.deepEqual(runThemeInit({ savedTheme: 'system', lightOs: true }), {
+      attrs: { 'data-theme': 'washi-light', 'data-theme-pref': 'system' },
+      metaAttrs: { content: '#f6f3ec' }
+    });
+    assert.deepEqual(runThemeInit({ savedTheme: 'system', lightOs: false }), {
+      attrs: { 'data-theme': 'obi-dark', 'data-theme-pref': 'system' },
+      metaAttrs: { content: '#11100f' }
+    });
+    assert.deepEqual(runThemeInit({ savedTheme: 'invalid', includeMeta: false }), {
+      attrs: { 'data-theme': 'obi-dark', 'data-theme-pref': 'obi-dark' },
+      metaAttrs: {}
+    });
+    assert.deepEqual(runThemeInit({ throwStorage: true }), {
+      attrs: {},
+      metaAttrs: {}
+    });
+
+    // Modal focus manager & visibility edge branches
+    assert.equal(appRenderMod.isElementVisibleForFocus(null), false);
+    assert.equal(appRenderMod.isElementVisibleForFocus({ disabled: true }), false);
+    assert.deepEqual(appRenderMod.getFocusableElements(null), []);
+
+    let focusedEl = null;
+    const makeEl = (id, { hidden = false, ariaHidden = false, display = 'block', visibility = 'visible', parent = null } = {}) => {
+      const cls = new Set(hidden ? ['hidden'] : []);
+      const attrs = new Map(ariaHidden ? [['aria-hidden', 'true']] : []);
+      return {
+        id,
+        nodeType: 1,
+        disabled: false,
+        parentElement: parent,
+        classList: {
+          add: (c) => cls.add(c),
+          remove: (c) => cls.delete(c),
+          contains: (c) => cls.has(c)
+        },
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        focus() { focusedEl = this; },
+        _css: { display, visibility }
+      };
+    };
+
+    const hiddenParent = makeEl('hp', { hidden: true });
+    const hiddenChild = makeEl('hc', { parent: hiddenParent });
+    const ariaHiddenChild = makeEl('ah', { ariaHidden: true });
+    const cssNoneEl = makeEl('cn', { display: 'none' });
+    const cssHiddenEl = makeEl('ch', { visibility: 'hidden' });
+    const visBtn1 = makeEl('b1');
+    const visBtn2 = makeEl('b2');
+    const triggerEl = makeEl('trig');
+    const emptyModal = makeEl('emptyModal');
+    emptyModal.classList.add('open');
+    emptyModal.querySelectorAll = () => [];
+
+    const popModal = makeEl('popModal');
+    popModal.classList.add('open');
+    popModal.querySelectorAll = () => [hiddenChild, ariaHiddenChild, cssNoneEl, cssHiddenEl, visBtn1, visBtn2];
+
+    const mockDoc = {
+      get activeElement() {
+        return focusedEl;
+      }
+    };
+    await withPatchedGlobals(
+      {
+        document: mockDoc,
+        window: { getComputedStyle: (el) => el._css || { display: 'block', visibility: 'visible' } }
+      },
+      async () => {
+        assert.equal(appRenderMod.isElementVisibleForFocus(hiddenChild), false);
+        assert.equal(appRenderMod.isElementVisibleForFocus(ariaHiddenChild), false);
+        assert.equal(appRenderMod.isElementVisibleForFocus(cssNoneEl), false);
+        assert.equal(appRenderMod.isElementVisibleForFocus(cssHiddenEl), false);
+
+        const mf = appRenderMod.createModalFocusManager();
+        mf.openModal(null);
+        mf.closeModal(null);
+        assert.equal(mf.getActiveModal(), null);
+        assert.equal(mf.handleKeydown({ key: 'Tab' }), false);
+
+        // Empty-focusable modal sets tabindex="-1", focuses modal itself, and traps Tab
+        focusedEl = triggerEl;
+        let escCalled = 0;
+        mf.openModal(emptyModal, { onEscape: () => { escCalled++; } });
+        assert.equal(emptyModal.getAttribute('tabindex'), '-1');
+        assert.equal(focusedEl, emptyModal);
+        assert.equal(mf.handleKeydown({ key: 'Tab', preventDefault() {} }), true);
+        assert.equal(mf.handleKeydown({ key: 'Enter' }), false);
+        assert.equal(mf.handleKeydown({ key: 'Escape' }), true);
+        assert.equal(escCalled, 1);
+        mf.closeModal(emptyModal, { restoreFocus: false });
+        assert.equal(focusedEl, emptyModal);
+
+        // Modal with multiple focusable items: forward wrap & non-wrap
+        mf.openModal(popModal, { triggerEl, ignoreEscapeInInputs: true });
+        assert.equal(mf.getActiveModal(), popModal);
+        assert.equal(focusedEl, visBtn1);
+        // Re-opening same modal replaces prior entry cleanly
+        mf.openModal(popModal, { triggerEl, initialFocusEl: visBtn1, ignoreEscapeInInputs: true });
+        assert.equal(mf.handleKeydown({ key: 'Tab' }), false);
+        focusedEl = visBtn2;
+        assert.equal(mf.handleKeydown({ key: 'Tab', preventDefault() {} }), true);
+        assert.equal(focusedEl, visBtn1);
+        assert.equal(mf.handleKeydown({ key: 'Escape', target: { tagName: 'INPUT' } }), false);
+        assert.equal(mf.handleKeydown({ key: 'Escape' }), false);
+
+        mf.closeModal(popModal);
+        assert.equal(focusedEl, triggerEl);
+      }
+    );
   });
 });

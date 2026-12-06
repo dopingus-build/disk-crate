@@ -138,6 +138,35 @@ export async function runPaginationE2e(env) {
       const colAfterReloadFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
       assert.ok(colAfterReloadFirst && colAfterReloadFirst.includes('OWN-PG-45'), `Expected OWN-PG-45 first after reload, got: ${colAfterReloadFirst}`);
 
+      // Accessibility & Keyboard UX: `/` focuses #searchInput, Tools menu arrow navigation + Escape, Modal focus trap + restore
+      await pageE.click('#modeHuntBtn');
+      await pageE.keyboard.press('/');
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'searchInput');
+
+      await pageE.focus('#headerToolsBtn');
+      await pageE.keyboard.press('ArrowDown');
+      await pageE.waitForSelector('#headerToolsMenu:not(.hidden)');
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'openCatalogLoaderBtn');
+      await pageE.keyboard.press('ArrowDown');
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'backupBtn');
+      await pageE.keyboard.press('End');
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'themeBtnSystem');
+      await pageE.keyboard.press('Home');
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'openCatalogLoaderBtn');
+      await pageE.keyboard.press('Escape');
+      await pageE.waitForSelector('#headerToolsMenu', { state: 'hidden' });
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'headerToolsBtn');
+
+      await pageE.focus('#openCrateFlipBtn');
+      await pageE.click('#openCrateFlipBtn');
+      await pageE.waitForSelector('#lightboxModal.open');
+      assert.equal(await pageE.evaluate(() => Boolean(document.activeElement?.closest('#lightboxModal'))), true);
+      await pageE.keyboard.press('Shift+Tab');
+      assert.equal(await pageE.evaluate(() => Boolean(document.activeElement?.closest('#lightboxModal'))), true);
+      await pageE.keyboard.press('Escape');
+      await pageE.waitForSelector('#lightboxModal', { state: 'hidden' });
+      assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'openCrateFlipBtn');
+
       // Mobile 375px layout checks (Collection & Hunt)
       await pageE.setViewportSize({ width: 375, height: 812 });
       await pageE.click('#modeCollectionBtn');
@@ -146,6 +175,8 @@ export async function runPaginationE2e(env) {
       await pageE.waitForSelector('#pagerBottomBar:not(.hidden)');
       await assertNoHorizontalOverflow(pageE, 'Mobile 375px paginated Hunt view');
 
+      const cspViolationsE = await pageE.evaluate(() => window.__cspViolations || []);
+      assert.deepEqual(cspViolationsE, [], `Unexpected CSP violations in Device E: ${JSON.stringify(cspViolationsE)}`);
       assert.equal(pageEErrors.length, 0, `Unexpected Device E errors: ${pageEErrors.join('; ')}`);
     } catch (err) {
       console.error('Device E debug:', { url: pageE.url(), errors: pageEErrors });

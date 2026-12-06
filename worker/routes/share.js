@@ -6,6 +6,7 @@
 const {
   SHARE_TOKEN_TTL_SECONDS,
   STORAGE_PREFIX_REGEX,
+  SECURITY_HEADERS,
   isPlainObject,
   getUtcDateString,
   getNextUtcMidnightIso,
@@ -129,12 +130,15 @@ function formatShareMarkdown(login, updatedAt, sanitizedState, collectionItems) 
 }
 
 async function handleGetShare(request, url, rawToken, env, nowMs) {
-  const publicHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Accept',
-    'Cache-Control': 'no-store'
-  };
+  const publicHeaders = Object.assign(
+    {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Accept',
+      'Cache-Control': 'no-store'
+    },
+    SECURITY_HEADERS
+  );
 
   if (!rawToken || !env || !env.JWT_SECRET) {
     return jsonResponse({ ok: false, error: 'Invalid or expired share token' }, 401, publicHeaders);

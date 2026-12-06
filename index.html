@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: data: blob: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; media-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>Disk Crate — Cover Album &amp; Checklist</title>
   <meta id="themeColorMeta" name="theme-color" content="#11100f" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -13,30 +14,7 @@
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
-  <script>
-    (function () {
-      try {
-        var raw = localStorage.getItem('disk_crate_theme_v1');
-        var valid = ['obi-dark', 'washi-light', 'crate-sepia', 'shibuya-night', 'system'];
-        var pref = valid.indexOf(raw) !== -1 ? raw : 'obi-dark';
-        var applied = pref === 'system'
-          ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'washi-light' : 'obi-dark')
-          : pref;
-        var themeColors = {
-          'obi-dark': '#11100f',
-          'washi-light': '#f6f3ec',
-          'crate-sepia': '#ede4d3',
-          'shibuya-night': '#0d111a'
-        };
-        document.documentElement.setAttribute('data-theme', applied);
-        document.documentElement.setAttribute('data-theme-pref', pref);
-        var meta = document.getElementById('themeColorMeta');
-        if (meta && themeColors[applied]) {
-          meta.setAttribute('content', themeColors[applied]);
-        }
-      } catch (e) {}
-    })();
-  </script>
+  <script src="./js/theme-init.js"></script>
   <link rel="stylesheet" href="./css/tokens.css" />
   <link rel="stylesheet" href="./css/styles.css" />
   <link rel="stylesheet" href="./css/cards.css" />
@@ -44,7 +22,7 @@
 </head>
 <body>
   <!-- Diagnostic Error Fallback Banner -->
-  <div id="errorBanner"></div>
+  <div id="errorBanner" role="alert"></div>
 
   <!-- Sticky Header -->
   <header class="app-header">
@@ -175,6 +153,8 @@
             id="searchInput"
             class="search-input"
             type="text"
+            aria-label="Search covers, artists, tracks, or catalog numbers"
+            aria-keyshortcuts="/"
             placeholder="Search English, Romaji, 日本語, track title, anime/game, or catalog #..."
           />
           <button id="clearSearchBtn" type="button" class="clear-btn" aria-label="Clear search">
@@ -246,6 +226,7 @@
           id="catalogUrlInput"
           class="search-input loader-input"
           type="url"
+          aria-label="Catalog metadata JSON, GitHub repository, or Google Sheet URL"
           placeholder="https://docs.google.com/spreadsheets/d/... or GitHub / catalog.json URL"
         />
         <input id="catalogFileInput" type="file" accept=".json,.csv,application/json,text/csv" class="hidden" />
@@ -356,7 +337,7 @@
   </main>
 
   <!-- Crate Flip Lightbox Modal -->
-  <div id="lightboxModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div id="lightboxModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="lbTitle">
     <div class="modal-inner">
       <div class="modal-top">
         <div class="modal-top-badges">
@@ -417,15 +398,15 @@
 
           <!-- Add Custom Cover Variant Drawer -->
           <div id="customCoverDrawer" class="custom-drawer">
-            <label class="lb-panel-label">Add Another Edition Jacket URL (Keeps existing covers saved)</label>
+            <label for="customCoverInput" class="lb-panel-label">Add Another Edition Jacket URL (Keeps existing covers saved)</label>
             <div class="drawer-row">
-              <select id="customCoverLabel" class="drawer-select">
+              <select id="customCoverLabel" class="drawer-select" aria-label="Cover edition label">
                 <option value="通常盤 Regular">通常盤 Regular</option>
                 <option value="初回盤 Limited">初回盤 Limited</option>
                 <option value="アニメ盤 Anime">アニメ盤 Anime</option>
                 <option value="Custom Jacket">Custom Jacket</option>
               </select>
-              <input id="customCoverInput" class="drawer-input" type="url" placeholder="https://... jacket image URL" />
+              <input id="customCoverInput" class="drawer-input" type="url" aria-label="Custom jacket image URL" placeholder="https://... jacket image URL" />
               <button id="saveCustomCoverBtn" type="button" class="btn btn-primary">Add Cover</button>
             </div>
           </div>
@@ -473,16 +454,16 @@
   </div>
 
   <!-- Export / Import Backup Modal -->
-  <div id="backupModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div id="backupModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="backupModalHeading">
     <div class="modal-inner modal-dialog modal-dialog--sm">
       <div class="modal-top">
-        <h2 class="modal-title">Export / Import Checklist &amp; Covers</h2>
+        <h2 id="backupModalHeading" class="modal-title">Export / Import Checklist &amp; Covers</h2>
         <button id="closeBackupBtn" type="button" class="btn">Close ✕</button>
       </div>
       <p class="modal-desc">
         Copy this JSON to transfer your acquired checkmarks and custom cover variants between devices or browsers.
       </p>
-      <textarea id="backupTextarea" class="backup-textarea" spellcheck="false"></textarea>
+      <textarea id="backupTextarea" class="backup-textarea" spellcheck="false" aria-label="Checklist and covers backup JSON"></textarea>
       <div class="badges-wrap modal-actions--end">
         <button id="copyBackupBtn" type="button" class="btn">Copy JSON</button>
         <button id="importBackupBtn" type="button" class="btn btn-primary">Import &amp; Restore</button>
@@ -491,7 +472,7 @@
   </div>
 
   <!-- Add / Edit Owned Release Modal -->
-  <div id="releaseFormModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div id="releaseFormModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="releaseFormHeading">
     <div class="modal-inner modal-dialog modal-dialog--lg">
       <div class="modal-top">
         <h2 id="releaseFormHeading" class="modal-title">Add Owned Release</h2>
@@ -592,10 +573,10 @@
   </div>
 
   <!-- Owned Collection JSON & Google Sheet Sync Modal -->
-  <div id="collectionBackupModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div id="collectionBackupModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="collectionBackupModalHeading">
     <div class="modal-inner modal-dialog modal-dialog--md">
       <div class="modal-top">
-        <h2 class="modal-title">Owned Collection Backup &amp; Google Sheet Sync</h2>
+        <h2 id="collectionBackupModalHeading" class="modal-title">Owned Collection Backup &amp; Google Sheet Sync</h2>
         <button id="closeCollectionBackupBtn" type="button" class="btn">Close ✕</button>
       </div>
 
@@ -603,7 +584,7 @@
         Export a lossless <code>owned-collection.json</code> snapshot (tracks, editions, custom covers, and notes), import via Merge or Replace, or mirror to an 11-column Google Sheet.
       </p>
 
-      <textarea id="collectionBackupTextarea" class="backup-textarea" spellcheck="false"></textarea>
+      <textarea id="collectionBackupTextarea" class="backup-textarea" spellcheck="false" aria-label="Owned collection backup JSON"></textarea>
       <input id="collectionJsonFileInput" type="file" accept=".json,application/json" class="hidden" />
 
       <div class="badges-wrap modal-actions--between">
@@ -637,24 +618,24 @@
   </div>
 
   <!-- Toast -->
-  <div id="toast" class="toast">
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true">
     <span id="toastMessage" class="toast-message">Copied!</span>
     <button id="toastActionBtn" type="button" class="toast-action-btn hidden"></button>
   </div>
 
-  <script src="./js/validate.js"></script>
-  <script src="./js/storage.js"></script>
-  <script src="./js/db.js"></script>
-  <script src="./js/cover-resolver.js"></script>
-  <script src="./js/track-resolver.js"></script>
-  <script src="./js/config.js"></script>
-  <script src="./js/sync.js"></script>
-  <script src="./js/sheet-adapter.js"></script>
-  <script src="./js/collection.js"></script>
-  <script src="./js/app-render.js"></script>
-  <script src="./js/app-sync.js"></script>
-  <script src="./js/app-media.js"></script>
-  <script src="./js/app-collection-modals.js"></script>
-  <script src="./js/app.js"></script>
+  <script src="./js/validate.js" defer></script>
+  <script src="./js/storage.js" defer></script>
+  <script src="./js/db.js" defer></script>
+  <script src="./js/cover-resolver.js" defer></script>
+  <script src="./js/track-resolver.js" defer></script>
+  <script src="./js/config.js" defer></script>
+  <script src="./js/sync.js" defer></script>
+  <script src="./js/sheet-adapter.js" defer></script>
+  <script src="./js/collection.js" defer></script>
+  <script src="./js/app-render.js" defer></script>
+  <script src="./js/app-sync.js" defer></script>
+  <script src="./js/app-media.js" defer></script>
+  <script src="./js/app-collection-modals.js" defer></script>
+  <script src="./js/app.js" defer></script>
 </body>
 </html>

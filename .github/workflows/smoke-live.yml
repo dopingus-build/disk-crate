@@ -4,18 +4,21 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '0 6 * * *'
-  deployment_status:
+  workflow_run:
+    workflows: ["Deploy GitHub Pages"]
+    types: [completed]
 
 jobs:
   smoke:
     if: >-
-      github.event_name != 'deployment_status' ||
-      (github.event.deployment_status.state == 'success' &&
-       github.event.deployment.environment == 'github-pages')
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7

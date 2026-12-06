@@ -1607,7 +1607,7 @@
         backdrop.className = 'modal-backdrop';
         backdrop.setAttribute('role', 'dialog');
         backdrop.setAttribute('aria-modal', 'true');
-        backdrop.setAttribute('aria-label', 'Camera Scanner');
+        backdrop.setAttribute('aria-labelledby', 'scannerModalHeading');
         backdrop.innerHTML = getDomMod().buildScannerModalHtml();
         document.body.appendChild(backdrop);
       }
@@ -1981,6 +1981,13 @@
       }
     }
 
+    function getModalFocusMgr() {
+      const ns = root && (root.DiskCrate || root.CDHunt);
+      return (currentContext && currentContext.modalFocus) ||
+        (ns && ns.appRender && ns.appRender.sharedModalFocus) ||
+        null;
+    }
+
     async function open(opts) {
       currentContext = Object.assign({}, baseOpts, opts || {});
       ensureModalDom();
@@ -2110,6 +2117,14 @@
         showPanel('gate');
         hud.renderBatchTray();
       }
+      const mf = getModalFocusMgr();
+      if (mf && modal) {
+        mf.openModal(modal, {
+          initialFocusEl: getEl('closeScannerModalBtn'),
+          triggerEl: currentContext.triggerEl,
+          onEscape: close
+        });
+      }
     }
 
     function close(closeOpts) {
@@ -2125,6 +2140,10 @@
       teardownWorkerAndCamera();
       const modal = getEl('scannerModal');
       if (modal) modal.classList.remove('open');
+      const mf = getModalFocusMgr();
+      if (mf && modal) {
+        mf.closeModal(modal, { restoreFocus: !(closeOpts && closeOpts.skipFocusRestore) });
+      }
     }
 
     const hudMod = resolveSiblingMod('scannerHud', 'scannerHud', './scanner-hud.js');

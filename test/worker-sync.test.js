@@ -147,6 +147,8 @@ describe('CORS origin checks and preflight handling', () => {
     assert.equal(preflightOk.status, 204);
     assert.equal(preflightOk.headers.get('Access-Control-Allow-Origin'), DEFAULT_ORIGIN);
     assert.equal(preflightOk.headers.get('Vary'), 'Origin');
+    assert.equal(preflightOk.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(preflightOk.headers.get('Referrer-Policy'), 'no-referrer');
 
     const secondOriginStatus = await workerFetch(
       new Request('https://sync.example/api/status', {
@@ -157,6 +159,8 @@ describe('CORS origin checks and preflight handling', () => {
     assert.equal(secondOriginStatus.status, 200);
     assert.equal(secondOriginStatus.headers.get('Access-Control-Allow-Origin'), 'https://mirror.example');
     assert.equal(secondOriginStatus.headers.get('Vary'), 'Origin');
+    assert.equal(secondOriginStatus.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(secondOriginStatus.headers.get('Referrer-Policy'), 'no-referrer');
 
     const preflightEvil = await workerFetch(
       new Request('https://sync.example/api/state', {
@@ -199,6 +203,9 @@ describe('Zero-Scope GitHub OAuth flow (/auth/login & /auth/callback)', () => {
     const env = makeEnv({ ALLOWED_ORIGINS: `${DEFAULT_ORIGIN}, https://mirror.example` });
     const res = await workerFetch(new Request('https://sync.example/auth/login'), env);
     assert.equal(res.status, 302);
+    assert.equal(res.headers.get('Cache-Control'), 'no-store');
+    assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer');
     const location = new URL(res.headers.get('Location'));
     assert.equal(location.origin + location.pathname, 'https://github.com/login/oauth/authorize');
     assert.equal(location.searchParams.get('client_id'), 'gh-client-id-123');
@@ -274,6 +281,9 @@ describe('Zero-Scope GitHub OAuth flow (/auth/login & /auth/callback)', () => {
       env
     );
     assert.equal(cbRes.status, 302);
+    assert.equal(cbRes.headers.get('Cache-Control'), 'no-store');
+    assert.equal(cbRes.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(cbRes.headers.get('Referrer-Policy'), 'no-referrer');
     const redirectLocation = cbRes.headers.get('Location');
     assert.ok(redirectLocation.startsWith(DEFAULT_REDIRECT + '#auth_token='));
     const sessionJwt = decodeURIComponent(redirectLocation.split('#auth_token=')[1]);

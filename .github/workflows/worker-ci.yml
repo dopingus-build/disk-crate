@@ -1,0 +1,75 @@
+name: Worker Dry-Run & Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'worker/**'
+      - '.github/workflows/worker-ci.yml'
+  pull_request:
+    paths:
+      - 'worker/**'
+      - '.github/workflows/worker-ci.yml'
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Deploy Worker to Cloudflare (requires CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets)'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Run Worker unit and integration tests
+        run: node --test test/worker-*.test.js
+
+      - name: Install Wrangler into temporary directory and dry-run bundle
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          mkdir -p /tmp/wrangler
+          npm install --no-save --prefix /tmp/wrangler wrangler
+          /tmp/wrangler/node_modules/.bin/wrangler deploy --dry-run
+        working-directory: worker
+
+  deploy:
+    needs: dry-run
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Validate Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing CLOUDFLARE_API_TOKEN secret" >&2; exit 1; }
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "Missing CLOUDFLARE_ACCOUNT_ID secret" >&2; exit 1; }
+
+      - name: Install Wrangler into temporary directory and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          mkdir -p /tmp/wrangler
+          npm install --no-save --prefix /tmp/wrangler wrangler
+          /tmp/wrangler/node_modules/.bin/wrangler deploy
+        working-directory: worker

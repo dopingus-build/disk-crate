@@ -269,6 +269,9 @@ describe('Worker Branch Sweeps, Hunt Sheet Append & Owned 2nd Tab Auto-Sync', ()
       new Request('https://sync.example/api/collection?since=0', { headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + sessionJwt } }),
       nullDbEnv
     );
+    assert.equal(nullColGet.headers.get('Cache-Control'), 'no-store');
+    assert.equal(nullColGet.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(nullColGet.headers.get('Referrer-Policy'), 'no-referrer');
     const nullColBody = await nullColGet.json();
     assert.equal(nullColBody.items[0].syncSeq, 0);
     assert.equal(nullColBody.items[0].clientUpdatedAt, 0);
@@ -282,6 +285,8 @@ describe('Worker Branch Sweeps, Hunt Sheet Append & Owned 2nd Tab Auto-Sync', ()
       nullDbEnv
     );
     assert.equal(nullBatchPost.status, 200);
+    assert.equal(nullBatchPost.headers.get('Cache-Control'), 'no-store');
+    assert.equal(nullBatchPost.headers.get('X-Content-Type-Options'), 'nosniff');
 
     // PUT /api/state with non-object checklist & empty catalogs
     const nonObjCheckPut = await workerFetch(
@@ -307,6 +312,8 @@ describe('Worker Branch Sweeps, Hunt Sheet Append & Owned 2nd Tab Auto-Sync', ()
       nullDbEnv
     );
     assert.equal(badSheetUrlType.status, 400);
+    assert.equal(badSheetUrlType.headers.get('Cache-Control'), 'no-store');
+    assert.equal(badSheetUrlType.headers.get('X-Content-Type-Options'), 'nosniff');
 
     // OAuth callback with missing avatar_url and omitted APP_REDIRECT_URL + Sheets default API URL & write OK + comparator ties
     const keyPair = await crypto.webcrypto.subtle.generateKey(
@@ -666,7 +673,10 @@ describe('Worker Branch Sweeps, Hunt Sheet Append & Owned 2nd Tab Auto-Sync', ()
     const prevFetch = globalThis.fetch;
 
     try {
-      assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'GET', headers: { Origin: DEFAULT_ORIGIN } }), env)).status, 405);
+      const huntBadMethod = await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'GET', headers: { Origin: DEFAULT_ORIGIN } }), env);
+      assert.equal(huntBadMethod.status, 405);
+      assert.equal(huntBadMethod.headers.get('Cache-Control'), 'no-store');
+      assert.equal(huntBadMethod.headers.get('X-Content-Type-Options'), 'nosniff');
       assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN } }), env)).status, 401);
       assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt } }), makeEnv({ DB: null }))).status, 500);
       assert.equal((await workerFetch(new Request('https://sync.example/api/hunt/sheet-append', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN, Authorization: 'Bearer ' + jwt } }), makeEnv({ DB: sqliteDb, PAUSE_SYNC: 'true' }))).status, 503);

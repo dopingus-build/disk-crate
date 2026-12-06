@@ -667,6 +667,8 @@ export async function runScannerE2e(env) {
       await pageD.click('#closeScannerModalBtn');
       await pageD.waitForSelector('#scannerModal', { state: 'hidden' });
       assert.ok((await pageD.textContent('#progressBadge')).startsWith('5 releases'));
+      const cspViolationsD = await pageD.evaluate(() => window.__cspViolations || []);
+      assert.deepEqual(cspViolationsD, [], `Unexpected CSP violations in Device D Scanner E2E: ${JSON.stringify(cspViolationsD)}`);
       assert.equal(pageDErrors.length, 0, `Unexpected Device D errors: ${pageDErrors.join('; ')}`);
     } catch (err) {
       console.error('Device D debug:', { url: pageD.url(), errors: pageDErrors });
@@ -717,6 +719,8 @@ export async function runScannerE2e(env) {
 
       await pageD2.click('#closeScannerModalBtn');
       await pageD2.waitForSelector('#scannerModal', { state: 'hidden' });
+      const cspViolationsD2 = await pageD2.evaluate(() => window.__cspViolations || []);
+      assert.deepEqual(cspViolationsD2, [], `Unexpected CSP violations in Device D2 Scanner E2E: ${JSON.stringify(cspViolationsD2)}`);
       assert.equal(pageD2Errors.length, 0, `Unexpected Device D2 errors: ${pageD2Errors.join('; ')}`);
     } catch (err) {
       console.error('Device D2 debug:', { url: pageD2.url(), errors: pageD2Errors });

@@ -11,7 +11,7 @@ const {
   SAMPLE_CATALOG_PATH, APP_PATH, deriveStoragePrefix,
   getPresetTestFixtures, readAppHtml, readValidatorSource,
   createElementStub, buildDomElements, createStorage, bootApp,
-  makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock
+  makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock, makeLocalIdb
 } = require('./helpers/app-harness.js');
 
 describe('HTML entrypoint generalization & script wiring', () => {
@@ -50,20 +50,21 @@ describe('HTML entrypoint generalization & script wiring', () => {
     assert.ok(html.includes('id="syncStatusPill"'), 'Cloud sync status pill should exist');
 
     const expectedScripts = [
-      '<script src="./js/validate.js"></script>',
-      '<script src="./js/storage.js"></script>',
-      '<script src="./js/db.js"></script>',
-      '<script src="./js/cover-resolver.js"></script>',
-      '<script src="./js/track-resolver.js"></script>',
-      '<script src="./js/config.js"></script>',
-      '<script src="./js/sync.js"></script>',
-      '<script src="./js/sheet-adapter.js"></script>',
-      '<script src="./js/collection.js"></script>',
-      '<script src="./js/app-render.js"></script>',
-      '<script src="./js/app-sync.js"></script>',
-      '<script src="./js/app-media.js"></script>',
-      '<script src="./js/app-collection-modals.js"></script>',
-      '<script src="./js/app.js"></script>'
+      '<script src="./js/theme-init.js"></script>',
+      '<script src="./js/validate.js" defer></script>',
+      '<script src="./js/storage.js" defer></script>',
+      '<script src="./js/db.js" defer></script>',
+      '<script src="./js/cover-resolver.js" defer></script>',
+      '<script src="./js/track-resolver.js" defer></script>',
+      '<script src="./js/config.js" defer></script>',
+      '<script src="./js/sync.js" defer></script>',
+      '<script src="./js/sheet-adapter.js" defer></script>',
+      '<script src="./js/collection.js" defer></script>',
+      '<script src="./js/app-render.js" defer></script>',
+      '<script src="./js/app-sync.js" defer></script>',
+      '<script src="./js/app-media.js" defer></script>',
+      '<script src="./js/app-collection-modals.js" defer></script>',
+      '<script src="./js/app.js" defer></script>'
     ];
 
     let lastIdx = -1;
@@ -1186,5 +1187,112 @@ describe('Priority and Recommended Shops rendering', () => {
     mqListeners.forEach((fn) => fn({ matches: true }));
     assert.equal(sysApp.document.documentElement.getAttribute('data-theme'), 'shibuya-night');
     assert.equal(sysApp.document.documentElement.getAttribute('data-theme-pref'), 'shibuya-night');
+  });
+
+  it('manages modal focus & Tab/Escape restoration, / search shortcut, and headerToolsMenu keyboard navigation', async () => {
+    const htmlCat = makeRichTestCatalog({ includeDigital: false });
+    const app = await bootApp({ catalogObject: htmlCat, indexedDBImpl: makeLocalIdb({ stores: new Map() }) });
+
+    // 1) `/` focuses #searchInput when no modal/editable field is active; ignored inside INPUT or when modal open
+    const slashIgnored = await app.triggerKeydown('/', { targetTagName: 'INPUT' });
+    assert.equal(slashIgnored.defaultPrevented, false);
+
+    app.elements.get('modeHuntBtn').focus();
+    const slashEv = await app.triggerKeydown('/');
+    assert.equal(slashEv.defaultPrevented, true);
+    assert.equal(app.document.activeElement, app.elements.get('searchInput'));
+
+    // 2) #headerToolsBtn ArrowDown / ArrowUp / Home / End / Escape / Tab menu keyboard navigation
+    const toolsBtn = app.elements.get('headerToolsBtn');
+    const toolsMenu = app.elements.get('headerToolsMenu');
+    toolsBtn.focus();
+    const openMenuEv = await app.pressKey('headerToolsBtn', 'ArrowDown');
+    assert.equal(openMenuEv.defaultPrevented, true);
+    assert.equal(toolsMenu.classList.contains('hidden'), false);
+    assert.equal(app.document.activeElement, app.elements.get('openCatalogLoaderBtn'));
+
+    await app.triggerKeydown('ArrowDown');
+    assert.equal(app.document.activeElement, app.elements.get('backupBtn'));
+    await app.triggerKeydown('End');
+    assert.equal(app.document.activeElement, app.elements.get('themeBtnSystem'));
+    await app.triggerKeydown('Home');
+    assert.equal(app.document.activeElement, app.elements.get('openCatalogLoaderBtn'));
+    await app.triggerKeydown('ArrowUp');
+    assert.equal(app.document.activeElement, app.elements.get('themeBtnSystem'));
+
+    const escMenuEv = await app.triggerKeydown('Escape');
+    assert.equal(escMenuEv.defaultPrevented, true);
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+    assert.equal(app.document.activeElement, toolsBtn);
+
+    await app.pressKey('headerToolsBtn', 'ArrowUp');
+    assert.equal(app.document.activeElement, app.elements.get('themeBtnSystem'));
+    await app.triggerKeydown('Tab');
+    assert.equal(toolsMenu.classList.contains('hidden'), true);
+
+    // 3) #lightboxModal moves focus inside on open, traps Tab/Shift+Tab, ignores `/` while open, and restores trigger focus on Escape
+    const openFlipBtn = app.elements.get('openCrateFlipBtn');
+    openFlipBtn.focus();
+    await app.clickElement('openCrateFlipBtn');
+    assert.equal(app.elements.get('lightboxModal').classList.contains('open'), true);
+    assert.equal(app.document.activeElement, app.elements.get('closeLightboxBtn'));
+
+    const slashBlocked = await app.triggerKeydown('/');
+    assert.equal(slashBlocked.defaultPrevented, false);
+
+    const shiftTabWrap = await app.triggerKeydown('Tab', { shiftKey: true });
+    assert.equal(shiftTabWrap.defaultPrevented, true);
+    assert.equal(app.document.activeElement, app.elements.get('saveCustomCoverBtn'));
+    const forwardTabWrap = await app.triggerKeydown('Tab');
+    assert.equal(forwardTabWrap.defaultPrevented, true);
+    assert.equal(app.document.activeElement, app.elements.get('closeLightboxBtn'));
+
+    await app.triggerKeydown('Escape');
+    assert.equal(app.elements.get('lightboxModal').classList.contains('open'), false);
+    assert.equal(app.document.activeElement, openFlipBtn);
+
+    // 4) #backupModal restores focus to visible #headerToolsBtn instead of hidden menu item
+    await app.clickElement('headerToolsBtn');
+    app.elements.get('backupBtn').focus();
+    await app.clickElement('backupBtn');
+    await app.clickElement('headerToolsMenu');
+    assert.equal(app.elements.get('backupModal').classList.contains('open'), true);
+    assert.equal(app.document.activeElement, app.elements.get('backupTextarea'));
+    await app.triggerKeydown('Escape');
+    assert.equal(app.elements.get('backupModal').classList.contains('open'), false);
+    assert.equal(app.document.activeElement, toolsBtn);
+
+    // 5) Nested Collection modal: #releaseFormModal on top of #lightboxModal restores #lbEditReleaseBtn on Escape
+    await app.clickElement('modeCollectionBtn');
+    await app.clickElement('addReleaseBtn');
+    assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), true);
+    assert.equal(app.document.activeElement, app.elements.get('releaseLookupInput'));
+    await app.inputText('rfArtist', 'Focus Artist');
+    await app.inputText('rfTitle', 'Focus Title');
+    await app.inputText('rfCatNo', 'FOCUS-01');
+    await app.clickElement('saveReleaseFormBtn');
+    assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), false);
+
+    openFlipBtn.focus();
+    await app.clickElement('openCrateFlipBtn');
+    app.elements.get('lbEditReleaseBtn').focus();
+    await app.clickElement('lbEditReleaseBtn');
+    assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), true);
+    await app.triggerKeydown('Escape');
+    assert.equal(app.elements.get('releaseFormModal').classList.contains('open'), false);
+    assert.equal(app.elements.get('lightboxModal').classList.contains('open'), true);
+    assert.equal(app.document.activeElement, app.elements.get('lbEditReleaseBtn'));
+
+    // #collectionBackupModal focuses textarea and restores #headerToolsBtn on Escape
+    await app.triggerKeydown('Escape');
+    await app.clickElement('headerToolsBtn');
+    app.elements.get('collectionBackupBtn').focus();
+    await app.clickElement('collectionBackupBtn');
+    await app.clickElement('headerToolsMenu');
+    assert.equal(app.elements.get('collectionBackupModal').classList.contains('open'), true);
+    assert.equal(app.document.activeElement, app.elements.get('collectionBackupTextarea'));
+    await app.triggerKeydown('Escape');
+    assert.equal(app.elements.get('collectionBackupModal').classList.contains('open'), false);
+    assert.equal(app.document.activeElement, toolsBtn);
   });
 });

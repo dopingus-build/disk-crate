@@ -112,6 +112,25 @@
         (discCount > 1 ? ' · ' + discCount + ' discs' : '');
     }
 
+    function closeReleaseFormModal() {
+      const releaseFormModal = document.getElementById('releaseFormModal');
+      if (!releaseFormModal) return;
+      releaseFormModal.classList.remove('open');
+      if (typeof host.closeModalFocus === 'function') {
+        host.closeModalFocus(releaseFormModal);
+      }
+    }
+
+    function closeCollectionBackupModal() {
+      resetReplaceArm();
+      const collectionBackupModal = document.getElementById('collectionBackupModal');
+      if (!collectionBackupModal) return;
+      collectionBackupModal.classList.remove('open');
+      if (typeof host.closeModalFocus === 'function') {
+        host.closeModalFocus(collectionBackupModal);
+      }
+    }
+
     function openReleaseFormModal(prefill, headingText) {
       const releaseFormModal = document.getElementById('releaseFormModal');
       if (!releaseFormModal) return;
@@ -168,6 +187,12 @@
         lookupRes.classList.add('hidden');
       }
       releaseFormModal.classList.add('open');
+      if (typeof host.openModalFocus === 'function') {
+        host.openModalFocus(releaseFormModal, {
+          initialFocusEl: document.getElementById('releaseLookupInput') || document.getElementById('rfArtist'),
+          onEscape: closeReleaseFormModal
+        });
+      }
     }
 
     function openReleaseFormForEdit(releaseId) {
@@ -211,7 +236,20 @@
         agentColBtn.classList.toggle('hidden', !(syncCtrl.getSyncSession() && syncCtrl.getSyncShareUrl()));
       }
       resetReplaceArm();
+      const rawActive = typeof document !== 'undefined' ? document.activeElement : null;
+      const toolsMenu = document.getElementById('headerToolsMenu');
+      const toolsBtn = document.getElementById('headerToolsBtn');
+      const triggerEl = (toolsMenu && toolsBtn && rawActive && typeof toolsMenu.contains === 'function' && toolsMenu.contains(rawActive))
+        ? toolsBtn
+        : rawActive;
       collectionBackupModal.classList.add('open');
+      if (typeof host.openModalFocus === 'function') {
+        host.openModalFocus(collectionBackupModal, {
+          initialFocusEl: collectionBackupTextarea,
+          triggerEl: triggerEl,
+          onEscape: closeCollectionBackupModal
+        });
+      }
     }
 
     function bindEvents() {
@@ -312,14 +350,10 @@
       const closeReleaseFormBtn = document.getElementById('closeReleaseFormBtn');
       const cancelReleaseFormBtn = document.getElementById('cancelReleaseFormBtn');
       if (closeReleaseFormBtn) {
-        closeReleaseFormBtn.addEventListener('click', function () {
-          if (releaseFormModal) releaseFormModal.classList.remove('open');
-        });
+        closeReleaseFormBtn.addEventListener('click', closeReleaseFormModal);
       }
       if (cancelReleaseFormBtn) {
-        cancelReleaseFormBtn.addEventListener('click', function () {
-          if (releaseFormModal) releaseFormModal.classList.remove('open');
-        });
+        cancelReleaseFormBtn.addEventListener('click', closeReleaseFormModal);
       }
 
       const rfTracksInput = document.getElementById('rfTracksInput');
@@ -548,7 +582,7 @@
           }
 
           await host.upsertLocalOwnedState(stored || record);
-          if (releaseFormModal) releaseFormModal.classList.remove('open');
+          closeReleaseFormModal();
           host.renderCategoryPills();
           host.renderAll();
           const modal = document.getElementById('lightboxModal');
@@ -567,10 +601,7 @@
 
       const closeCollectionBackupBtn = document.getElementById('closeCollectionBackupBtn');
       if (closeCollectionBackupBtn) {
-        closeCollectionBackupBtn.addEventListener('click', function () {
-          resetReplaceArm();
-          if (collectionBackupModal) collectionBackupModal.classList.remove('open');
-        });
+        closeCollectionBackupBtn.addEventListener('click', closeCollectionBackupModal);
       }
       if (collectionBackupTextarea) {
         collectionBackupTextarea.addEventListener('input', resetReplaceArm);
@@ -676,7 +707,7 @@
           await host.hydrateOwnedFromDb();
           syncCtrl.scheduleCollectionSync();
         }
-        if (collectionBackupModal) collectionBackupModal.classList.remove('open');
+        closeCollectionBackupModal();
         host.showToast(
           'Collection import (' + mode + '): +' + plan.addedCount + ' added, ' +
           plan.updatedCount + ' updated' + (plan.deletedCount > 0 ? ', ' + plan.deletedCount + ' removed' : '')
@@ -741,7 +772,7 @@
             await persistLastOwnedSheetUrl(rawUrl);
             await host.hydrateOwnedFromDb();
             syncCtrl.scheduleCollectionSync();
-            if (collectionBackupModal) collectionBackupModal.classList.remove('open');
+            closeCollectionBackupModal();
             host.showToast('Imported Owned Sheet: +' + plan.addedCount + ' added, ' + plan.updatedCount + ' merged');
           } catch (err) {
             host.showToast('Failed to import Owned Sheet: ' + (err && err.message ? err.message : String(err)));

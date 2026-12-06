@@ -878,11 +878,167 @@
     opts.renderLightboxTracksPanel(item, xref);
   }
 
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), ' +
+    'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function isElementVisibleForFocus(el) {
+    if (!el || el.disabled) return false;
+    let cur = el;
+    while (cur) {
+      if (cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('hidden')) {
+        return false;
+      }
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true') {
+        return false;
+      }
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && cur.nodeType === 1) {
+        const cs = window.getComputedStyle(cur);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+          return false;
+        }
+      }
+      cur = cur.parentElement || null;
+    }
+    return true;
+  }
+
+  function getFocusableElements(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    const list = container.querySelectorAll(FOCUSABLE_SELECTOR);
+    return [].slice.call(list).filter(isElementVisibleForFocus);
+  }
+
+  function createModalFocusManager() {
+    const stack = [];
+
+    function focusSafely(el) {
+      if (el && typeof el.focus === 'function') {
+        el.focus();
+      }
+    }
+
+    function openModal(modalEl, opts) {
+      if (!modalEl) return;
+      const options = opts || {};
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].modal === modalEl) stack.splice(i, 1);
+      }
+      const docActive = typeof document !== 'undefined' ? document.activeElement : null;
+      const entry = {
+        modal: modalEl,
+        triggerEl: options.triggerEl !== undefined ? options.triggerEl : docActive,
+        onEscape: typeof options.onEscape === 'function' ? options.onEscape : null,
+        ignoreEscapeInInputs: Boolean(options.ignoreEscapeInInputs)
+      };
+      stack.push(entry);
+
+      const initial = options.initialFocusEl;
+      if (initial && isElementVisibleForFocus(initial)) {
+        focusSafely(initial);
+        return;
+      }
+      const focusables = getFocusableElements(modalEl);
+      if (focusables.length > 0) {
+        focusSafely(focusables[0]);
+        return;
+      }
+      if (typeof modalEl.getAttribute === 'function' && typeof modalEl.setAttribute === 'function' && !modalEl.getAttribute('tabindex')) {
+        modalEl.setAttribute('tabindex', '-1');
+      }
+      focusSafely(modalEl);
+    }
+
+    function closeModal(modalEl, opts) {
+      if (!modalEl) return;
+      let removed = null;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].modal === modalEl) {
+          removed = stack.splice(i, 1)[0];
+          break;
+        }
+      }
+      const shouldRestore = !opts || opts.restoreFocus !== false;
+      if (shouldRestore && removed && removed.triggerEl && isElementVisibleForFocus(removed.triggerEl)) {
+        focusSafely(removed.triggerEl);
+      }
+    }
+
+    function getActiveEntry() {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const entry = stack[i];
+        if (entry.modal && entry.modal.classList && entry.modal.classList.contains('open')) {
+          return entry;
+        }
+      }
+      return null;
+    }
+
+    function handleKeydown(e) {
+      const top = getActiveEntry();
+      if (!top || !e) return false;
+      if (e.key === 'Escape') {
+        const tag = e.target && e.target.tagName;
+        if (top.ignoreEscapeInInputs && (tag === 'INPUT' || tag === 'TEXTAREA')) {
+          return false;
+        }
+        if (top.onEscape) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          top.onEscape();
+          return true;
+        }
+        return false;
+      }
+      if (e.key !== 'Tab') return false;
+
+      const focusables = getFocusableElements(top.modal);
+      if (focusables.length === 0) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        focusSafely(top.modal);
+        return true;
+      }
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      const idx = focusables.indexOf(active);
+      if (e.shiftKey) {
+        if (idx <= 0) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          focusSafely(focusables[focusables.length - 1]);
+          return true;
+        }
+      } else if (idx === -1 || idx === focusables.length - 1) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        focusSafely(focusables[0]);
+        return true;
+      }
+      return false;
+    }
+
+    return {
+      openModal: openModal,
+      closeModal: closeModal,
+      handleKeydown: handleKeydown,
+      getActiveModal: function () {
+        const top = getActiveEntry();
+        return top ? top.modal : null;
+      },
+      isAnyModalOpen: function () {
+        return getActiveEntry() !== null;
+      }
+    };
+  }
+
+  const sharedModalFocus = createModalFocusManager();
+
   const exported = {
     DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
     PAGE_SIZE_OPTIONS: PAGE_SIZE_OPTIONS,
     HUNT_SORT_OPTIONS: HUNT_SORT_OPTIONS,
     COLLECTION_SORT_OPTIONS: COLLECTION_SORT_OPTIONS,
+    FOCUSABLE_SELECTOR: FOCUSABLE_SELECTOR,
+    isElementVisibleForFocus: isElementVisibleForFocus,
+    getFocusableElements: getFocusableElements,
+    createModalFocusManager: createModalFocusManager,
+    sharedModalFocus: sharedModalFocus,
     normalizeSortMode: normalizeSortMode,
     parseSortablePrice: parseSortablePrice,
     sortItemsForMode: sortItemsForMode,

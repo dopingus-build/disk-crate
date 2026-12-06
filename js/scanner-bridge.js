@@ -562,6 +562,7 @@
         locationHref: loc.href,
         storage: mods.storage,
         db: mods.db,
+        modalFocus: host.modalFocus || null,
         showToast: host.showToast,
         getLocalCoverUrl: getLocalCoverUrl,
         resolveLocalCover: resolveCoverForScanner,

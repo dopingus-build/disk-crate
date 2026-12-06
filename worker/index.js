@@ -6,6 +6,7 @@
 'use strict';
 
 const {
+  SECURITY_HEADERS,
   isOriginAllowed,
   buildCorsHeaders,
   jsonResponse,
@@ -48,15 +49,19 @@ async function handleFetch(request, env) {
   const url = new URL(request.url);
   const method = String(request.method || 'GET').toUpperCase();
   const corsHeaders = buildCorsHeaders(request, env);
+  const privateCorsHeaders = Object.assign({ 'Cache-Control': 'no-store' }, corsHeaders);
   const origin = request.headers.get('Origin');
   const nowMs = Date.now();
 
   if (url.pathname === '/api/share' || url.pathname.startsWith('/api/share/')) {
-    const publicCorsHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Accept'
-    };
+    const publicCorsHeaders = Object.assign(
+      {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept'
+      },
+      SECURITY_HEADERS
+    );
     if (method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: publicCorsHeaders });
     }
@@ -80,7 +85,7 @@ async function handleFetch(request, env) {
     if (!isOriginAllowed(origin, env)) {
       return jsonResponse({ ok: false, error: 'Origin not allowed' }, 403);
     }
-    return new Response(null, { status: 204, headers: corsHeaders });
+    return new Response(null, { status: 204, headers: Object.assign({}, SECURITY_HEADERS, corsHeaders) });
   }
 
   if (url.pathname.startsWith('/api/') && !isOriginAllowed(origin, env)) {
@@ -103,29 +108,29 @@ async function handleFetch(request, env) {
   }
 
   if (url.pathname === '/api/state') {
-    if (method === 'GET') return handleGetState(request, env, corsHeaders, nowMs);
-    if (method === 'PUT') return handlePutState(request, env, corsHeaders, nowMs);
-    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+    if (method === 'GET') return handleGetState(request, env, privateCorsHeaders, nowMs);
+    if (method === 'PUT') return handlePutState(request, env, privateCorsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
   }
 
   if (url.pathname === '/api/collection') {
-    if (method === 'GET') return handleGetCollection(request, url, env, corsHeaders, nowMs);
-    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+    if (method === 'GET') return handleGetCollection(request, url, env, privateCorsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
   }
 
   if (url.pathname === '/api/collection/batch') {
-    if (method === 'POST') return handlePostCollectionBatch(request, env, corsHeaders, nowMs);
-    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+    if (method === 'POST') return handlePostCollectionBatch(request, env, privateCorsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
   }
 
   if (url.pathname === '/api/collection/sheet-sync' || url.pathname === '/api/collection/sheet-sync-v2') {
-    if (method === 'POST') return handlePostCollectionSheetSync(request, env, corsHeaders, nowMs);
-    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+    if (method === 'POST') return handlePostCollectionSheetSync(request, env, privateCorsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
   }
 
   if (url.pathname === '/api/hunt/sheet-append') {
-    if (method === 'POST') return handlePostHuntSheetAppend(request, env, corsHeaders, nowMs);
-    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
+    if (method === 'POST') return handlePostHuntSheetAppend(request, env, privateCorsHeaders, nowMs);
+    return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
   }
 
   return jsonResponse({ ok: false, error: 'Not found' }, 404, corsHeaders);

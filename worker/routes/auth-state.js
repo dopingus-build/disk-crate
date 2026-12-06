@@ -7,6 +7,7 @@ const {
   DEFAULT_APP_REDIRECT_URL,
   OAUTH_STATE_TTL_SECONDS,
   SESSION_TTL_SECONDS,
+  NO_STORE_HEADERS,
   textEncoder,
   getCrypto,
   getFetch,
@@ -63,14 +64,14 @@ async function handleStatus(env, corsHeaders, nowMs) {
 
 async function handleAuthLogin(url, env, nowMs) {
   if (!env || !env.GITHUB_CLIENT_ID || !env.JWT_SECRET) {
-    return jsonResponse({ ok: false, error: 'OAuth configuration is incomplete' }, 500);
+    return jsonResponse({ ok: false, error: 'OAuth configuration is incomplete' }, 500, NO_STORE_HEADERS);
   }
   const redirectParam = url.searchParams.get('redirect');
   let redirectUrl = null;
   if (redirectParam !== null && redirectParam !== '') {
     redirectUrl = validateRedirectUrl(redirectParam, env);
     if (!redirectUrl) {
-      return jsonResponse({ ok: false, error: 'Redirect origin not allowed' }, 400);
+      return jsonResponse({ ok: false, error: 'Redirect origin not allowed' }, 400, NO_STORE_HEADERS);
     }
   }
   const nonceBytes = getCrypto().getRandomValues(new Uint8Array(16));
@@ -92,25 +93,25 @@ async function handleAuthLogin(url, env, nowMs) {
 
   return new Response(null, {
     status: 302,
-    headers: { Location: authUrl.toString() }
+    headers: Object.assign({ Location: authUrl.toString() }, NO_STORE_HEADERS)
   });
 }
 
 async function handleAuthCallback(url, env, nowMs) {
   if (!env || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET || !env.JWT_SECRET) {
-    return jsonResponse({ ok: false, error: 'OAuth configuration is incomplete' }, 500);
+    return jsonResponse({ ok: false, error: 'OAuth configuration is incomplete' }, 500, NO_STORE_HEADERS);
   }
 
   const oauthErr = url.searchParams.get('error');
   const code = url.searchParams.get('code');
   const stateParam = url.searchParams.get('state');
   if (oauthErr || !code || !stateParam) {
-    return jsonResponse({ ok: false, error: oauthErr || 'Missing OAuth code or state' }, 400);
+    return jsonResponse({ ok: false, error: oauthErr || 'Missing OAuth code or state' }, 400, NO_STORE_HEADERS);
   }
 
   const stateClaims = await verifyToken(stateParam, env.JWT_SECRET, nowMs);
   if (!stateClaims || stateClaims.purpose !== 'oauth_state') {
-    return jsonResponse({ ok: false, error: 'Invalid or expired OAuth state' }, 400);
+    return jsonResponse({ ok: false, error: 'Invalid or expired OAuth state' }, 400, NO_STORE_HEADERS);
   }
 
   const fetchFn = getFetch();
@@ -129,13 +130,13 @@ async function handleAuthCallback(url, env, nowMs) {
     })
   });
   if (!tokenRes.ok) {
-    return jsonResponse({ ok: false, error: 'GitHub token exchange failed' }, 502);
+    return jsonResponse({ ok: false, error: 'GitHub token exchange failed' }, 502, NO_STORE_HEADERS);
   }
 
   const tokenData = await tokenRes.json();
   const ghAccessToken = tokenData && tokenData.access_token;
   if (!ghAccessToken) {
-    return jsonResponse({ ok: false, error: 'Missing GitHub access_token' }, 502);
+    return jsonResponse({ ok: false, error: 'Missing GitHub access_token' }, 502, NO_STORE_HEADERS);
   }
 
   const userApiUrl = (env && env.GITHUB_USER_API_URL) || 'https://api.github.com/user';
@@ -147,12 +148,12 @@ async function handleAuthCallback(url, env, nowMs) {
     }
   });
   if (!userRes.ok) {
-    return jsonResponse({ ok: false, error: 'Failed to load GitHub user profile' }, 502);
+    return jsonResponse({ ok: false, error: 'Failed to load GitHub user profile' }, 502, NO_STORE_HEADERS);
   }
 
   const ghUser = await userRes.json();
   if (!ghUser || !ghUser.id || !ghUser.login) {
-    return jsonResponse({ ok: false, error: 'Incomplete GitHub user profile' }, 502);
+    return jsonResponse({ ok: false, error: 'Incomplete GitHub user profile' }, 502, NO_STORE_HEADERS);
   }
 
   // Zero-scope design: ghAccessToken is intentionally never stored and is discarded here.
@@ -177,7 +178,7 @@ async function handleAuthCallback(url, env, nowMs) {
   }
   return new Response(null, {
     status: 302,
-    headers: { Location: redirectBase + '#auth_token=' + encodeURIComponent(sessionToken) }
+    headers: Object.assign({ Location: redirectBase + '#auth_token=' + encodeURIComponent(sessionToken) }, NO_STORE_HEADERS)
   });
 }
 

@@ -81,13 +81,15 @@ function readValidatorSource() {
   return fs.readFileSync(VALIDATE_PATH, 'utf8');
 }
 
-function createElementStub(id, initialClasses = [], onImgQuery) {
+function createElementStub(id, initialClasses = [], onImgQuery, onFocus) {
   const classes = new Set(initialClasses);
   const attrs = {};
   const listeners = {};
 
   return {
     id,
+    tagName: 'DIV',
+    parentElement: null,
     innerHTML: '',
     textContent: '',
     value: '',
@@ -144,7 +146,9 @@ function createElementStub(id, initialClasses = [], onImgQuery) {
       return [];
     },
     select() {},
-    focus() {},
+    focus() {
+      if (typeof onFocus === 'function') onFocus(this);
+    },
     click() {
       this.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
     },
@@ -160,16 +164,55 @@ function createElementStub(id, initialClasses = [], onImgQuery) {
   };
 }
 
-function buildDomElements(html, onImgQuery) {
+function buildDomElements(html, onImgQuery, onFocus) {
   const elements = new Map();
   const tagRegex = /<[^>]*\bid=["']([^"']+)["'][^>]*>/g;
   let match;
   while ((match = tagRegex.exec(html)) !== null) {
     const fullTag = match[0];
     const id = match[1];
+    const tagMatch = fullTag.match(/^<([a-zA-Z0-9]+)/);
     const classMatch = fullTag.match(/\bclass=["']([^"']+)["']/);
     const initialClasses = classMatch ? classMatch[1].split(/\s+/).filter(Boolean) : [];
-    elements.set(id, createElementStub(id, initialClasses, onImgQuery));
+    const stub = createElementStub(id, initialClasses, onImgQuery, onFocus);
+    if (tagMatch) stub.tagName = tagMatch[1].toUpperCase();
+    elements.set(id, stub);
+  }
+  const containerChildrenIds = {
+    headerToolsMenu: [
+      'openCatalogLoaderBtn', 'backupBtn', 'collectionBackupBtn', 'refreshAllBtn', 'copyAgentLinkBtn',
+      'themeBtnObiDark', 'themeBtnWashiLight', 'themeBtnCrateSepia', 'themeBtnShibuyaNight', 'themeBtnSystem'
+    ],
+    lightboxModal: [
+      'closeLightboxBtn', 'lbPrevBtn', 'lbNextBtn', 'lbCatalogBtn', 'lbAcquireBtn',
+      'lbGraduateBtn', 'lbEditReleaseBtn', 'lbDeleteReleaseBtn', 'lbRefreshCoverBtn',
+      'lbToggleCustomBtn', 'lbGoogleSearchLink', 'customCoverLabel', 'customCoverInput', 'saveCustomCoverBtn'
+    ],
+    backupModal: ['closeBackupBtn', 'backupTextarea', 'copyBackupBtn', 'importBackupBtn'],
+    releaseFormModal: [
+      'closeReleaseFormBtn', 'releaseLookupInput', 'releaseLookupBtn',
+      'rfArtist', 'rfTitle', 'rfCatNo', 'cancelReleaseFormBtn', 'saveReleaseFormBtn'
+    ],
+    collectionBackupModal: [
+      'closeCollectionBackupBtn', 'collectionBackupTextarea',
+      'copyCollectionBackupBtn', 'importCollectionMergeBtn', 'importCollectionReplaceBtn'
+    ]
+  };
+  for (const [containerId, childIds] of Object.entries(containerChildrenIds)) {
+    const containerEl = elements.get(containerId);
+    if (!containerEl) continue;
+    const childList = childIds.map((cid) => elements.get(cid)).filter(Boolean);
+    if (containerId === 'headerToolsMenu') {
+      childList.forEach((c) => { c.parentElement = containerEl; });
+      containerEl.contains = (node) => Boolean(node && childList.includes(node));
+    }
+    const baseQueryAll = containerEl.querySelectorAll.bind(containerEl);
+    containerEl.querySelectorAll = (selector) => {
+      if (typeof selector === 'string' && (selector.includes('menuitem') || selector.includes('a[href]'))) {
+        return childList;
+      }
+      return baseQueryAll(selector);
+    };
   }
   return elements;
 }
@@ -250,7 +293,10 @@ async function bootApp({
     return imgs;
   }
 
-  const elements = buildDomElements(html, extractFallbackImgs);
+  const winListeners = {};
+  const elements = buildDomElements(html, extractFallbackImgs, (el) => {
+    documentStub.activeElement = el;
+  });
   const docListeners = {};
   const localStorage = createStorage();
   if (initialStorage && typeof initialStorage === 'object') {
@@ -288,16 +334,18 @@ async function bootApp({
       if (!elements.has(id)) {
         const classMatch = fullTag.match(/\bclass=["']([^"']+)["']/);
         const initialClasses = classMatch ? classMatch[1].split(/\s+/).filter(Boolean) : [];
-        elements.set(id, createElementStub(id, initialClasses, extractFallbackImgs));
+        elements.set(id, createElementStub(id, initialClasses, extractFallbackImgs, (el) => {
+          documentStub.activeElement = el;
+        }));
       }
     }
   }
 
-  const winListeners = {};
   const documentStub = {
     title: '',
     readyState: 'complete',
     visibilityState: 'visible',
+    activeElement: null,
     documentElement: createElementStub('html', [], extractFallbackImgs),
     head: {
       appendChild(el) {
@@ -555,8 +603,18 @@ async function bootApp({
     async pressKey(id, key) {
       const el = elements.get(id);
       assert.ok(el, `Element #${id} must exist`);
-      el.dispatchEvent({ type: 'keydown', key, preventDefault() {} });
+      const ev = {
+        type: 'keydown',
+        key,
+        target: el,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        }
+      };
+      el.dispatchEvent(ev);
       await flush();
+      return ev;
     },
     async clickLookupCandidate(idx) {
       const resBox = elements.get('releaseLookupResults');
@@ -599,15 +657,28 @@ async function bootApp({
       assert.ok(stub && typeof stub.onerror === 'function', `Expected img[data-fallback-id="${albumId}"] with onerror`);
       stub.onerror();
     },
-    async triggerKeydown(key, targetTagName = '') {
+    async triggerKeydown(key, targetOrOpts = '') {
+      const opts = typeof targetOrOpts === 'string' ? { targetTagName: targetOrOpts } : (targetOrOpts || {});
+      const target = opts.target !== undefined
+        ? opts.target
+        : (opts.targetTagName ? { tagName: opts.targetTagName } : null);
       const ev = {
         key,
-        target: targetTagName ? { tagName: targetTagName } : null
+        target,
+        shiftKey: Boolean(opts.shiftKey),
+        ctrlKey: Boolean(opts.ctrlKey),
+        metaKey: Boolean(opts.metaKey),
+        altKey: Boolean(opts.altKey),
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        }
       };
       for (const fn of docListeners.keydown || []) {
         fn(ev);
       }
       await flush();
+      return ev;
     },
     async swipeLightbox(dx, { targetId = 'lbCoverFrame', dy = 0 } = {}) {
       const el = elements.get(targetId);

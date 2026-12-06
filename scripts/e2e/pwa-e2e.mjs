@@ -47,11 +47,11 @@ export async function runPwaE2e(env) {
     }, { timeout: 15000 });
 
     const swCacheState = await page.evaluate(async () => {
-      const hasShell = await caches.has('disk-crate-app-shell-v2');
+      const hasShell = await caches.has('disk-crate-app-shell-v3');
       const hasScanner = await caches.has('disk-crate-scanner-assets-v1');
       let cachedCount = 0;
       if (hasShell) {
-        const bucket = await caches.open('disk-crate-app-shell-v2');
+        const bucket = await caches.open('disk-crate-app-shell-v3');
         cachedCount = (await bucket.keys()).length;
       }
       return { hasShell, hasScanner, cachedCount };
@@ -191,6 +191,8 @@ export async function runPwaE2e(env) {
     assert.ok(Math.abs(lensBoxes.input.y - lensBoxes.resolve.y) < 12, 'Expected Lens input and Resolve button on the same row');
     await assertNoHorizontalOverflow(page, 'Mobile 375px Share Target Cover/Lens review');
 
+    const cspViolations = await page.evaluate(() => window.__cspViolations || []);
+    assert.deepEqual(cspViolations, [], `Expected 0 CSP violations in PWA E2E: ${JSON.stringify(cspViolations)}`);
     assert.equal(pageErrors.length, 0, `Unexpected PWA E2E page errors: ${pageErrors.join('; ')}`);
   } finally {
     await ctx.setOffline(false).catch(() => {});

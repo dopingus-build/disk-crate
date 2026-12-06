@@ -26,20 +26,21 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     }
 
     const orderedScripts = [
-      '<script src="./js/validate.js"></script>',
-      '<script src="./js/storage.js"></script>',
-      '<script src="./js/db.js"></script>',
-      '<script src="./js/cover-resolver.js"></script>',
-      '<script src="./js/track-resolver.js"></script>',
-      '<script src="./js/config.js"></script>',
-      '<script src="./js/sync.js"></script>',
-      '<script src="./js/sheet-adapter.js"></script>',
-      '<script src="./js/collection.js"></script>',
-      '<script src="./js/app-render.js"></script>',
-      '<script src="./js/app-sync.js"></script>',
-      '<script src="./js/app-media.js"></script>',
-      '<script src="./js/app-collection-modals.js"></script>',
-      '<script src="./js/app.js"></script>'
+      '<script src="./js/theme-init.js"></script>',
+      '<script src="./js/validate.js" defer></script>',
+      '<script src="./js/storage.js" defer></script>',
+      '<script src="./js/db.js" defer></script>',
+      '<script src="./js/cover-resolver.js" defer></script>',
+      '<script src="./js/track-resolver.js" defer></script>',
+      '<script src="./js/config.js" defer></script>',
+      '<script src="./js/sync.js" defer></script>',
+      '<script src="./js/sheet-adapter.js" defer></script>',
+      '<script src="./js/collection.js" defer></script>',
+      '<script src="./js/app-render.js" defer></script>',
+      '<script src="./js/app-sync.js" defer></script>',
+      '<script src="./js/app-media.js" defer></script>',
+      '<script src="./js/app-collection-modals.js" defer></script>',
+      '<script src="./js/app.js" defer></script>'
     ];
     let lastIdx = -1;
     for (const tag of orderedScripts) {
@@ -57,6 +58,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(configText.includes(WORKER_URL), `Expected live js/config.js to reference ${WORKER_URL}`);
 
     for (const assetPath of [
+      'js/theme-init.js',
       'js/sync.js',
       'js/sheet-adapter.js',
       'js/collection.js',

@@ -203,6 +203,9 @@ async function startIntegrationServers(envOverrides = {}) {
         : `${workerBaseUrl}/auth/login`;
       const loginRes = await fetch(loginPath, { redirect: 'manual' });
       assert.equal(loginRes.status, 302);
+      assert.equal(loginRes.headers.get('cache-control'), 'no-store');
+      assert.equal(loginRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(loginRes.headers.get('referrer-policy'), 'no-referrer');
       const ghAuthorizeUrl = new URL(loginRes.headers.get('location'));
       assert.equal(ghAuthorizeUrl.searchParams.get('scope'), null);
       const state = ghAuthorizeUrl.searchParams.get('state');
@@ -212,6 +215,9 @@ async function startIntegrationServers(envOverrides = {}) {
         { redirect: 'manual' }
       );
       assert.equal(callbackRes.status, 302);
+      assert.equal(callbackRes.headers.get('cache-control'), 'no-store');
+      assert.equal(callbackRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(callbackRes.headers.get('referrer-policy'), 'no-referrer');
       const appRedirect = callbackRes.headers.get('location');
       const expectedPrefix = redirectParam ? redirectParam.split('#')[0] : APP_REDIRECT_URL;
       assert.ok(appRedirect.startsWith(`${expectedPrefix}#auth_token=`));
@@ -507,12 +513,18 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     });
     assert.equal(putRes.status, 200);
     assert.equal(putRes.headers.get('access-control-allow-origin'), customOrigin);
+    assert.equal(putRes.headers.get('cache-control'), 'no-store');
+    assert.equal(putRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(putRes.headers.get('referrer-policy'), 'no-referrer');
 
     const getRes = await fetch(`${env.workerBaseUrl}/api/state`, {
       headers: { Origin: customOrigin, Authorization: `Bearer ${loginResult.token}` }
     });
     assert.equal(getRes.status, 200);
     assert.equal(getRes.headers.get('access-control-allow-origin'), customOrigin);
+    assert.equal(getRes.headers.get('cache-control'), 'no-store');
+    assert.equal(getRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(getRes.headers.get('referrer-policy'), 'no-referrer');
     assert.equal((await getRes.json()).user.login, 'alice');
   });
 
@@ -593,6 +605,8 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     assert.equal(aliceShareJsonRes.status, 200);
     assert.equal(aliceShareJsonRes.headers.get('access-control-allow-origin'), '*');
     assert.equal(aliceShareJsonRes.headers.get('cache-control'), 'no-store');
+    assert.equal(aliceShareJsonRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(aliceShareJsonRes.headers.get('referrer-policy'), 'no-referrer');
     const aliceShareJson = await aliceShareJsonRes.json();
     assert.deepEqual(aliceShareJson.user, { login: 'alice' });
     assert.deepEqual(aliceShareJson.catalogs.cd_hunt_osaka_cd_cover_a1b2c3d4.checklist, { 'cd-01': true, 'cd-02': false });
@@ -606,6 +620,9 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     const mdRes = await fetch(`${putAlice.shareUrl}?format=markdown`);
     assert.equal(mdRes.status, 200);
     assert.ok(mdRes.headers.get('content-type').includes('text/markdown'));
+    assert.equal(mdRes.headers.get('cache-control'), 'no-store');
+    assert.equal(mdRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(mdRes.headers.get('referrer-policy'), 'no-referrer');
     const mdText = await mdRes.text();
     assert.ok(mdText.includes('# Disk Crate Live Status (@alice)'));
     assert.ok(mdText.includes('`cd-01`'));
@@ -966,6 +983,9 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
       })
     });
     assert.equal(batch1Res.status, 200);
+    assert.equal(batch1Res.headers.get('cache-control'), 'no-store');
+    assert.equal(batch1Res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(batch1Res.headers.get('referrer-policy'), 'no-referrer');
     const batch1Json = await batch1Res.json();
     assert.equal(batch1Json.latestSeq, 3);
     assert.deepEqual(batch1Json.accepted.map((a) => a.syncSeq), [1, 2, 3]);

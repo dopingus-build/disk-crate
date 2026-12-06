@@ -151,4 +151,49 @@ describe('Architecture & Hygiene Contracts', () => {
     assert.ok(workerEsm && workerEsm.default, 'Expected default export from worker/index.mjs');
     assert.equal(typeof workerEsm.default.fetch, 'function');
   });
+
+  it('enforces strict CSP, deferred startup scripts, ARIA landmarks, and clean CI workflows', () => {
+    const html = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
+
+    // Zero inline <script> blocks in index.html
+    const scriptTags = html.match(/<script\b[^>]*>/gi) || [];
+    assert.equal(scriptTags.length, 15, 'Expected 1 sync theme-init script + 14 deferred core scripts');
+    for (const tag of scriptTags) {
+      assert.match(tag, /\bsrc\s*=/i, `Inline script prohibited in index.html: ${tag}`);
+      if (tag.includes('./js/theme-init.js')) {
+        assert.equal(/\bdefer\b/i.test(tag), false, 'js/theme-init.js must execute synchronously before paint');
+      } else {
+        assert.match(tag, /\bdefer\b/i, `Core startup script should use defer: ${tag}`);
+      }
+    }
+
+    // Strict CSP meta tag without 'unsafe-inline' in script-src
+    const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
+    assert.ok(cspMatch, 'Expected <meta http-equiv="Content-Security-Policy"> in index.html');
+    const scriptSrcMatch = cspMatch[1].match(/script-src\s+([^;]+)/i);
+    assert.ok(scriptSrcMatch, 'Expected script-src directive in CSP');
+    assert.equal(scriptSrcMatch[1].includes("'unsafe-inline'"), false, 'CSP script-src must forbid unsafe-inline');
+
+    // Required ARIA live regions, labels, and dialog titles
+    assert.match(html, /<div\s+id=["']errorBanner["'][^>]*role=["']alert["']/i);
+    assert.match(html, /<div\s+id=["']toast["'][^>]*role=["']status["'][^>]*aria-live=["']polite["']/i);
+    for (const modalId of ['lightboxModal', 'backupModal', 'releaseFormModal', 'collectionBackupModal']) {
+      assert.match(
+        html,
+        new RegExp(`id=["']${modalId}["'][^>]*aria-labelledby=["'][^"']+["']`, 'i'),
+        `Expected aria-labelledby on #${modalId}`
+      );
+    }
+
+    // CI workflow hygiene: de-noised workflow_run trigger & Wrangler dry-run workflow
+    const smokeYml = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'smoke-live.yml'), 'utf8');
+    assert.equal(/\bdeployment_status\b/.test(smokeYml), false, 'smoke-live.yml must not use noisy deployment_status');
+    assert.ok(smokeYml.includes('workflow_run:'), 'smoke-live.yml should trigger via workflow_run');
+    assert.ok(smokeYml.includes('Deploy GitHub Pages'));
+
+    const workerCiPath = path.join(ROOT_DIR, '.github', 'workflows', 'worker-ci.yml');
+    assert.equal(fs.existsSync(workerCiPath), true, 'Expected .github/workflows/worker-ci.yml to exist');
+    const workerCiYml = fs.readFileSync(workerCiPath, 'utf8');
+    assert.ok(workerCiYml.includes('wrangler deploy --dry-run'));
+  });
 });

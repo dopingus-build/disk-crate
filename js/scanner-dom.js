@@ -18,7 +18,7 @@
       '<div class="scanner-dialog">' +
         '<div class="scanner-header">' +
           '<div class="scanner-title-group">' +
-            '<h2 class="scanner-title">Disk Crate</h2>' +
+            '<h2 id="scannerModalHeading" class="scanner-title">Disk Crate</h2>' +
             '<span id="scannerLivePill" class="scanner-live-pill idle">Idle</span>' +
           '</div>' +
           '<div class="scanner-btn-group">' +

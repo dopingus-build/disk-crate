@@ -105,6 +105,17 @@ export async function attachExternalRoutes(context, appOrigin, workerBaseUrl, op
   const sampleSheetCsv = fs.readFileSync(path.join(ROOT_DIR, 'docs', 'sample-catalog-sheet.csv'), 'utf8');
   const dupSheetCsv = opts.dupSheetCsv || '';
 
+  await context.addInitScript(() => {
+    window.__cspViolations = window.__cspViolations || [];
+    window.addEventListener('securitypolicyviolation', (ev) => {
+      window.__cspViolations.push({
+        directive: ev.violatedDirective,
+        effectiveDirective: ev.effectiveDirective,
+        blockedURI: ev.blockedURI
+      });
+    });
+  });
+
   await context.route(
     (url) => url.origin + url.pathname === `${workerBaseUrl}/auth/login`,
     async (route) => {

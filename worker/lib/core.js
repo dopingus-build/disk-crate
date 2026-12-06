@@ -22,6 +22,11 @@ const VALID_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 const VALID_TRACK_SOURCES = new Set(['catalog', 'manual', 'musicbrainz', 'itunes']);
 const VALID_MEDIA_TYPES = new Set(['CD', 'BD', 'DVD', 'Digital']);
 const PROHIBITED_DOMAINS = ['vgmdb.net', 'wikia.nocookie.net', 'fandom.com', 'cdjapan.co.jp'];
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer'
+};
+const NO_STORE_HEADERS = Object.assign({ 'Cache-Control': 'no-store' }, SECURITY_HEADERS);
 const MAX_COLLECTION_BATCH_ITEMS = 100;
 const MAX_HUNT_ADDITIONS = 200;
 const DEFAULT_OWNED_SHEET_TAB_TITLE = 'Owned Collection';
@@ -260,7 +265,11 @@ function buildCorsHeaders(request, env) {
 }
 
 function jsonResponse(body, status, extraHeaders) {
-  const headers = Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, extraHeaders || {});
+  const headers = Object.assign(
+    { 'Content-Type': 'application/json; charset=utf-8' },
+    SECURITY_HEADERS,
+    extraHeaders || {}
+  );
   return new Response(JSON.stringify(body), { status: status, headers: headers });
 }
 
@@ -363,6 +372,8 @@ module.exports = {
   VALID_TRACK_SOURCES: VALID_TRACK_SOURCES,
   VALID_MEDIA_TYPES: VALID_MEDIA_TYPES,
   PROHIBITED_DOMAINS: PROHIBITED_DOMAINS,
+  SECURITY_HEADERS: SECURITY_HEADERS,
+  NO_STORE_HEADERS: NO_STORE_HEADERS,
   MAX_COLLECTION_BATCH_ITEMS: MAX_COLLECTION_BATCH_ITEMS,
   MAX_HUNT_ADDITIONS: MAX_HUNT_ADDITIONS,
   DEFAULT_OWNED_SHEET_TAB_TITLE: DEFAULT_OWNED_SHEET_TAB_TITLE,

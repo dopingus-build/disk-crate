@@ -26,6 +26,8 @@
     throw new Error('Required DiskCrate modules (storage, coverResolver, appRender, appSync, appMedia, appCollectionModals) are not loaded.');
   }
 
+  const modalFocus = appRender.sharedModalFocus || appRender.createModalFocusManager();
+
   const METADATA_RAW_BASE_URL = 'https://raw.githubusercontent.com/dopingus-build/cd-metadata/main/';
   const METADATA_INDEX_URL = METADATA_RAW_BASE_URL + 'index.json';
 
@@ -537,7 +539,10 @@
     state.lightboxIndex = 0;
 
     const modal = document.getElementById('lightboxModal');
-    if (modal) modal.classList.remove('open');
+    if (modal) {
+      modal.classList.remove('open');
+      modalFocus.closeModal(modal, { restoreFocus: false });
+    }
 
     if (!options.skipQuerySync) {
       syncModeQueryParam(appMode);
@@ -1447,6 +1452,8 @@
       };
     },
     normalizeCatalogUrl: normalizeCatalogUrl,
+    openModalFocus: modalFocus.openModal,
+    closeModalFocus: modalFocus.closeModal,
     getAlbums: function () { return ALBUMS; },
     getState: function () { return state; },
     isCollectionMode: isCollectionMode,
@@ -1649,10 +1656,21 @@
       ? (nextIdx > prevIdx ? 'next' : 'prev')
       : 'flip';
     renderLightbox(direction);
+    if (!isAlreadyOpen) {
+      modalFocus.openModal(modal, {
+        initialFocusEl: document.getElementById('closeLightboxBtn'),
+        onEscape: closeLightbox,
+        ignoreEscapeInInputs: true
+      });
+    }
   }
 
   function closeLightbox() {
-    document.getElementById('lightboxModal').classList.remove('open');
+    const modal = document.getElementById('lightboxModal');
+    if (modal) {
+      modal.classList.remove('open');
+      modalFocus.closeModal(modal);
+    }
   }
 
   function stepLightbox(delta) {
@@ -1933,10 +1951,30 @@
       headerToolsMenu.classList.toggle('hidden', !open);
       headerToolsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
+    function getVisibleHeaderMenuItems() {
+      if (!headerToolsMenu || typeof headerToolsMenu.querySelectorAll !== 'function') return [];
+      const raw = headerToolsMenu.querySelectorAll('[role="menuitem"], [role="menuitemradio"]');
+      return [].slice.call(raw).filter(appRender.isElementVisibleForFocus);
+    }
     if (headerToolsBtn && headerToolsMenu) {
       headerToolsBtn.addEventListener('click', function (e) {
         e.stopPropagation();
         setHeaderToolsOpen(headerToolsMenu.classList.contains('hidden'));
+      });
+      headerToolsBtn.addEventListener('keydown', function (e) {
+        if (!e || !headerToolsMenu.classList.contains('hidden')) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          setHeaderToolsOpen(true);
+          const items = getVisibleHeaderMenuItems();
+          if (items.length === 0) {
+            setHeaderToolsOpen(false);
+            return;
+          }
+          const targetItem = e.key === 'ArrowDown' ? items[0] : items[items.length - 1];
+          if (targetItem && typeof targetItem.focus === 'function') targetItem.focus();
+        }
       });
       headerToolsMenu.addEventListener('click', function () {
         setHeaderToolsOpen(false);
@@ -2159,18 +2197,30 @@
     const backupModal = document.getElementById('backupModal');
     const backupTextarea = document.getElementById('backupTextarea');
 
+    function closeBackupModal() {
+      backupModal.classList.remove('open');
+      modalFocus.closeModal(backupModal);
+    }
+
     document.getElementById('backupBtn').addEventListener('click', function () {
+      const rawActive = typeof document !== 'undefined' ? document.activeElement : null;
+      const triggerEl = (headerToolsMenu && headerToolsBtn && rawActive && typeof headerToolsMenu.contains === 'function' && headerToolsMenu.contains(rawActive))
+        ? headerToolsBtn
+        : rawActive;
       backupTextarea.value = JSON.stringify({
         checklist: state.acquiredMap,
         covers: state.coverCache,
         viewMode: state.viewMode
       }, null, 2);
       backupModal.classList.add('open');
+      modalFocus.openModal(backupModal, {
+        initialFocusEl: backupTextarea,
+        triggerEl: triggerEl,
+        onEscape: closeBackupModal
+      });
     });
 
-    document.getElementById('closeBackupBtn').addEventListener('click', function () {
-      backupModal.classList.remove('open');
-    });
+    document.getElementById('closeBackupBtn').addEventListener('click', closeBackupModal);
 
     document.getElementById('copyBackupBtn').addEventListener('click', function () {
       copyText(backupTextarea.value);
@@ -2193,7 +2243,7 @@
           document.getElementById('viewModeLabel').textContent = state.viewMode === 'single' ? 'Grid View' : '1-Col View';
         }
         renderAll();
-        backupModal.classList.remove('open');
+        closeBackupModal();
         scheduleCloudPush();
         showToast('Backup restored successfully');
       } catch (err) {
@@ -2202,15 +2252,55 @@
     });
 
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && headerToolsBtn && headerToolsMenu && !headerToolsMenu.classList.contains('hidden')) {
-        setHeaderToolsOpen(false);
+      if (headerToolsBtn && headerToolsMenu && !headerToolsMenu.classList.contains('hidden')) {
+        if (e.key === 'Escape') {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          setHeaderToolsOpen(false);
+          if (typeof headerToolsBtn.focus === 'function') headerToolsBtn.focus();
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+          const items = getVisibleHeaderMenuItems();
+          if (items.length > 0) {
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            const idx = items.indexOf(document.activeElement);
+            let nextIdx;
+            if (e.key === 'ArrowDown' || e.key === 'Home') {
+              nextIdx = e.key === 'Home' || idx < 0 ? 0 : (idx + 1) % items.length;
+            } else {
+              nextIdx = e.key === 'End' || idx <= 0 ? items.length - 1 : idx - 1;
+            }
+            if (items[nextIdx] && typeof items[nextIdx].focus === 'function') {
+              items[nextIdx].focus();
+            }
+          }
+          return;
+        }
+        if (e.key === 'Tab') {
+          setHeaderToolsOpen(false);
+        }
+      }
+
+      if (modalFocus.handleKeydown(e)) return;
+
+      if (document.getElementById('lightboxModal').classList.contains('open')) {
+        if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+        if (e.key === 'Escape') closeLightbox();
+        if (e.key === 'ArrowLeft') stepLightbox(-1);
+        if (e.key === 'ArrowRight') stepLightbox(1);
         return;
       }
-      if (!document.getElementById('lightboxModal').classList.contains('open')) return;
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-      if (e.key === 'Escape') closeLightbox();
-      if (e.key === 'ArrowLeft') stepLightbox(-1);
-      if (e.key === 'ArrowRight') stepLightbox(1);
+
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !modalFocus.isAnyModalOpen()) {
+        const keyTarget = e.target || (typeof document !== 'undefined' ? document.activeElement : null);
+        const tag = keyTarget && keyTarget.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (keyTarget && keyTarget.isContentEditable)) {
+          return;
+        }
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof searchInput.focus === 'function') searchInput.focus();
+        if (typeof searchInput.select === 'function') searchInput.select();
+      }
     });
 
     let touchStartX = 0;
@@ -2469,6 +2559,7 @@
           };
         },
         getSelectedCacheVariantUrl: getSelectedCacheVariantUrl,
+        modalFocus: modalFocus,
         showToast: showToast,
         openReleaseFormModal: openReleaseFormModal,
         jumpToItem: function (targetMode, targetId) {
@@ -2498,12 +2589,15 @@
     let scannerBridge = null;
 
     async function openScannerModal(extraOpts) {
+      const triggerEl = typeof document !== 'undefined' ? document.activeElement : null;
       try {
         const runtime = await loadScannerRuntime();
         if (!scannerBridge) {
           scannerBridge = runtime.scannerBridge.createScannerBridge(createScannerBridgeHost());
         }
-        await runtime.scannerUI.open(scannerBridge.buildOpenOptions(runtime, extraOpts));
+        await runtime.scannerUI.open(
+          scannerBridge.buildOpenOptions(runtime, Object.assign({ triggerEl: triggerEl }, extraOpts || {}))
+        );
       } catch (err) {
         showToast('Unable to open scanner: ' + (err && err.message ? err.message : 'Load error'));
       }
