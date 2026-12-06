@@ -59,6 +59,10 @@ describe('HTML entrypoint generalization & script wiring', () => {
       '<script src="./js/sync.js"></script>',
       '<script src="./js/sheet-adapter.js"></script>',
       '<script src="./js/collection.js"></script>',
+      '<script src="./js/app-render.js"></script>',
+      '<script src="./js/app-sync.js"></script>',
+      '<script src="./js/app-media.js"></script>',
+      '<script src="./js/app-collection-modals.js"></script>',
       '<script src="./js/app.js"></script>'
     ];
 
@@ -104,7 +108,12 @@ describe('Browser and Node dual export for js/validate.js', () => {
       'trackResolver',
       'config',
       'sync',
-      'sheetAdapter'
+      'sheetAdapter',
+      'collection',
+      'appRender',
+      'appSync',
+      'appMedia',
+      'appCollectionModals'
     ]) {
       assert.ok(app.window.DiskCrate[key], `Expected window.DiskCrate.${key} to be defined`);
       assert.equal(app.window.CDHunt[key], app.window.DiskCrate[key]);

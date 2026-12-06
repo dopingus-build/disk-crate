@@ -53,7 +53,22 @@ const CONFIG_PATH = path.join(ROOT_DIR, 'js', 'config.js');
 const SYNC_PATH = path.join(ROOT_DIR, 'js', 'sync.js');
 const SHEET_ADAPTER_PATH = path.join(ROOT_DIR, 'js', 'sheet-adapter.js');
 const COLLECTION_PATH = path.join(ROOT_DIR, 'js', 'collection.js');
+const APP_RENDER_PATH = path.join(ROOT_DIR, 'js', 'app-render.js');
+const APP_SYNC_PATH = path.join(ROOT_DIR, 'js', 'app-sync.js');
+const APP_MEDIA_PATH = path.join(ROOT_DIR, 'js', 'app-media.js');
+const APP_COLLECTION_MODALS_PATH = path.join(ROOT_DIR, 'js', 'app-collection-modals.js');
 const APP_PATH = path.join(ROOT_DIR, 'js', 'app.js');
+
+function runAppInContext(context, opts) {
+  const ctx = vm.isContext(context) ? context : vm.createContext(context);
+  const paths = opts && opts.skipCoreSubmodules
+    ? [APP_PATH]
+    : [APP_RENDER_PATH, APP_SYNC_PATH, APP_MEDIA_PATH, APP_COLLECTION_MODALS_PATH, APP_PATH];
+  for (const filePath of paths) {
+    vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: filePath });
+  }
+  return ctx;
+}
 
 const { deriveStoragePrefix } = require('../../js/storage.js');
 
@@ -505,7 +520,7 @@ async function bootApp({
   vm.runInContext(syncSource, context, { filename: SYNC_PATH });
   vm.runInContext(sheetAdapterSource, context, { filename: SHEET_ADAPTER_PATH });
   vm.runInContext(collectionSource, context, { filename: COLLECTION_PATH });
-  vm.runInContext(appScript, context, { filename: APP_PATH });
+  runAppInContext(context);
 
   async function flush() {
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -841,8 +856,9 @@ module.exports = {
   ROOT_DIR, HTML_PATH, LEGACY_HTML_PATH, CSS_PATH,
   EXTERNAL_METADATA_PATH, EXTERNAL_INDEX_PATH, SAMPLE_CATALOG_PATH,
   VALIDATE_PATH, STORAGE_PATH, DB_PATH, COVER_RESOLVER_PATH, TRACK_RESOLVER_PATH,
-  CONFIG_PATH, SYNC_PATH, SHEET_ADAPTER_PATH, COLLECTION_PATH, APP_PATH,
+  CONFIG_PATH, SYNC_PATH, SHEET_ADAPTER_PATH, COLLECTION_PATH,
+  APP_RENDER_PATH, APP_SYNC_PATH, APP_MEDIA_PATH, APP_COLLECTION_MODALS_PATH, APP_PATH,
   deriveStoragePrefix, getPresetTestFixtures, readAppHtml, readValidatorSource,
-  createElementStub, buildDomElements, createStorage, bootApp,
+  createElementStub, buildDomElements, createStorage, bootApp, runAppInContext,
   makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock, makeLocalIdb
 };

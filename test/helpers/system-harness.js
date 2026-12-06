@@ -19,6 +19,10 @@ const CONFIG_PATH = path.join(ROOT_DIR, 'js', 'config.js');
 const SYNC_PATH = path.join(ROOT_DIR, 'js', 'sync.js');
 const SHEET_ADAPTER_PATH = path.join(ROOT_DIR, 'js', 'sheet-adapter.js');
 const COLLECTION_PATH = path.join(ROOT_DIR, 'js', 'collection.js');
+const APP_RENDER_PATH = path.join(ROOT_DIR, 'js', 'app-render.js');
+const APP_SYNC_PATH = path.join(ROOT_DIR, 'js', 'app-sync.js');
+const APP_MEDIA_PATH = path.join(ROOT_DIR, 'js', 'app-media.js');
+const APP_COLLECTION_MODALS_PATH = path.join(ROOT_DIR, 'js', 'app-collection-modals.js');
 const APP_PATH = path.join(ROOT_DIR, 'js', 'app.js');
 const SCHEMA_PATH = path.join(ROOT_DIR, 'worker', 'schema.sql');
 const SAMPLE_CATALOG_PATH = path.join(ROOT_DIR, 'docs', 'sample-catalog.json');
@@ -597,7 +601,16 @@ async function bootSystemClient(sys, {
   ns.config.syncApiUrl = sys.workerBaseUrl;
   ns.config.syncDebounceMs = syncDebounceMs;
   ns.config.mbTrackMinIntervalMs = 0;
-  for (const filePath of [SYNC_PATH, SHEET_ADAPTER_PATH, COLLECTION_PATH, APP_PATH]) {
+  for (const filePath of [
+    SYNC_PATH,
+    SHEET_ADAPTER_PATH,
+    COLLECTION_PATH,
+    APP_RENDER_PATH,
+    APP_SYNC_PATH,
+    APP_MEDIA_PATH,
+    APP_COLLECTION_MODALS_PATH,
+    APP_PATH
+  ]) {
     vm.runInContext(fs.readFileSync(filePath, 'utf8'), context, { filename: filePath });
   }
 
@@ -705,7 +718,9 @@ function makeDeviceIdb(backing) {
 module.exports = {
   ROOT_DIR, HTML_PATH, VALIDATE_PATH, STORAGE_PATH, DB_PATH,
   COVER_RESOLVER_PATH, TRACK_RESOLVER_PATH, CONFIG_PATH, SYNC_PATH,
-  SHEET_ADAPTER_PATH, COLLECTION_PATH, APP_PATH, SCHEMA_PATH, SAMPLE_CATALOG_PATH,
+  SHEET_ADAPTER_PATH, COLLECTION_PATH,
+  APP_RENDER_PATH, APP_SYNC_PATH, APP_MEDIA_PATH, APP_COLLECTION_MODALS_PATH, APP_PATH,
+  SCHEMA_PATH, SAMPLE_CATALOG_PATH,
   deriveStoragePrefix, createSqliteD1Database, listenServer, closeServer,
   startFullSystem, createDomHarness, createStorageInstance, bootSystemClient, makeDeviceIdb
 };

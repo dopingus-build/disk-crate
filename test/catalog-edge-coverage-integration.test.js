@@ -10,7 +10,7 @@ const {
   ROOT_DIR, HTML_PATH, LEGACY_HTML_PATH, CSS_PATH,
   SAMPLE_CATALOG_PATH, APP_PATH, deriveStoragePrefix,
   getPresetTestFixtures, readAppHtml, readValidatorSource,
-  createElementStub, buildDomElements, createStorage, bootApp,
+  createElementStub, buildDomElements, createStorage, bootApp, runAppInContext,
   makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock, makeLocalIdb
 } = require('./helpers/app-harness.js');
 
@@ -298,7 +298,7 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     };
     minimalCtx.window = minimalCtx;
     vm.createContext(minimalCtx);
-    vm.runInContext(appScript, minimalCtx, { filename: APP_PATH });
+    runAppInContext(minimalCtx);
     assert.equal(domReadyListeners.length, 1);
     domReadyListeners[0]();
     await new Promise((r) => setTimeout(r, 20));
@@ -1057,7 +1057,6 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
   });
 
   it('covers Step 3 Cluster D: degraded VM boot with window.CDHunt and missing optional DOM containers/modules', async () => {
-    const appScript = fs.readFileSync(APP_PATH, 'utf8');
     const storageMod = require('../js/storage.js');
     const coverResolverMod = require('../js/cover-resolver.js');
     const degradedEls = buildDomElements(readAppHtml(), () => []);
@@ -1119,7 +1118,7 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     degCtx.globalThis = degCtx;
     degCtx.CD_HUNT_CATALOG = JSON.parse(fs.readFileSync(SAMPLE_CATALOG_PATH, 'utf8'));
     vm.createContext(degCtx);
-    vm.runInContext(appScript, degCtx, { filename: APP_PATH });
+    runAppInContext(degCtx);
     await new Promise((r) => setTimeout(r, 20));
 
     // Exercise null-guarded listeners when optional DOM containers & optional modules are absent
@@ -1514,7 +1513,6 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     await appNoCatSync.triggerVisibilityChange('hidden');
 
     // 3) Dedicated minimal VM with custom failing/null DB + no trackResolver + no collectionMod (hits L923, L940, L1191, L1211, L1226, L1277, L1278, L1300, L2764, L2821, L3164, L3295, L3296, L3485, L3787, L3797, L3817)
-    const appScript = fs.readFileSync(APP_PATH, 'utf8');
     const storageMod = require('../js/storage.js');
     const coverResolverMod = require('../js/cover-resolver.js');
     const vmEls = buildDomElements(readAppHtml(), () => []);
@@ -1574,6 +1572,10 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
         db: edgeDb,
         scannerManager: { async detectCapabilities() { return {}; } },
         scannerDecoders: {},
+        scannerDom: {},
+        scannerHud: {},
+        scannerCoverFlow: {},
+        scannerBridge: require('../js/scanner-bridge.js'),
         scannerUI: {
           async open(opts) {
             opts.lookupCodeLocally('');
@@ -1592,7 +1594,7 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     vmCtx.globalThis = vmCtx;
     vmCtx.CD_HUNT_CATALOG = huntCatalog;
     vm.createContext(vmCtx);
-    vm.runInContext(appScript, vmCtx, { filename: APP_PATH });
+    runAppInContext(vmCtx);
     await new Promise((r) => setTimeout(r, 25));
 
     // Track editor / rfTracksInput when trackResolver is null (L2764, L2821, L3164) + open scanner without collectionMod (L3787, L3797, L3817)
@@ -1610,7 +1612,7 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     vmCtx2.self = vmCtx2;
     vmCtx2.globalThis = vmCtx2;
     vm.createContext(vmCtx2);
-    vm.runInContext(appScript, vmCtx2, { filename: APP_PATH });
+    runAppInContext(vmCtx2);
     await new Promise((r) => setTimeout(r, 25));
 
     edgeDb.getAllOwnedReleases = async () => { throw new Error('owned boom'); };
@@ -1619,7 +1621,7 @@ describe('Frontend Edge Cases, Degraded VM Boot & Error Recovery Integration', (
     vmCtx3.self = vmCtx3;
     vmCtx3.globalThis = vmCtx3;
     vm.createContext(vmCtx3);
-    vm.runInContext(appScript, vmCtx3, { filename: APP_PATH });
+    runAppInContext(vmCtx3);
     await new Promise((r) => setTimeout(r, 25));
     assert.ok(trMod);
   });

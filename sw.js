@@ -30,6 +30,10 @@
     './js/sync.js',
     './js/sheet-adapter.js',
     './js/collection.js',
+    './js/app-render.js',
+    './js/app-sync.js',
+    './js/app-media.js',
+    './js/app-collection-modals.js',
     './js/app.js'
   ];
 

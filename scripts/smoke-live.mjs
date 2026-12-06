@@ -35,6 +35,10 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       '<script src="./js/sync.js"></script>',
       '<script src="./js/sheet-adapter.js"></script>',
       '<script src="./js/collection.js"></script>',
+      '<script src="./js/app-render.js"></script>',
+      '<script src="./js/app-sync.js"></script>',
+      '<script src="./js/app-media.js"></script>',
+      '<script src="./js/app-collection-modals.js"></script>',
       '<script src="./js/app.js"></script>'
     ];
     let lastIdx = -1;
@@ -56,6 +60,10 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/sync.js',
       'js/sheet-adapter.js',
       'js/collection.js',
+      'js/app-render.js',
+      'js/app-sync.js',
+      'js/app-media.js',
+      'js/app-collection-modals.js',
       'js/app.js',
       'js/validate.js',
       'js/storage.js',
