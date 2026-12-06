@@ -232,6 +232,8 @@
       purchaseDate: owned.purchaseDate || '',
       notes: owned.notes || '',
       accent: owned.accent || '',
+      createdAt: owned.createdAt || 0,
+      clientUpdatedAt: owned.clientUpdatedAt || 0,
       tracks: Array.isArray(owned.tracks) ? cloneJson(owned.tracks) : [],
       itunesQuery: [artistTerm, titleTerm].filter(Boolean).join(' ').trim(),
       requiredGroups: requiredGroups.length > 0 ? requiredGroups : [['Soundtrack']]

@@ -523,6 +523,9 @@
 
     updateBatchGraduateButton();
     applyHeaderTextForMode();
+    if (typeof appRender.renderSortControl === 'function') {
+      appRender.renderSortControl(appMode, getCurrentSort());
+    }
   }
 
   function setAppMode(nextMode, opts) {
@@ -846,6 +849,8 @@
   }
 
   const PAGE_SIZE_KEY = 'disk_crate_page_size_v1';
+  const HUNT_SORT_KEY = 'disk_crate_hunt_sort_v1';
+  const COLLECTION_SORT_KEY = 'disk_crate_collection_sort_v1';
   const DEFAULT_PAGE_SIZE = appRender.DEFAULT_PAGE_SIZE;
   const THEME_KEY = 'disk_crate_theme_v1';
   const DEFAULT_THEME = 'obi-dark';
@@ -871,11 +876,17 @@
     huntingOnly: false,
     viewMode: 'grid',
     pageSize: DEFAULT_PAGE_SIZE,
+    huntSort: 'default',
+    collectionSort: 'default',
     themePref: DEFAULT_THEME,
     acquiredMap: {},
     coverCache: {},
     lightboxIndex: 0
   };
+
+  function getCurrentSort() {
+    return isCollectionMode() ? state.collectionSort : state.huntSort;
+  }
 
   function normalizeThemePref(raw) {
     return THEME_PREFS.indexOf(raw) !== -1 ? raw : DEFAULT_THEME;
@@ -973,16 +984,45 @@
   }
 
   let toastTimer = null;
+  let toastActionHandler = null;
+  let toastSeq = 0;
 
-  function showToast(msg) {
+  function hideToast() {
+    const el = document.getElementById('toast');
+    const actionBtn = document.getElementById('toastActionBtn');
+    clearTimeout(toastTimer);
+    toastActionHandler = null;
+    if (el) el.classList.remove('show', 'has-action');
+    if (actionBtn) {
+      actionBtn.classList.add('hidden');
+      actionBtn.textContent = '';
+    }
+  }
+
+  function showToast(msg, options) {
     const el = document.getElementById('toast');
     if (!el) return;
-    el.textContent = msg;
+    const opts = options && typeof options === 'object' ? options : null;
+    const msgEl = document.getElementById('toastMessage');
+    const actionBtn = document.getElementById('toastActionBtn');
+    toastSeq++;
+    if (msgEl) msgEl.textContent = msg;
+    if (el.nodeType !== 1) el.textContent = msg;
+
+    const hasAction = Boolean(opts && opts.actionLabel && typeof opts.onAction === 'function');
+    toastActionHandler = hasAction ? opts.onAction : null;
+    if (actionBtn) {
+      actionBtn.textContent = hasAction ? String(opts.actionLabel) : '';
+      actionBtn.classList.toggle('hidden', !hasAction);
+    }
+    el.classList.toggle('has-action', hasAction);
     el.classList.add('show');
+
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () {
-      el.classList.remove('show');
-    }, 2100);
+    const duration = opts && typeof opts.durationMs === 'number' && opts.durationMs > 0
+      ? opts.durationMs
+      : (hasAction ? 5500 : 2100);
+    toastTimer = setTimeout(hideToast, duration);
   }
 
   function loadStateFromStorage() {
@@ -1131,9 +1171,42 @@
     scheduleCollectionSync();
   }
 
+  async function undoSoftDeleteOwnedRelease(snapshot, savedCoverEntry) {
+    if (!snapshot || !snapshot.id || !db || typeof db.putOwnedRelease !== 'function') return false;
+    const ts = Date.now();
+    const restored = Object.assign({}, snapshot, {
+      deletedAt: null,
+      clientUpdatedAt: ts,
+      dirty: 1
+    });
+    const stored = await db.putOwnedRelease(restored);
+    if (savedCoverEntry) {
+      collectionCoverCache[restored.id] = savedCoverEntry;
+    }
+    await upsertLocalOwnedState(stored || restored);
+    renderCategoryPills();
+    renderAll();
+    const modal = document.getElementById('lightboxModal');
+    if (isCollectionMode() && modal && modal.classList.contains('open')) {
+      const visible = getFilteredAlbums();
+      const idx = visible.findIndex(function (x) { return x && x.id === restored.id; });
+      if (idx >= 0) {
+        state.lightboxIndex = idx;
+        renderLightbox();
+      }
+    }
+    scheduleCollectionSync();
+    showToast('Restored ' + (restored.catNo || restored.title || 'release') + ' to Collection');
+    return true;
+  }
+
   async function softDeleteOwnedRelease(releaseId) {
     const owned = findOwnedById(releaseId);
     if (!owned || !db || typeof db.putOwnedRelease !== 'function') return false;
+    const savedSnapshot = JSON.parse(JSON.stringify(owned));
+    const savedCoverEntry = collectionCoverCache[releaseId]
+      ? JSON.parse(JSON.stringify(collectionCoverCache[releaseId]))
+      : null;
     const ts = Date.now();
     const tombstone = Object.assign({}, owned, {
       deletedAt: ts,
@@ -1156,7 +1229,13 @@
       }
     }
     scheduleCollectionSync();
-    showToast('Removed from Collection (synced as tombstone)');
+    showToast('Removed ' + (owned.catNo || owned.title || 'release') + ' from Collection', {
+      actionLabel: 'Undo',
+      durationMs: 6000,
+      onAction: function () {
+        return undoSoftDeleteOwnedRelease(savedSnapshot, savedCoverEntry);
+      }
+    });
     return true;
   }
 
@@ -1240,7 +1319,7 @@
   function getFilteredAlbums() {
     mediaCtrl.clearTrackMatches();
     if (isCollectionMode()) {
-      return ownedDisplayItems.filter(function (item) {
+      const matchedCol = ownedDisplayItems.filter(function (item) {
         if (collectionCategory !== 'All' && item.category !== collectionCategory) {
           return false;
         }
@@ -1277,9 +1356,12 @@
         }
         return true;
       });
+      return typeof appRender.sortItemsForMode === 'function'
+        ? appRender.sortItemsForMode(matchedCol, state.collectionSort, 'collection')
+        : matchedCol;
     }
 
-    return ALBUMS.filter(function (item) {
+    const matchedHunt = ALBUMS.filter(function (item) {
       if (state.category !== 'All' && item.category !== state.category) {
         return false;
       }
@@ -1308,6 +1390,9 @@
       }
       return true;
     });
+    return typeof appRender.sortItemsForMode === 'function'
+      ? appRender.sortItemsForMode(matchedHunt, state.huntSort, 'hunt')
+      : matchedHunt;
   }
 
   function buildCoverInnerHTML(item) {
@@ -1645,7 +1730,45 @@
       } catch (e) {}
     }
     if (protocol !== 'https:' && hostname !== 'localhost' && hostname !== '127.0.0.1') return;
-    Promise.resolve(nav.serviceWorker.register('./sw.js', { scope: './' })).catch(function () {});
+
+    const hadController = Boolean(nav.serviceWorker.controller);
+    let updateToastShown = false;
+    function notifyAppUpdateAvailable() {
+      if (!hadController || updateToastShown) return;
+      updateToastShown = true;
+      showToast('App update ready', {
+        actionLabel: 'Reload',
+        durationMs: 8000,
+        onAction: function () {
+          if (window.location && typeof window.location.reload === 'function') {
+            window.location.reload();
+          }
+        }
+      });
+    }
+
+    if (typeof nav.serviceWorker.addEventListener === 'function') {
+      nav.serviceWorker.addEventListener('controllerchange', notifyAppUpdateAvailable);
+    }
+
+    Promise.resolve(nav.serviceWorker.register('./sw.js', { scope: './' }))
+      .then(function (reg) {
+        if (!reg) return;
+        if (reg.waiting) notifyAppUpdateAvailable();
+        if (typeof reg.addEventListener === 'function') {
+          reg.addEventListener('updatefound', function () {
+            const worker = reg.installing;
+            if (worker && typeof worker.addEventListener === 'function') {
+              worker.addEventListener('statechange', function () {
+                if (worker.state === 'installed') {
+                  notifyAppUpdateAvailable();
+                }
+              });
+            }
+          });
+        }
+      })
+      .catch(function () {});
   }
 
   function extractIncomingShareQuery(searchStr) {
@@ -1853,6 +1976,23 @@
       if (!isCollectionMode()) scheduleCloudPush();
     });
 
+    const sortSelect = document.getElementById('sortSelect');
+    if (sortSelect) {
+      sortSelect.addEventListener('change', function () {
+        const nextSort = appRender.normalizeSortMode(sortSelect.value, appMode);
+        if (isCollectionMode()) {
+          state.collectionSort = nextSort;
+          safeSetItem(COLLECTION_SORT_KEY, nextSort);
+        } else {
+          state.huntSort = nextSort;
+          safeSetItem(HUNT_SORT_KEY, nextSort);
+        }
+        setCurrentPage(1);
+        mediaCtrl.clearPendingQueue();
+        renderAll();
+      });
+    }
+
     const pageSizeSelect = document.getElementById('pageSizeSelect');
     pageSizeSelect.addEventListener('change', function () {
       state.pageSize = appRender.parsePageSize(pageSizeSelect.value);
@@ -1999,6 +2139,22 @@
     });
 
     mediaCtrl.bindTrackEditorEvents();
+
+    const toastActionBtn = document.getElementById('toastActionBtn');
+    if (toastActionBtn) {
+      toastActionBtn.addEventListener('click', function () {
+        const handler = toastActionHandler;
+        const seqAtClick = toastSeq;
+        toastActionHandler = null;
+        if (typeof handler === 'function') {
+          Promise.resolve(handler()).finally(function () {
+            if (toastSeq === seqAtClick) hideToast();
+          });
+        } else {
+          hideToast();
+        }
+      });
+    }
 
     const backupModal = document.getElementById('backupModal');
     const backupTextarea = document.getElementById('backupTextarea');
@@ -2367,6 +2523,15 @@
     mediaCtrl.setupIntersectionObserver();
     bindEvents();
     state.pageSize = appRender.parsePageSize(safeGetItem(PAGE_SIZE_KEY));
+    state.huntSort = typeof appRender.normalizeSortMode === 'function'
+      ? appRender.normalizeSortMode(safeGetItem(HUNT_SORT_KEY), 'hunt')
+      : 'default';
+    state.collectionSort = typeof appRender.normalizeSortMode === 'function'
+      ? appRender.normalizeSortMode(safeGetItem(COLLECTION_SORT_KEY), 'collection')
+      : 'default';
+    if (typeof appRender.renderSortControl === 'function') {
+      appRender.renderSortControl(appMode, getCurrentSort());
+    }
     applyTheme(safeGetItem(THEME_KEY), false);
     registerPwaServiceWorker();
 

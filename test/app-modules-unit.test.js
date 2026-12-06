@@ -4,6 +4,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const appMediaMod = require('../js/app-media.js');
+const appRenderMod = require('../js/app-render.js');
 const appSyncMod = require('../js/app-sync.js');
 const appCollectionModalsMod = require('../js/app-collection-modals.js');
 const scannerBridgeMod = require('../js/scanner-bridge.js');
@@ -448,6 +449,48 @@ describe('Extracted frontend module unit tests', () => {
 
         assert.equal(await ctrl.tryLoadUserMetadataRepo(''), false);
         assert.equal(await ctrl.tryLoadUserMetadataRepo('alice'), false);
+
+        // Offline badge & reconnect auto-flush (#4):
+        // Reset previous pause state cleanly, then simulate navigator.onLine = false
+        await els.get('githubSignOutBtn').dispatch('click');
+        ctrl.initAuthSession();
+        const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+        let navOnline = false;
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          get: () => ({ onLine: navOnline })
+        });
+        try {
+          ctrl.handleOfflineEvent();
+          assert.equal(els.get('offlineBadge').classList.contains('hidden'), false);
+          assert.equal(await ctrl.handleOnlineEvent(), undefined);
+
+          pushBehavior = { ok: false, offline: true };
+          let colSyncCalls = 0;
+          let colSyncBehavior = { ok: false, offline: true };
+          mods.sync.syncOwnedCollection = async () => {
+            colSyncCalls++;
+            return colSyncBehavior;
+          };
+
+          await ctrl.flushCloudPush();
+          await ctrl.syncCollectionNow();
+
+          // Come back online -> handleOnlineEvent clears #offlineBadge and flushes pending Hunt & Collection sync
+          navOnline = true;
+          pushBehavior = { ok: true, shareUrl: 'https://sync.example/api/share/s1' };
+          colSyncBehavior = { ok: true, pulledCount: 0, pushedCount: 0, conflictCount: 0 };
+          const beforePushCalls = pushCalls;
+          const beforeColCalls = colSyncCalls;
+          await ctrl.handleOnlineEvent();
+          assert.equal(els.get('offlineBadge').classList.contains('hidden'), true);
+          assert.equal(pushCalls, beforePushCalls + 1);
+          assert.equal(colSyncCalls, beforeColCalls + 1);
+          assert.equal(els.get('syncStatusPill').textContent, '@tester · Synced');
+        } finally {
+          if (origDesc) Object.defineProperty(globalThis, 'navigator', origDesc);
+          else delete globalThis.navigator;
+        }
       }
     );
   });
@@ -959,6 +1002,82 @@ describe('Extracted frontend module unit tests', () => {
       await getEl('importOwnedSheetBtn').dispatch('click');
       await getEl('pushOwnedSheetBtn').dispatch('click');
       assert.ok(toasts.some((t) => t.includes('Created "Owned Collection" tab')));
+
+      // Replace All arming & resetReplaceArm on textarea input / invalid JSON / close modal
+      mods.collectionMod.planCollectionJsonImport = (parsed) => {
+        if (parsed && parsed.bad) return { ok: false, errors: ['Bad schema'] };
+        return { ok: true, toUpsert: [], addedCount: 1, updatedCount: 0, deletedCount: 2 };
+      };
+      getEl('collectionBackupTextarea').value = '{not json';
+      await getEl('importCollectionReplaceBtn').dispatch('click');
+      assert.ok(toasts.includes('Invalid JSON format'));
+      getEl('collectionBackupTextarea').value = '{"bad":true}';
+      await getEl('importCollectionReplaceBtn').dispatch('click');
+      assert.ok(toasts.some((t) => t.includes('Validation failed: Bad schema')));
+      getEl('collectionBackupTextarea').value = '{"schemaVersion":1,"items":[]}';
+      await getEl('importCollectionReplaceBtn').dispatch('click');
+      assert.ok(getEl('importCollectionReplaceBtn').textContent.includes('Confirm Replace (1 new / 2 removed)?'));
+      await getEl('collectionBackupTextarea').dispatch('input');
+      assert.equal(getEl('importCollectionReplaceBtn').textContent, 'Replace All');
+      await getEl('importCollectionReplaceBtn').dispatch('click');
+      assert.ok(getEl('importCollectionReplaceBtn').textContent.includes('Confirm Replace'));
+      await getEl('closeCollectionBackupBtn').dispatch('click');
+      assert.equal(getEl('importCollectionReplaceBtn').textContent, 'Replace All');
+    });
+  });
+
+  it('covers js/app-render.js sorting modes, price/priority parsers, and renderSortControl', async () => {
+    assert.equal(appRenderMod.normalizeSortMode('artist-asc', 'hunt'), 'artist-asc');
+    assert.equal(appRenderMod.normalizeSortMode('recent', 'hunt'), 'default');
+    assert.equal(appRenderMod.normalizeSortMode('recent', 'collection'), 'recent');
+    assert.equal(appRenderMod.normalizeSortMode('bogus', 'collection'), 'default');
+
+    assert.equal(appRenderMod.parseSortablePrice('¥1,250'), 1250);
+    assert.equal(appRenderMod.parseSortablePrice('—'), Infinity);
+    assert.equal(appRenderMod.parseSortablePrice(null), Infinity);
+
+    assert.deepEqual(appRenderMod.sortItemsForMode(null, 'artist-asc', 'hunt'), []);
+
+    const huntSample = [
+      { id: '1', priority: 'Low', artist: 'Zed', title: 'Beta', regCatNo: 'ZZ-2' },
+      { id: '2', priority: 'High', artist: '', artistJa: 'あいう', title: 'Alpha', regCatNo: 'AA-1' },
+      { id: '3', priority: 'Medium', artist: 'Mid', title: '', titleJa: 'Gamma', regCatNo: '' },
+      { id: '4', priority: 'Other', artist: 'Other', title: 'Delta', catNo: 'CC-3' },
+      null
+    ];
+    assert.equal(appRenderMod.sortItemsForMode(huntSample, 'default', 'hunt').length, 5);
+    const byPriority = appRenderMod.sortItemsForMode(huntSample, 'priority', 'hunt');
+    assert.equal(byPriority[0].id, '2');
+    assert.equal(byPriority[1].id, '3');
+    assert.equal(byPriority[2].id, '1');
+    assert.equal(byPriority[3].id, '4');
+    assert.equal(byPriority[4], null);
+
+    const byArtist = appRenderMod.sortItemsForMode(huntSample.slice(0, 4), 'artist-asc', 'hunt');
+    assert.equal(byArtist[0].id, '3');
+    const byTitle = appRenderMod.sortItemsForMode(huntSample.slice(0, 4), 'title-asc', 'hunt');
+    assert.equal(byTitle[0].id, '2');
+    const byCat = appRenderMod.sortItemsForMode(huntSample.slice(0, 4), 'catno-asc', 'hunt');
+    assert.equal(byCat[0].id, '2');
+    assert.equal(byCat[3].id, '3');
+
+    const colSample = [
+      { id: 'c1', artist: 'B', title: 'T2', catNo: 'B-2', createdAt: 100, purchaseDate: '2026-01-10', purchasePrice: '¥1,500' },
+      { id: 'c2', artist: 'A', title: 'T1', catNo: 'A-1', clientUpdatedAt: 300, purchaseDate: '', price: '—' },
+      { id: 'c3', artist: 'C', title: 'T3', catNo: 'C-3', createdAt: 200, purchaseDate: '2026-05-01', purchasePrice: '¥800' }
+    ];
+    assert.deepEqual(appRenderMod.sortItemsForMode(colSample, 'recent', 'collection').map((x) => x.id), ['c2', 'c3', 'c1']);
+    assert.deepEqual(appRenderMod.sortItemsForMode(colSample, 'purchase-date-desc', 'collection').map((x) => x.id), ['c3', 'c1', 'c2']);
+    assert.deepEqual(appRenderMod.sortItemsForMode(colSample, 'price-asc', 'collection').map((x) => x.id), ['c3', 'c1', 'c2']);
+
+    const mockSelect = createEventTargetStub();
+    await withPatchedGlobals({ document: { getElementById: (id) => (id === 'sortSelect' ? mockSelect : null) } }, async () => {
+      appRenderMod.renderSortControl('collection', 'price-asc');
+      assert.equal(mockSelect.value, 'price-asc');
+      assert.ok(mockSelect.innerHTML.includes('Price (Low → High)'));
+    });
+    await withPatchedGlobals({ document: { getElementById: () => null } }, async () => {
+      appRenderMod.renderSortControl('hunt', 'default');
     });
   });
 });

@@ -19,6 +19,24 @@
     let collectionSyncTimer = null;
     let collectionSyncInFlight = false;
     let collectionSyncPendingRerun = false;
+    let hasOfflinePendingHuntSync = false;
+    let hasOfflinePendingCollectionSync = false;
+
+    function isNavigatorOffline() {
+      return typeof navigator !== 'undefined' && navigator !== null && navigator.onLine === false;
+    }
+
+    function updateOfflineIndicator() {
+      const offline = isNavigatorOffline();
+      const badge = document.getElementById('offlineBadge');
+      if (badge && badge.classList) {
+        badge.classList.toggle('hidden', !offline);
+      }
+      if (offline && syncApiUrl && syncSession) {
+        updateSyncUI('Offline — saved locally', 'muted');
+      }
+      return offline;
+    }
 
     function getMods() {
       return host.getModules();
@@ -110,6 +128,7 @@
       const pushOpts = options && options.keepalive ? { keepalive: true } : undefined;
       const res = await sync.pushCloudState(syncApiUrl, syncSession.token, payload, undefined, pushOpts);
       if (res.unauthorized) {
+        hasOfflinePendingHuntSync = false;
         sync.clearAuthSession(storage);
         syncSession = null;
         syncShareUrl = null;
@@ -131,9 +150,11 @@
         return;
       }
       if (!res.ok) {
+        hasOfflinePendingHuntSync = true;
         updateSyncUI('Offline — saved locally', 'muted');
         return;
       }
+      hasOfflinePendingHuntSync = false;
       if (res.shareUrl) {
         syncShareUrl = res.shareUrl;
       }
@@ -318,6 +339,7 @@
       try {
         res = await sync.syncOwnedCollection(db, syncApiUrl, syncSession.token, undefined, opts.keepalive ? { keepalive: true } : undefined);
         if (res.unauthorized) {
+          hasOfflinePendingCollectionSync = false;
           sync.clearAuthSession(storage);
           syncSession = null;
           syncShareUrl = null;
@@ -335,9 +357,11 @@
           return res;
         }
         if (!res.ok) {
+          hasOfflinePendingCollectionSync = true;
           if (!opts.quietOnIdle || host.isCollectionMode()) updateSyncUI('Offline — saved locally', 'muted');
           return res;
         }
+        hasOfflinePendingCollectionSync = false;
 
         if (res.pulledCount > 0 || res.conflictCount > 0 || res.pushedCount > 0) {
           await host.hydrateOwnedFromDb();
@@ -404,6 +428,7 @@
       } else {
         updateSyncUI();
       }
+      updateOfflineIndicator();
     }
 
     async function pullAndSyncOnStartup() {
@@ -445,7 +470,23 @@
       return { needsCloudBackfill: needsCloudBackfill, statePullOk: statePullOk };
     }
 
-    function bindAuthAndLifecycleEvents() {
+      function handleOfflineEvent() {
+        updateOfflineIndicator();
+      }
+
+      async function handleOnlineEvent() {
+        if (updateOfflineIndicator()) return;
+        const mods = getMods();
+        if (!mods.sync || !syncApiUrl || !syncSession || syncPausedUntil) return;
+        if (syncPushTimer !== null || hasOfflinePendingHuntSync) {
+          await flushCloudPush();
+        }
+        if (collectionSyncTimer !== null || hasOfflinePendingCollectionSync) {
+          await syncCollectionNow({ quietOnIdle: false });
+        }
+      }
+
+      function bindAuthAndLifecycleEvents() {
       const githubAuthBtn = document.getElementById('githubAuthBtn');
       if (githubAuthBtn) {
         githubAuthBtn.addEventListener('click', function () {
@@ -482,6 +523,8 @@
           syncSession = null;
           syncShareUrl = null;
           syncPausedUntil = null;
+          hasOfflinePendingHuntSync = false;
+          hasOfflinePendingCollectionSync = false;
           updateSyncUI();
           host.showToast('Signed out of cloud sync (local progress kept)');
         });
@@ -498,6 +541,8 @@
           flushPendingCloudPush({ keepalive: true });
           flushPendingCollectionSync({ keepalive: true });
         });
+        window.addEventListener('offline', handleOfflineEvent);
+        window.addEventListener('online', handleOnlineEvent);
       }
     }
 
@@ -512,6 +557,9 @@
       isAutoSyncOwnedSheet: function () { return autoSyncOwnedSheet; },
       setOwnedSheetLastStatus: function (status) { ownedSheetLastStatus = String(status || ''); },
       updateSyncUI: updateSyncUI,
+      updateOfflineIndicator: updateOfflineIndicator,
+      handleOnlineEvent: handleOnlineEvent,
+      handleOfflineEvent: handleOfflineEvent,
       flushCloudPush: flushCloudPush,
       scheduleCloudPush: scheduleCloudPush,
       flushPendingCloudPush: flushPendingCloudPush,

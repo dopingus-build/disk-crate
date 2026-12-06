@@ -82,7 +82,9 @@ export async function runPaginationE2e(env) {
           artist: `Owned Paged Artist ${code}`,
           title: `Owned Paged Album ${code}`,
           category: idx < 25 ? 'Game' : 'Anime',
-          catNo: `OWN-PG-${code}`
+          catNo: `OWN-PG-${code}`,
+          purchasePrice: `¥${(46 - (idx + 1)) * 100}`,
+          createdAt: 1700000000000 + (idx + 1) * 1000
         };
       });
       await pageE.fill('#collectionBackupTextarea', JSON.stringify({ schemaVersion: 1, items: colImportItems }));
@@ -101,14 +103,44 @@ export async function runPaginationE2e(env) {
       await pageE.click('#modeCollectionBtn');
       assert.equal(await pageE.textContent('#pagerTopRange'), '21–40 of 45');
 
-      // Reload persists Per page = 20 in Collection mode
+      // Reload persists Per page = 20 in Collection mode & verify Sort selector in both modes
       await pageE.reload({ waitUntil: 'domcontentloaded' });
       await pageE.waitForSelector('#pagerTopBar:not(.hidden)');
       assert.equal(await pageE.inputValue('#pageSizeSelect'), '20');
       assert.equal(await pageE.textContent('#pagerTopRange'), '1–20 of 45');
 
+      await pageE.selectOption('#sortSelect', 'price-asc');
+      const priceSortedFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
+      assert.ok(priceSortedFirst && priceSortedFirst.includes('OWN-PG-45'), `Expected OWN-PG-45 first on price-asc, got: ${priceSortedFirst}`);
+      assert.equal(priceSortedFirst.includes('OWN-PG-01'), false);
+
+      await pageE.selectOption('#sortSelect', 'recent');
+      const recentSortedFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
+      assert.ok(recentSortedFirst && recentSortedFirst.includes('OWN-PG-45'), `Expected OWN-PG-45 first on recent, got: ${recentSortedFirst}`);
+
+      await pageE.selectOption('#sortSelect', 'price-asc');
+
+      await pageE.click('#modeHuntBtn');
+      await pageE.selectOption('#sortSelect', 'priority');
+      assert.equal(await pageE.inputValue('#sortSelect'), 'priority');
+      const huntPriorityFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
+      assert.ok(huntPriorityFirst && huntPriorityFirst.includes('PG-065'), `Expected PG-065 first on priority sort, got: ${huntPriorityFirst}`);
+      assert.equal(huntPriorityFirst.includes('PG-001'), false);
+
+      await pageE.reload({ waitUntil: 'domcontentloaded' });
+      await pageE.waitForSelector('#pagerTopBar:not(.hidden)');
+      assert.equal(await pageE.inputValue('#sortSelect'), 'priority');
+      const huntAfterReloadFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
+      assert.ok(huntAfterReloadFirst && huntAfterReloadFirst.includes('PG-065'), `Expected PG-065 first after reload, got: ${huntAfterReloadFirst}`);
+
+      await pageE.click('#modeCollectionBtn');
+      assert.equal(await pageE.inputValue('#sortSelect'), 'price-asc');
+      const colAfterReloadFirst = await pageE.locator('#albumGrid .cd-card').first().textContent();
+      assert.ok(colAfterReloadFirst && colAfterReloadFirst.includes('OWN-PG-45'), `Expected OWN-PG-45 first after reload, got: ${colAfterReloadFirst}`);
+
       // Mobile 375px layout checks (Collection & Hunt)
       await pageE.setViewportSize({ width: 375, height: 812 });
+      await pageE.click('#modeCollectionBtn');
       await assertNoHorizontalOverflow(pageE, 'Mobile 375px paginated Collection view');
       await pageE.click('#modeHuntBtn');
       await pageE.waitForSelector('#pagerBottomBar:not(.hidden)');

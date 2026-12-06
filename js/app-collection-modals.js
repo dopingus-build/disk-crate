@@ -14,6 +14,19 @@
     let rfDraftTrackSource = 'manual';
     let rfDraftTracksOrigText = '';
     let rfLookupCandidates = [];
+    let replaceArmed = false;
+    let replaceArmTimer = null;
+
+    function resetReplaceArm() {
+      if (typeof clearTimeout === 'function') clearTimeout(replaceArmTimer);
+      replaceArmTimer = null;
+      replaceArmed = false;
+      const replaceBtn = document.getElementById('importCollectionReplaceBtn');
+      if (replaceBtn) {
+        replaceBtn.textContent = 'Replace All';
+        if (replaceBtn.classList) replaceBtn.classList.remove('btn-confirm-armed');
+      }
+    }
 
     function getMods() {
       return host.getModules();
@@ -197,6 +210,7 @@
       if (agentColBtn) {
         agentColBtn.classList.toggle('hidden', !(syncCtrl.getSyncSession() && syncCtrl.getSyncShareUrl()));
       }
+      resetReplaceArm();
       collectionBackupModal.classList.add('open');
     }
 
@@ -554,8 +568,12 @@
       const closeCollectionBackupBtn = document.getElementById('closeCollectionBackupBtn');
       if (closeCollectionBackupBtn) {
         closeCollectionBackupBtn.addEventListener('click', function () {
+          resetReplaceArm();
           if (collectionBackupModal) collectionBackupModal.classList.remove('open');
         });
+      }
+      if (collectionBackupTextarea) {
+        collectionBackupTextarea.addEventListener('input', resetReplaceArm);
       }
 
       const copyCollectionBackupBtn = document.getElementById('copyCollectionBackupBtn');
@@ -608,6 +626,7 @@
                   reader.readAsText(file);
                 });
             collectionBackupTextarea.value = text;
+            resetReplaceArm();
             host.showToast('Loaded ' + (file.name || 'file') + ' — click Merge JSON or Replace All');
           } catch (err) {
             host.showToast('Failed to read JSON file');
@@ -626,14 +645,32 @@
         try {
           parsed = JSON.parse(collectionBackupTextarea.value);
         } catch (err) {
+          resetReplaceArm();
           host.showToast('Invalid JSON format');
           return;
         }
         const plan = collectionMod.planCollectionJsonImport(parsed, host.getOwnedAllReleases(), mode);
         if (!plan.ok) {
+          resetReplaceArm();
           host.showToast('Validation failed: ' + (plan.errors[0] || 'Invalid schema'));
           return;
         }
+        if (mode === 'replace' && !replaceArmed) {
+          replaceArmed = true;
+          const replaceBtn = document.getElementById('importCollectionReplaceBtn');
+          if (replaceBtn) {
+            replaceBtn.textContent =
+              'Confirm Replace (' + plan.addedCount + ' new / ' + plan.deletedCount + ' removed)?';
+            if (replaceBtn.classList) replaceBtn.classList.add('btn-confirm-armed');
+          }
+          if (typeof clearTimeout === 'function') clearTimeout(replaceArmTimer);
+          if (typeof setTimeout === 'function') {
+            replaceArmTimer = setTimeout(resetReplaceArm, 4500);
+          }
+          host.showToast('Click "Confirm Replace" again to replace your entire collection');
+          return;
+        }
+        resetReplaceArm();
         if (plan.toUpsert.length > 0) {
           await db.putOwnedReleasesBatch(plan.toUpsert);
           await host.hydrateOwnedFromDb();

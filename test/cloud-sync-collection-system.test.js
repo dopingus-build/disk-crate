@@ -735,9 +735,11 @@ describe('Full-stack cloud sync system tests — Collection, LWW, Owned Sheets &
     assert.ok(client.elements.get('lbCatalogText').textContent.includes('KSCL-737'));
     await client.clickElement('closeLightboxBtn');
 
-    // 4) Wipe Scanner Engine & Cache while signed in
+    // 4) Wipe Scanner Engine & Cache while signed in (2-step arming + confirmation)
     await client.clickElement('openScannerBtn');
     await client.clickElement('scannerViewManagerBtn');
+    await client.clickElement('scannerWipeBtn');
+    assert.equal(await cachesImpl.has('disk-crate-scanner-assets-v1'), true);
     await client.clickElement('scannerWipeBtn');
     assert.equal(await cachesImpl.has('disk-crate-scanner-assets-v1'), false);
 
@@ -776,5 +778,93 @@ describe('Full-stack cloud sync system tests — Collection, LWW, Owned Sheets &
     const ownedSqlRows = sys.db.queryRaw("SELECT release_id, data_json FROM owned_releases WHERE github_id = '1001'");
     assert.equal(ownedSqlRows.length, 2);
     assert.equal(ownedSqlRows.some((r) => r.data_json.includes('4547366999999')), true);
+  });
+
+  it('syncs soft-delete tombstone to SQLite, resurrects to deleted_at NULL via Undo toast, and auto-flushes offline Collection edits on reconnect', async (t) => {
+    const sys = await startFullSystem();
+    t.after(() => sys.close());
+
+    const aliceHash = await sys.completeOAuthRedirect(
+      `${sys.workerBaseUrl}/auth/login?redirect=${encodeURIComponent('https://dopingus-build.github.io/disk-crate/')}`,
+      'code_alice'
+    );
+    const backing = { stores: new Map() };
+    const offlineRef = { offline: false };
+    const client = await bootSystemClient(sys, {
+      hash: aliceHash,
+      search: '?mode=collection',
+      syncDebounceMs: 15,
+      indexedDBImpl: makeDeviceIdb(backing),
+      offlineRef
+    });
+
+    await client.clickElement('addReleaseBtn');
+    client.setInput('rfArtist', 'Undo Sync Artist');
+    client.setInput('rfTitle', 'Undo Sync Album');
+    client.setInput('rfCatNo', 'UNDO-SYNC-1');
+    client.setInput('rfCategory', 'OST');
+    await client.clickElement('saveReleaseFormBtn');
+    await client.settle(120);
+
+    const rowsAfterAdd = sys.db.queryRaw(
+      "SELECT release_id, data_json, deleted_at, sync_seq FROM owned_releases WHERE github_id = '1001'"
+    );
+    assert.equal(rowsAfterAdd.length, 1);
+    assert.equal(rowsAfterAdd[0].deleted_at, null);
+    const seqAfterAdd = Number(rowsAfterAdd[0].sync_seq);
+
+    await client.clickElement('openCrateFlipBtn');
+    await client.clickElement('lbDeleteReleaseBtn');
+    await client.settle(120);
+
+    assert.equal(client.elements.get('progressBadge').textContent, '0 releases · 0 tracks');
+    assert.equal(client.elements.get('toastActionBtn').classList.contains('hidden'), false);
+    assert.equal(client.elements.get('toastActionBtn').textContent, 'Undo');
+
+    const rowsAfterDelete = sys.db.queryRaw(
+      "SELECT release_id, data_json, deleted_at, sync_seq FROM owned_releases WHERE github_id = '1001'"
+    );
+    assert.equal(rowsAfterDelete.length, 1);
+    assert.notEqual(rowsAfterDelete[0].deleted_at, null);
+    const seqAfterDelete = Number(rowsAfterDelete[0].sync_seq);
+    assert.ok(seqAfterDelete > seqAfterAdd, `Expected sync_seq (${seqAfterDelete}) > ${seqAfterAdd}`);
+
+    await client.clickElement('toastActionBtn');
+    await client.settle(120);
+
+    assert.equal(client.elements.get('progressBadge').textContent, '1 release · 0 tracks');
+    assert.ok(client.elements.get('toastMessage').textContent.includes('Restored'));
+    const rowsAfterUndo = sys.db.queryRaw(
+      "SELECT release_id, data_json, deleted_at, sync_seq FROM owned_releases WHERE github_id = '1001'"
+    );
+    assert.equal(rowsAfterUndo.length, 1);
+    assert.equal(rowsAfterUndo[0].deleted_at, null);
+    assert.ok(Number(rowsAfterUndo[0].sync_seq) > seqAfterDelete);
+    assert.equal(JSON.parse(rowsAfterUndo[0].data_json).catNo, 'UNDO-SYNC-1');
+
+    await client.setOnlineState(false);
+    assert.equal(client.elements.get('offlineBadge').classList.contains('hidden'), false);
+
+    await client.clickElement('openCrateFlipBtn');
+    await client.clickElement('lbEditReleaseBtn');
+    client.setInput('rfNotes', 'Edited offline in Osaka');
+    await client.clickElement('saveReleaseFormBtn');
+    await client.settle(120);
+
+    assert.ok(client.elements.get('syncStatusPill').textContent.includes('Offline — saved locally'));
+    const rowsWhileOffline = sys.db.queryRaw("SELECT data_json FROM owned_releases WHERE github_id = '1001'");
+    assert.equal(rowsWhileOffline[0].data_json.includes('Edited offline in Osaka'), false);
+
+    await client.setOnlineState(true);
+    await client.settle(140);
+    assert.equal(client.elements.get('offlineBadge').classList.contains('hidden'), true);
+    assert.ok(client.elements.get('syncStatusPill').textContent.includes('Synced'));
+
+    const rowsAfterReconnect = sys.db.queryRaw(
+      "SELECT data_json, deleted_at FROM owned_releases WHERE github_id = '1001'"
+    );
+    assert.equal(rowsAfterReconnect.length, 1);
+    assert.equal(rowsAfterReconnect[0].deleted_at, null);
+    assert.equal(rowsAfterReconnect[0].data_json.includes('Edited offline in Osaka'), true);
   });
 });

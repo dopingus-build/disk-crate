@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Disk Crate — Cover Album &amp; Checklist</title>
   <meta id="themeColorMeta" name="theme-color" content="#11100f" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -64,6 +64,7 @@
             <div class="brand-title-row">
               <h1 id="brandTitle" class="brand-title">Disk Crate</h1>
               <span id="progressBadge" class="progress-pill">0 / 0</span>
+              <span id="offlineBadge" class="offline-pill hidden" aria-live="polite">Offline</span>
             </div>
             <p id="brandSub" class="brand-sub">Cover Album &amp; Crate Checklist (通常盤 Priority)</p>
           </div>
@@ -296,6 +297,16 @@
         <span id="pagerTopRange" class="count-mono"></span>
       </div>
       <div class="pager-controls">
+        <label class="pager-size-label" for="sortSelect">
+          <span>Sort</span>
+          <select id="sortSelect" class="drawer-select pager-size-select" aria-label="Sort releases">
+            <option value="default" selected>Catalog Order</option>
+            <option value="priority">Priority (High → Low)</option>
+            <option value="artist-asc">Artist (A–Z)</option>
+            <option value="title-asc">Title (A–Z)</option>
+            <option value="catno-asc">Catalog # (A–Z)</option>
+          </select>
+        </label>
         <label class="pager-size-label" for="pageSizeSelect">
           <span>Per page</span>
           <select id="pageSizeSelect" class="drawer-select pager-size-select" aria-label="Items per page">
@@ -626,7 +637,10 @@
   </div>
 
   <!-- Toast -->
-  <div id="toast" class="toast">Copied!</div>
+  <div id="toast" class="toast">
+    <span id="toastMessage" class="toast-message">Copied!</span>
+    <button id="toastActionBtn" type="button" class="toast-action-btn hidden"></button>
+  </div>
 
   <script src="./js/validate.js"></script>
   <script src="./js/storage.js"></script>

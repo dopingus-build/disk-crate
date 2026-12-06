@@ -505,7 +505,8 @@ export async function attachExternalRoutes(context, appOrigin, workerBaseUrl, op
             catalog: `PG-${code}`,
             kana: 'あ',
             filing: `Shelf ${code}`,
-            price: '¥1200'
+            price: '¥1200',
+            priority: i === 65 ? 'High' : i <= 30 ? 'Low' : 'Medium'
           });
         }
         for (let j = 1; j <= 2; j++) {

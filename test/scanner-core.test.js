@@ -1312,6 +1312,8 @@ describe('Phase 3a Scanner Manifest, Manager, Integrity Verification & Wipe', ()
       pList.dispatchEvent({ type: 'click', target: { getAttribute: (k) => (k === 'data-scanner-del' ? 'engine-shell' : null) } });
       await new Promise((r) => setTimeout(r, 10));
       elementsById.get('scannerWipeBtn').click();
+      assert.ok(elementsById.get('scannerWipeBtn').textContent.includes('Confirm Wipe'));
+      elementsById.get('scannerWipeBtn').click();
       await new Promise((r) => setTimeout(r, 10));
       assert.ok(toasts.some((t) => t.includes('dl fail') || t.includes('Pack download failed') || t.includes('Wiped')));
 

@@ -8,6 +8,109 @@
 
   const DEFAULT_PAGE_SIZE = 30;
   const PAGE_SIZE_OPTIONS = [20, 30, 60, 120, 0];
+  const HUNT_SORT_OPTIONS = {
+    default: 'Catalog Order',
+    priority: 'Priority (High → Low)',
+    'artist-asc': 'Artist (A–Z)',
+    'title-asc': 'Title (A–Z)',
+    'catno-asc': 'Catalog # (A–Z)'
+  };
+  const COLLECTION_SORT_OPTIONS = {
+    default: 'Default Order',
+    recent: 'Recently Added',
+    'artist-asc': 'Artist (A–Z)',
+    'title-asc': 'Title (A–Z)',
+    'catno-asc': 'Catalog # (A–Z)',
+    'purchase-date-desc': 'Purchase Date',
+    'price-asc': 'Price (Low → High)'
+  };
+
+  function normalizeSortMode(raw, mode) {
+    const val = String(raw || '').trim();
+    const table = mode === 'collection' ? COLLECTION_SORT_OPTIONS : HUNT_SORT_OPTIONS;
+    return Object.prototype.hasOwnProperty.call(table, val) ? val : 'default';
+  }
+
+  function parseSortablePrice(rawPrice) {
+    const cleaned = String(rawPrice || '').replace(/,/g, '');
+    const m = cleaned.match(/\d+(?:\.\d+)?/);
+    return m ? parseFloat(m[0]) : Infinity;
+  }
+
+  function compareSortText(aVal, bVal) {
+    const sa = String(aVal || '').trim().toLowerCase();
+    const sb = String(bVal || '').trim().toLowerCase();
+    if (sa && !sb) return -1;
+    if (!sa && sb) return 1;
+    return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' });
+  }
+
+  function getSortPriorityRank(raw) {
+    const p = String(raw || '').trim().toLowerCase();
+    if (p === 'high') return 0;
+    if (p === 'medium') return 1;
+    if (p === 'low') return 2;
+    return 3;
+  }
+
+  function sortItemsForMode(items, sortMode, mode) {
+    if (!Array.isArray(items)) return [];
+    const norm = normalizeSortMode(sortMode, mode);
+    if (norm === 'default' || items.length < 2) return items.slice();
+    return items.slice().sort(function (a, b) {
+      if (!a || !b) return (a ? 0 : 1) - (b ? 0 : 1);
+      const aArtist = a.artist || a.artistJa || '';
+      const bArtist = b.artist || b.artistJa || '';
+      const aTitle = a.title || a.titleJa || '';
+      const bTitle = b.title || b.titleJa || '';
+      const aCat = a.regCatNo || a.catNo || '';
+      const bCat = b.regCatNo || b.catNo || '';
+
+      if (norm === 'priority') {
+        const pr = getSortPriorityRank(a.priority) - getSortPriorityRank(b.priority);
+        if (pr !== 0) return pr;
+        return compareSortText(aArtist, bArtist) || compareSortText(aTitle, bTitle);
+      }
+      if (norm === 'artist-asc') {
+        return compareSortText(aArtist, bArtist) || compareSortText(aTitle, bTitle) || compareSortText(aCat, bCat);
+      }
+      if (norm === 'title-asc') {
+        return compareSortText(aTitle, bTitle) || compareSortText(aArtist, bArtist);
+      }
+      if (norm === 'catno-asc') {
+        return compareSortText(aCat, bCat) || compareSortText(aArtist, bArtist) || compareSortText(aTitle, bTitle);
+      }
+      if (norm === 'recent') {
+        const ra = a.createdAt || a.clientUpdatedAt || 0;
+        const rb = b.createdAt || b.clientUpdatedAt || 0;
+        if (rb !== ra) return rb - ra;
+        return compareSortText(aArtist, bArtist) || compareSortText(aTitle, bTitle);
+      }
+      if (norm === 'purchase-date-desc') {
+        const da = String(a.purchaseDate || '').trim();
+        const db = String(b.purchaseDate || '').trim();
+        if (da && !db) return -1;
+        if (!da && db) return 1;
+        if (da !== db) return db.localeCompare(da);
+        return ((b.createdAt || 0) - (a.createdAt || 0)) || compareSortText(aArtist, bArtist);
+      }
+      const pa = parseSortablePrice(a.purchasePrice || a.price);
+      const pb = parseSortablePrice(b.purchasePrice || b.price);
+      if (pa !== pb) return pa - pb;
+      return compareSortText(aArtist, bArtist) || compareSortText(aTitle, bTitle);
+    });
+  }
+
+  function renderSortControl(mode, activeSort) {
+    const sel = document.getElementById('sortSelect');
+    if (!sel) return;
+    const table = mode === 'collection' ? COLLECTION_SORT_OPTIONS : HUNT_SORT_OPTIONS;
+    const norm = normalizeSortMode(activeSort, mode);
+    sel.innerHTML = Object.keys(table).map(function (key) {
+      return '<option value="' + key + '">' + table[key] + '</option>';
+    }).join('');
+    sel.value = norm;
+  }
 
   function getCategoryColor(catKey, index) {
     const palette = ['#f59e0b', '#f43f5e', '#10b981', '#38bdf8', '#a855f7', '#22d3ee'];
@@ -778,6 +881,12 @@
   const exported = {
     DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
     PAGE_SIZE_OPTIONS: PAGE_SIZE_OPTIONS,
+    HUNT_SORT_OPTIONS: HUNT_SORT_OPTIONS,
+    COLLECTION_SORT_OPTIONS: COLLECTION_SORT_OPTIONS,
+    normalizeSortMode: normalizeSortMode,
+    parseSortablePrice: parseSortablePrice,
+    sortItemsForMode: sortItemsForMode,
+    renderSortControl: renderSortControl,
     getCategoryColor: getCategoryColor,
     deriveCategories: deriveCategories,
     parsePageSize: parsePageSize,

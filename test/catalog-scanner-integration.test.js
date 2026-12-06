@@ -333,9 +333,11 @@ describe('Phase 3a Opt-In Scanner Engine Integration', () => {
     await app.triggerPageHide();
     assert.equal(app.elements.get('scannerModal').classList.contains('open'), false);
 
-    // Reopen, Wipe cleanly, verify Hunt & Owned data preserved
+    // Reopen, Wipe cleanly (2-step confirmation), verify Hunt & Owned data preserved
     await app.clickElement('openScannerBtn');
     await app.clickElement('scannerViewManagerBtn');
+    await app.clickElement('scannerWipeBtn');
+    assert.equal(await cachesImpl.has('disk-crate-scanner-assets-v1'), true);
     await app.clickElement('scannerWipeBtn');
     assert.ok(workerEvents.terminated >= 1);
     assert.ok(camStopCount >= 1);

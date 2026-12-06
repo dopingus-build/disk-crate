@@ -484,6 +484,11 @@ export async function runCollectionAndSheetsE2e(env) {
       assert.ok((await pageC.textContent('#lbCatalogText')).includes('CPCA-1004'));
       await pageC.click('#lbDeleteReleaseBtn');
       await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent.startsWith('2 releases'));
+      await pageC.waitForSelector('#toastActionBtn:not(.hidden)');
+      await pageC.click('#toastActionBtn');
+      await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent.startsWith('3 releases'));
+      await pageC.click('#lbDeleteReleaseBtn');
+      await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent.startsWith('2 releases'));
       await pageC.click('#closeLightboxBtn');
 
       const delDeadline = Date.now() + 4500;
@@ -550,6 +555,8 @@ export async function runCollectionAndSheetsE2e(env) {
         buffer: Buffer.from(JSON.stringify(replacePayload), 'utf8')
       });
       await pageC.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Loaded collection-replace.json'));
+      await pageC.click('#importCollectionReplaceBtn');
+      await pageC.waitForFunction(() => (document.getElementById('importCollectionReplaceBtn')?.textContent || '').includes('Confirm Replace'));
       await pageC.click('#importCollectionReplaceBtn');
       await pageC.waitForSelector('#collectionBackupModal', { state: 'hidden' });
       await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '2 releases · 2 tracks');

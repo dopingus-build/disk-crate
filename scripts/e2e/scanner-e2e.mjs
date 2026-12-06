@@ -648,6 +648,8 @@ export async function runScannerE2e(env) {
       await pageD.click('#scannerOpenManagerBtn');
       await pageD.waitForSelector('#scannerManagerPanel:not(.hidden)');
       await pageD.click('#scannerWipeBtn');
+      await pageD.waitForFunction(() => (document.getElementById('scannerWipeBtn')?.textContent || '').includes('Confirm Wipe'));
+      await pageD.click('#scannerWipeBtn');
       await pageD.waitForFunction(() => document.getElementById('toast')?.textContent.includes('Wiped Scanner Engine & Cache'));
       assert.equal(await pageD.evaluate(() => caches.has('disk-crate-scanner-assets-v1')), false);
       const idbWipedCount = await pageD.evaluate(() => new Promise((resolve, reject) => {

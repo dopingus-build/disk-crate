@@ -1,13 +1,13 @@
 /**
  * @fileoverview Zero-dependency offline app-shell Service Worker for Disk Crate.
  * Precaches ONLY core non-scanner shell assets (0 KB of scanner JS/CSS/WASM on startup).
- * Uses network-first with Cache Storage fallback (`disk-crate-app-shell-v1`) and leaves
+ * Uses network-first with Cache Storage fallback (`disk-crate-app-shell-v2`) and leaves
  * `/scanner-assets/` exclusively under `scanner-manager.js` (`disk-crate-scanner-assets-v1`).
  */
 (function (root) {
   'use strict';
 
-  const APP_SHELL_CACHE = 'disk-crate-app-shell-v1';
+  const APP_SHELL_CACHE = 'disk-crate-app-shell-v2';
   const APP_SHELL_PREFIX = 'disk-crate-app-shell-';
   const CORE_PRECACHE_PATHS = [
     './',

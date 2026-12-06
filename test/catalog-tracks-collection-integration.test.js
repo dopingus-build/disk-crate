@@ -11,7 +11,7 @@ const {
   SAMPLE_CATALOG_PATH, APP_PATH, deriveStoragePrefix,
   getPresetTestFixtures, readAppHtml, readValidatorSource,
   createElementStub, buildDomElements, createStorage, bootApp,
-  makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock
+  makeValidRemoteCatalog, makeRichTestCatalog, makeFakeSyncJwt, makeCacheStorageMock, makeLocalIdb
 } = require('./helpers/app-harness.js');
 
 describe('Phase 1 Track Lists UI, lazy MusicBrainz/iTunes resolution, IndexedDB cache, overrides, and track search', () => {
@@ -692,18 +692,29 @@ describe('Phase 2 Owned Collection, Cross-Referencing, Graduation & Shared relea
     await app.flush();
 
     assert.ok(app.elements.get('albumGrid').innerHTML.includes('KICM-7777'));
-    // Soft-delete first item via Crate Flip Delete button -> reload retains remaining items and omits soft-deleted item
+    // Add custom cover then soft-delete item via Crate Flip -> Undo via toast restores release & cover, then delete again cleanly
     await app.clickElement('openCrateFlipBtn');
+    await app.inputText('customCoverInput', 'https://example.com/undo-cover.jpg');
+    await app.clickElement('saveCustomCoverBtn');
+    await app.clickElement('lbDeleteReleaseBtn');
+    assert.equal(app.elements.get('toastActionBtn').textContent, 'Undo');
+    assert.equal(app.elements.get('toastActionBtn').classList.contains('hidden'), false);
+    await app.clickElement('toastActionBtn');
+    assert.ok(app.elements.get('toast').textContent.includes('Restored'));
+    assert.ok(app.elements.get('albumGrid').innerHTML.includes('https://example.com/undo-cover.jpg'));
     await app.clickElement('lbDeleteReleaseBtn');
     await app.clickElement('closeLightboxBtn');
 
-    // Test JSON Replace import
+    // Test JSON Replace import (2-step arming + confirmation)
     await app.clickElement('collectionBackupBtn');
     const snapshotText = JSON.stringify({
       schemaVersion: 1,
       items: [{ id: 'own-replaced', artist: 'Replaced Artist', title: 'Replaced Title', category: 'Rock', catNo: 'REP-001' }]
     });
     await app.inputText('collectionBackupTextarea', snapshotText);
+    await app.clickElement('importCollectionReplaceBtn');
+    assert.ok(app.elements.get('importCollectionReplaceBtn').textContent.includes('Confirm Replace'));
+    assert.equal(app.elements.get('collectionBackupModal').classList.contains('open'), true);
     await app.clickElement('importCollectionReplaceBtn');
     assert.equal(app.elements.get('progressBadge').textContent, '1 release · 0 tracks');
     assert.ok(app.elements.get('albumGrid').innerHTML.includes('REP-001'));
@@ -1358,5 +1369,110 @@ describe('Hunt & Collection Pagination', () => {
     assert.equal(app.elements.get('lbCounter').textContent, '38 / 40');
     assert.equal(app.elements.get('pagerTopPageText').textContent, '2 / 2');
     assert.equal(app.elements.get('pagerTopRange').textContent, '21–40 of 40');
+  });
+
+  it('sorts Hunt and Collection items independently, resets page to 1, and restores saved sort preferences', async () => {
+    const sortCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Sort Test Catalog' },
+      items: [
+        {
+          id: 'h1',
+          category: 'Anime',
+          artist: 'Zed',
+          title: 'Zeta',
+          regCatNo: 'ZZ-2',
+          catalog: 'ZZ-2',
+          mbEditions: [{ catno: 'ZZ-2', label: '通常盤 Regular' }],
+          kana: 'ゼ',
+          filing: 'Shelf Z',
+          price: '¥500',
+          itunesQuery: 'Zed Zeta',
+          requiredGroups: [['zeta'], ['zed']],
+          priority: 'Low'
+        },
+        {
+          id: 'h2',
+          category: 'Anime',
+          artist: 'Alpha',
+          title: 'Beta',
+          regCatNo: 'AA-1',
+          catalog: 'AA-1',
+          mbEditions: [{ catno: 'AA-1', label: '通常盤 Regular' }],
+          kana: 'ア',
+          filing: 'Shelf A',
+          price: '¥600',
+          itunesQuery: 'Alpha Beta',
+          requiredGroups: [['beta'], ['alpha']],
+          priority: 'High'
+        },
+        {
+          id: 'h3',
+          category: 'Game',
+          artist: 'Mid',
+          title: 'Alpha Song',
+          regCatNo: 'MM-3',
+          catalog: 'MM-3',
+          mbEditions: [{ catno: 'MM-3', label: '通常盤 Regular' }],
+          kana: 'ミ',
+          filing: 'Shelf M',
+          price: '¥700',
+          itunesQuery: 'Mid Alpha Song',
+          requiredGroups: [['alpha'], ['mid']],
+          priority: 'Medium'
+        }
+      ]
+    };
+
+    const sharedBacking = { stores: new Map() };
+    const app = await bootApp({ catalogObject: sortCatalog, indexedDBImpl: makeLocalIdb(sharedBacking) });
+    const sortEl = app.elements.get('sortSelect');
+    assert.equal(sortEl.value, 'default');
+
+    // Hunt Priority sort puts AA-1 (High) before MM-3 (Medium) before ZZ-2 (Low)
+    sortEl.value = 'priority';
+    sortEl.dispatchEvent({ type: 'change', target: sortEl });
+    await app.flush();
+    const htmlPriority = app.elements.get('albumGrid').innerHTML;
+    assert.ok(htmlPriority.indexOf('AA-1') < htmlPriority.indexOf('MM-3'));
+    assert.ok(htmlPriority.indexOf('MM-3') < htmlPriority.indexOf('ZZ-2'));
+    assert.equal(app.localStorage.getItem('disk_crate_hunt_sort_v1'), 'priority');
+
+    // Switch to Collection & merge 2 releases, then sort by price-asc
+    await app.clickElement('modeCollectionBtn');
+    assert.equal(sortEl.value, 'default');
+    assert.ok(sortEl.innerHTML.includes('Price (Low → High)'));
+    await app.clickElement('collectionBackupBtn');
+    await app.inputText(
+      'collectionBackupTextarea',
+      JSON.stringify({
+        schemaVersion: 1,
+        items: [
+          { id: 'col-exp', artist: 'Expensive', title: 'High Price', category: 'OST', catNo: 'EXP-1', purchasePrice: '¥2,400', purchaseDate: '2026-01-01', createdAt: 10 },
+          { id: 'col-cheap', artist: 'Bargain', title: 'Low Price', category: 'OST', catNo: 'CHP-1', purchasePrice: '¥500', purchaseDate: '2026-06-01', createdAt: 20 }
+        ]
+      })
+    );
+    await app.clickElement('importCollectionMergeBtn');
+    sortEl.value = 'price-asc';
+    sortEl.dispatchEvent({ type: 'change', target: sortEl });
+    await app.flush();
+    const colHtml = app.elements.get('albumGrid').innerHTML;
+    assert.ok(colHtml.indexOf('CHP-1') < colHtml.indexOf('EXP-1'));
+    assert.equal(app.localStorage.getItem('disk_crate_collection_sort_v1'), 'price-asc');
+
+    // Switching back to Hunt restores Hunt sortSelect = 'priority'
+    await app.clickElement('modeHuntBtn');
+    assert.equal(app.elements.get('sortSelect').value, 'priority');
+
+    // Fresh reload restores persisted sort preferences
+    const reloaded = await bootApp({
+      catalogObject: sortCatalog,
+      initialStorage: Object.fromEntries(app.localStorage._store.entries()),
+      indexedDBImpl: makeLocalIdb(sharedBacking)
+    });
+    assert.equal(reloaded.elements.get('sortSelect').value, 'priority');
+    await reloaded.clickElement('modeCollectionBtn');
+    assert.equal(reloaded.elements.get('sortSelect').value, 'price-asc');
   });
 });

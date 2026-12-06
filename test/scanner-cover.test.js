@@ -768,6 +768,8 @@ describe('Phase 3c Front-Cover Visual Matcher, Adaptive 3-Crop, Google Lens Fall
     await domMap.get('scannerCancelCoverBtn').trigger('click');
     assert.equal(domMap.get('scannerCoverOptInOverlay').classList.contains('hidden'), true);
     await domMap.get('scannerWipeBtn').trigger('click');
+    assert.ok(domMap.get('scannerWipeBtn').textContent.includes('Confirm Wipe'));
+    await domMap.get('scannerWipeBtn').trigger('click');
     assert.equal(dbRows.size, 0);
 
     // "+ Add with This Photo" closes modal & forwards captured photo data URL

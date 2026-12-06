@@ -1372,6 +1372,8 @@ describe('Phase 3b Barcode Decoders, Cooldown, Batch Queue, ZXing Worker, Asset 
         await new Promise((r) => setTimeout(r, 15));
         assert.ok(corrEls.get('scannerHudPrimaryCard').innerHTML.includes('via Artist &amp; Title'));
         await corrEls.get('scannerWipeBtn').trigger('click');
+        assert.ok(corrEls.get('scannerWipeBtn').textContent.includes('Confirm Wipe'));
+        await corrEls.get('scannerWipeBtn').trigger('click');
       } finally {
         uiCorr.close();
       }

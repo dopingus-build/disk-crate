@@ -1,6 +1,6 @@
 /* Opt-In Phase 3b Shop-First Camera Scanner Styles (lazily loaded only when Scan opens) */
 #scannerModal.modal-backdrop {
-  padding: 12px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
 }
 
 .scanner-dialog {

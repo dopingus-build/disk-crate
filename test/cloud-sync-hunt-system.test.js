@@ -1174,4 +1174,60 @@ describe('Full-stack cloud sync system tests — Hunt, Sheets, Share & Covers', 
     assert.equal(batchUpdates.length, beforeToggle + 1);
     assert.deepEqual(batchUpdates[batchUpdates.length - 1].data, [{ range: 'A2', values: [['TRUE']] }]);
   });
+
+  it('auto-flushes offline Hunt checklist edits to SQLite when window online event fires', async (t) => {
+    const sys = await startFullSystem();
+    t.after(() => sys.close());
+
+    const hash = await sys.completeOAuthRedirect(
+      `${sys.workerBaseUrl}/auth/login?redirect=${encodeURIComponent('https://dopingus-build.github.io/disk-crate/')}`,
+      'code_alice'
+    );
+    const offlineRef = { offline: false };
+    const device = await bootSystemClient(sys, {
+      hash,
+      search: '?catalog=' + encodeURIComponent(sys.sampleCatalogUrl),
+      offlineRef,
+      syncDebounceMs: 15
+    });
+    await device.settle(80);
+
+    assert.equal(device.elements.get('offlineBadge').classList.contains('hidden'), true);
+    assert.ok(device.elements.get('syncStatusPill').textContent.includes('Synced'));
+    const rowsBefore = sys.db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+    for (const row of rowsBefore) {
+      const parsedBefore = JSON.parse(row.state_json);
+      for (const cat of Object.values(parsedBefore.catalogs || {})) {
+        assert.notEqual(cat && cat.checklist && cat.checklist['sample-01'], true);
+      }
+    }
+
+    await device.setOnlineState(false);
+    assert.equal(device.elements.get('offlineBadge').classList.contains('hidden'), false);
+
+    device.triggerDocumentClick('toggle-acq', { 'data-id': 'sample-01' });
+    await device.settle(100);
+    assert.ok(device.elements.get('syncStatusPill').textContent.includes('Offline — saved locally'));
+
+    const rowsOffline = sys.db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+    for (const row of rowsOffline) {
+      const parsedOffline = JSON.parse(row.state_json);
+      for (const cat of Object.values(parsedOffline.catalogs || {})) {
+        assert.notEqual(cat && cat.checklist && cat.checklist['sample-01'], true);
+      }
+    }
+
+    await device.setOnlineState(true);
+    await device.settle(120);
+    assert.equal(device.elements.get('offlineBadge').classList.contains('hidden'), true);
+    assert.ok(device.elements.get('syncStatusPill').textContent.includes('Synced'));
+
+    const rowsAfter = sys.db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+    assert.equal(rowsAfter.length, 1);
+    const parsedAfter = JSON.parse(rowsAfter[0].state_json);
+    assert.equal(
+      Object.values(parsedAfter.catalogs || {}).some((cat) => cat && cat.checklist && cat.checklist['sample-01'] === true),
+      true
+    );
+  });
 });

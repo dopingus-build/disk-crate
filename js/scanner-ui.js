@@ -252,7 +252,22 @@
       }
     }
 
+    let wipeArmed = false;
+    let wipeArmTimer = null;
+
+    function resetWipeArm() {
+      if (typeof clearTimeout === 'function') clearTimeout(wipeArmTimer);
+      wipeArmTimer = null;
+      wipeArmed = false;
+      const wipeBtn = getEl('scannerWipeBtn');
+      if (wipeBtn) {
+        wipeBtn.textContent = 'Wipe Scanner Engine & Cache';
+        if (wipeBtn.classList) wipeBtn.classList.remove('btn-confirm-armed');
+      }
+    }
+
     function showPanel(panelName) {
+      if (panelName !== 'manager') resetWipeArm();
       activePanel = panelName;
       const map = {
         gate: 'scannerGatePanel',
@@ -1830,6 +1845,7 @@
       if (preDlBtn) {
         preDlBtn.addEventListener('click', async function () {
           if (!activeManager) return;
+          resetWipeArm();
           const res = await activeManager.downloadAllAvailablePacks(activeManifest);
           if (!res.ok && typeof currentContext.showToast === 'function') {
             currentContext.showToast(res.error || 'Pack download failed');
@@ -1844,6 +1860,20 @@
       if (wipeBtn) {
         wipeBtn.addEventListener('click', async function () {
           if (!activeManager) return;
+          if (!wipeArmed) {
+            wipeArmed = true;
+            wipeBtn.textContent = 'Confirm Wipe? (Clears cached models)';
+            if (wipeBtn.classList) wipeBtn.classList.add('btn-confirm-armed');
+            if (typeof clearTimeout === 'function') clearTimeout(wipeArmTimer);
+            if (typeof setTimeout === 'function') {
+              wipeArmTimer = setTimeout(resetWipeArm, 4500);
+            }
+            if (typeof currentContext.showToast === 'function') {
+              currentContext.showToast('Click "Confirm Wipe?" again to delete cached scanner models');
+            }
+            return;
+          }
+          resetWipeArm();
           hud.clearOnlineCache();
           coverFlow.clearIndexEntries();
           coverFlow.resetCoverSnapResults();
@@ -1864,6 +1894,7 @@
             ? rawTarget.closest('[data-scanner-dl], [data-scanner-del]')
             : rawTarget;
           if (!t || !activeManager || typeof t.getAttribute !== 'function') return;
+          resetWipeArm();
           const dlId = t.getAttribute('data-scanner-dl');
           const delId = t.getAttribute('data-scanner-del');
           if (dlId) {
@@ -2082,6 +2113,7 @@
     }
 
     function close(closeOpts) {
+      resetWipeArm();
       if (!(closeOpts && closeOpts.preserveCoverDraft)) {
         coverFlow.clearCoverLensDraft();
       }

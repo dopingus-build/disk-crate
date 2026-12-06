@@ -12,6 +12,7 @@ export async function runPwaE2e(env) {
     appOrigin,
     workerBaseUrl,
     appUrlWithSync,
+    db,
     scannerRequestLog
   } = env;
 
@@ -46,11 +47,11 @@ export async function runPwaE2e(env) {
     }, { timeout: 15000 });
 
     const swCacheState = await page.evaluate(async () => {
-      const hasShell = await caches.has('disk-crate-app-shell-v1');
+      const hasShell = await caches.has('disk-crate-app-shell-v2');
       const hasScanner = await caches.has('disk-crate-scanner-assets-v1');
       let cachedCount = 0;
       if (hasShell) {
-        const bucket = await caches.open('disk-crate-app-shell-v1');
+        const bucket = await caches.open('disk-crate-app-shell-v2');
         cachedCount = (await bucket.keys()).length;
       }
       return { hasShell, hasScanner, cachedCount };
@@ -82,8 +83,87 @@ export async function runPwaE2e(env) {
     await ctx.setOffline(true);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#albumGrid .cd-card');
+    await page.waitForSelector('#offlineBadge:not(.hidden)');
     await page.waitForFunction((expected) => document.getElementById('progressBadge')?.textContent === expected, onlineProgress);
+    await page.waitForFunction(
+      () => (document.getElementById('syncStatusPill')?.textContent || '').includes('Offline — saved locally'),
+      null,
+      { timeout: 10000 }
+    );
+
+    const offlineTarget = await page.evaluate(() => {
+      const btn = document.querySelector('#albumGrid .check-btn[data-action="toggle-acq"]');
+      const beforeStorage = {};
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.endsWith('_checklist_v2')) beforeStorage[k] = localStorage.getItem(k);
+      }
+      return btn ? { id: btn.getAttribute('data-id'), wasChecked: btn.classList.contains('checked'), beforeStorage } : null;
+    });
+    assert.ok(offlineTarget && offlineTarget.id, 'Expected at least one toggleable Hunt card while offline');
+
+    await page.click(`#albumGrid .check-btn[data-action="toggle-acq"][data-id="${offlineTarget.id}"]`);
+    await page.waitForFunction(
+      () => (document.getElementById('syncStatusPill')?.textContent || '').includes('Pending...'),
+      null,
+      { timeout: 5000 }
+    );
+    await page.waitForFunction(
+      () => (document.getElementById('syncStatusPill')?.textContent || '').includes('Offline — saved locally'),
+      null,
+      { timeout: 10000 }
+    );
+
+    const localAfterOfflineToggle = await page.evaluate(({ id, beforeStorage }) => {
+      let changedKey = null;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.endsWith('_checklist_v2') && localStorage.getItem(k) !== beforeStorage[k]) {
+          changedKey = k;
+          break;
+        }
+      }
+      if (!changedKey) return null;
+      const raw = localStorage.getItem(changedKey);
+      let checked = false;
+      try {
+        const parsed = JSON.parse(raw || '{}');
+        checked = Array.isArray(parsed)
+          ? Boolean(parsed.find((e) => e && e.id === id)?.checked)
+          : Boolean(parsed && parsed[id]);
+      } catch {}
+      return {
+        prefix: changedKey.replace(/_checklist_v2$/, ''),
+        checked
+      };
+    }, { id: offlineTarget.id, beforeStorage: offlineTarget.beforeStorage });
+    assert.ok(localAfterOfflineToggle && localAfterOfflineToggle.prefix, 'Expected localStorage checklist key update offline');
+    assert.equal(localAfterOfflineToggle.checked, !offlineTarget.wasChecked);
+
+    const beforeCloudRows = db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+    const beforeCloudState = beforeCloudRows[0] ? JSON.parse(beforeCloudRows[0].state_json) : { catalogs: {} };
+    assert.equal(
+      Boolean(beforeCloudState.catalogs?.[localAfterOfflineToggle.prefix]?.checklist?.[offlineTarget.id]),
+      offlineTarget.wasChecked,
+      'Offline checklist toggle must not sync to SQLite while offline'
+    );
+
     await ctx.setOffline(false);
+    await page.waitForSelector('#offlineBadge.hidden', { state: 'attached' });
+    await page.waitForFunction(
+      () => (document.getElementById('syncStatusPill')?.textContent || '').includes('Synced'),
+      null,
+      { timeout: 10000 }
+    );
+
+    const afterCloudRows = db.queryRaw("SELECT state_json FROM user_state WHERE github_id = '1001'");
+    assert.equal(afterCloudRows.length, 1);
+    const afterCloudState = JSON.parse(afterCloudRows[0].state_json);
+    assert.equal(
+      Boolean(afterCloudState.catalogs?.[localAfterOfflineToggle.prefix]?.checklist?.[offlineTarget.id]),
+      !offlineTarget.wasChecked,
+      'Reconnecting online must auto-flush offline Hunt toggle into SQLite without extra clicks'
+    );
 
     // 5. Android Share Target handoff (?share_title + ?share_text) strips params, opens Scanner in Cover/Lens review, and resolves KSCL-737 on mobile 375x812
     await page.setViewportSize({ width: 375, height: 812 });

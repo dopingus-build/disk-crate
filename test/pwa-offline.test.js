@@ -95,9 +95,15 @@ describe('PWA manifest, icons, HTML meta tags, and Pages staging', () => {
     assert.ok(svg.includes('<svg') && svg.includes('viewBox="0 0 512 512"'));
 
     const html = readAppHtml();
+    assert.ok(html.includes('<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />'));
+    assert.ok(html.includes('id="offlineBadge"'));
     assert.ok(html.includes('<meta id="themeColorMeta" name="theme-color" content="#11100f" />'));
     assert.ok(html.includes('<link rel="manifest" href="./manifest.webmanifest" />'));
     assert.ok(html.includes('<link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />'));
+    for (const cssFile of ['styles.css', 'modals.css', 'scanner.css']) {
+      const cssSrc = fs.readFileSync(path.join(ROOT_DIR, 'css', cssFile), 'utf8');
+      assert.ok(cssSrc.includes('env(safe-area-inset-'), `Expected safe-area-inset support in css/${cssFile}`);
+    }
     for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerScanner), false);
     }
@@ -130,7 +136,7 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.deepEqual(await sw.activateCleanup(null), []);
 
     const caches = makeMockCaches();
-    await caches.open('disk-crate-app-shell-v0');
+    await caches.open('disk-crate-app-shell-v1');
     await caches.open('disk-crate-scanner-assets-v1');
     await caches.open('unrelated-bucket');
 
@@ -142,9 +148,9 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app.js'));
 
     const deleted = await sw.activateCleanup(caches);
-    assert.deepEqual(deleted, ['disk-crate-app-shell-v0']);
+    assert.deepEqual(deleted, ['disk-crate-app-shell-v1']);
     assert.deepEqual((await caches.keys()).sort(), [
-      'disk-crate-app-shell-v1',
+      'disk-crate-app-shell-v2',
       'disk-crate-scanner-assets-v1',
       'unrelated-bucket'
     ]);
@@ -389,5 +395,95 @@ describe('App PWA theme-color, Service Worker registration, and Android share_ta
     await emptyShareApp.flush();
     assert.equal(emptyShareApp.elements.get('scannerModal'), undefined);
     assert.equal(emptyShareApp.loadedDynamicAssets.length, 0);
+  });
+
+  it('shows Reload toast on Service Worker updates when controlled, ignores first install, and handles reg.waiting', async () => {
+    const firstListeners = {};
+    const firstRegListeners = {};
+    const firstInstalling = {
+      state: 'installing',
+      addEventListener(type, fn) {
+        if (type === 'statechange') firstListeners.state = fn;
+      }
+    };
+    const firstApp = await bootApp({
+      catalogObject: makeValidRemoteCatalog(),
+      origin: 'https://dopingus-build.github.io',
+      pathname: '/disk-crate/',
+      extraNavigator: {
+        serviceWorker: {
+          controller: null,
+          addEventListener(type, fn) { firstListeners[type] = fn; },
+          register() {
+            return Promise.resolve({
+              installing: firstInstalling,
+              addEventListener(type, fn) { firstRegListeners[type] = fn; }
+            });
+          }
+        }
+      }
+    });
+    if (firstRegListeners.updatefound) firstRegListeners.updatefound();
+    firstInstalling.state = 'installed';
+    if (firstListeners.state) firstListeners.state();
+    if (firstListeners.controllerchange) firstListeners.controllerchange();
+    assert.equal(firstApp.elements.get('toastActionBtn').classList.contains('hidden'), true);
+
+    const ctrlListeners = {};
+    const regListeners = {};
+    const workerListeners = {};
+    const installingWorker = {
+      state: 'installing',
+      addEventListener(type, fn) { workerListeners[type] = fn; }
+    };
+    const controlledApp = await bootApp({
+      catalogObject: makeValidRemoteCatalog(),
+      origin: 'https://dopingus-build.github.io',
+      pathname: '/disk-crate/',
+      extraNavigator: {
+        serviceWorker: {
+          controller: {},
+          addEventListener(type, fn) { ctrlListeners[type] = fn; },
+          register() {
+            return Promise.resolve({
+              installing: installingWorker,
+              addEventListener(type, fn) { regListeners[type] = fn; }
+            });
+          }
+        }
+      }
+    });
+    let reloadCount = 0;
+    controlledApp.window.location.reload = () => { reloadCount++; };
+
+    regListeners.updatefound();
+    installingWorker.state = 'installing';
+    workerListeners.statechange();
+    assert.equal(controlledApp.elements.get('toastActionBtn').classList.contains('hidden'), true);
+
+    installingWorker.state = 'installed';
+    workerListeners.statechange();
+    assert.equal(controlledApp.elements.get('toastActionBtn').classList.contains('hidden'), false);
+    assert.equal(controlledApp.elements.get('toastActionBtn').textContent, 'Reload');
+
+    // Duplicate controllerchange does not re-trigger after updateToastShown = true
+    ctrlListeners.controllerchange();
+    await controlledApp.clickElement('toastActionBtn');
+    assert.equal(reloadCount, 1);
+
+    // Waiting worker already present on registration triggers immediately
+    const waitingApp = await bootApp({
+      catalogObject: makeValidRemoteCatalog(),
+      origin: 'https://dopingus-build.github.io',
+      pathname: '/disk-crate/',
+      extraNavigator: {
+        serviceWorker: {
+          controller: {},
+          addEventListener() {},
+          register() { return Promise.resolve({ waiting: {} }); }
+        }
+      }
+    });
+    assert.equal(waitingApp.elements.get('toastActionBtn').textContent, 'Reload');
   });
 });

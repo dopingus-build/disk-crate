@@ -9,7 +9,7 @@
   display: none;
   flex-direction: column;
   justify-content: space-between;
-  padding: 14px;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px));
   overflow-y: auto;
   overflow-x: hidden;
 }

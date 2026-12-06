@@ -530,6 +530,7 @@ async function bootSystemClient(sys, {
   }
 
   const navObj = {
+    onLine: !(offlineRef && offlineRef.offline),
     clipboard: {
       async writeText(txt) {
         copiedTexts.push(txt);
@@ -666,6 +667,16 @@ async function bootSystemClient(sys, {
     async triggerVisibilityChange(nextState) {
       documentStub.visibilityState = nextState;
       for (const fn of docListeners.visibilitychange || []) fn({});
+      await settle();
+    },
+    async setOnlineState(isOnline) {
+      const online = Boolean(isOnline);
+      navObj.onLine = online;
+      if (offlineRef) offlineRef.offline = !online;
+      const evtName = online ? 'online' : 'offline';
+      for (const fn of winListeners[evtName] || []) {
+        await fn({});
+      }
       await settle();
     }
   };
