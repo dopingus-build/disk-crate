@@ -65,6 +65,7 @@ describe('HTML entrypoint generalization & script wiring', () => {
       '<script src="./js/app-media.js" defer></script>',
       '<script src="./js/app-collection-modals.js" defer></script>',
       '<script src="./js/app-catalog-loader.js" defer></script>',
+      '<script src="./js/app-lightbox.js" defer></script>',
       '<script src="./js/app.js" defer></script>'
     ];
 
@@ -1432,5 +1433,112 @@ describe('Priority and Recommended Shops rendering', () => {
     assert.equal(backupModal.classList.contains('open'), true);
     backupModal.dispatchEvent({ type: 'click', target: backupModal });
     assert.equal(backupModal.classList.contains('open'), false);
+  });
+
+  it('supports Hunt Backup JSON download, file upload, Undo restore, and search input debounce', async () => {
+    const sampleCatalog = JSON.parse(fs.readFileSync(SAMPLE_CATALOG_PATH, 'utf8'));
+    const downloads = [];
+    class MockBlob {
+      constructor(parts, opts) {
+        this.text = parts.join('');
+        this.type = opts && opts.type ? opts.type : '';
+      }
+    }
+    const app = await bootApp({
+      catalogObject: sampleCatalog,
+      searchDebounceMs: 35,
+      indexedDBImpl: makeLocalIdb({ stores: new Map() })
+    });
+
+    // Download JSON without Blob/URL falls back to clipboard copyText
+    await app.clickElement('backupBtn');
+    await app.clickElement('downloadBackupBtn');
+    assert.equal(app.elements.get('toast').textContent, 'Copied Hunt backup JSON');
+
+    // Download JSON with Blob + URL triggers hunt-backup.json download
+    app.window.Blob = MockBlob;
+    app.window.URL = {
+      createObjectURL(blob) {
+        downloads.push(blob);
+        return 'blob:hunt-backup-1';
+      },
+      revokeObjectURL() {}
+    };
+    await app.clickElement('downloadBackupBtn');
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].type, 'application/json');
+    assert.equal(app.elements.get('toast').textContent, 'Downloaded hunt-backup.json');
+
+    // Load file into #backupTextarea via #uploadBackupBtn + #huntBackupFileInput (success & unreadable error)
+    await app.clickElement('uploadBackupBtn');
+    const fileInput = app.elements.get('huntBackupFileInput');
+    fileInput.files = [{
+      name: 'my-hunt.json',
+      async text() {
+        return JSON.stringify({ checklist: { 'cd-01': true }, covers: {}, viewMode: 'single' });
+      }
+    }];
+    fileInput.dispatchEvent({ type: 'change', target: fileInput });
+    await app.flush();
+    assert.ok(app.elements.get('toast').textContent.includes('Loaded my-hunt.json'));
+    assert.ok(app.elements.get('backupTextarea').value.includes('cd-01'));
+
+    fileInput.files = [{
+      name: 'broken.json',
+      async text() { throw new Error('unreadable'); }
+    }];
+    fileInput.dispatchEvent({ type: 'change', target: fileInput });
+    await app.flush();
+    assert.equal(app.elements.get('toast').textContent, 'Failed to read JSON file');
+
+    // Non-object JSON array rejected cleanly
+    app.elements.get('backupTextarea').value = '[1, 2, 3]';
+    await app.clickElement('importBackupBtn');
+    assert.equal(app.elements.get('toast').textContent, 'Invalid JSON format');
+
+    // Valid import sets 1 / N with single view, then Undo toast reverts cleanly to 0 / N and grid view
+    const initialProgress = app.elements.get('progressBadge').textContent;
+    app.elements.get('backupTextarea').value = JSON.stringify({
+      checklist: { 'cd-01': true },
+      covers: {},
+      viewMode: 'single'
+    });
+    await app.clickElement('importBackupBtn');
+    assert.equal(app.elements.get('viewModeLabel').textContent, 'Grid View');
+    assert.equal(app.elements.get('toastActionBtn').textContent, 'Undo');
+    assert.equal(app.elements.get('toastActionBtn').classList.contains('hidden'), false);
+    await app.clickElement('toastActionBtn');
+    assert.equal(app.elements.get('progressBadge').textContent, initialProgress);
+    assert.equal(app.elements.get('viewModeLabel').textContent, '1-Col View');
+    assert.equal(app.elements.get('toast').textContent, 'Restored previous backup');
+
+    // Search debounce: rapid inputs coalesce while Enter flushes immediately and Clear resets immediately
+    const searchEl = app.elements.get('searchInput');
+    const albumGridEl = app.elements.get('albumGrid');
+    const emptyStateEl = app.elements.get('emptyState');
+    const beforeGrid = albumGridEl.innerHTML;
+    searchEl.value = 'xyznomatch_1';
+    searchEl.dispatchEvent({ type: 'input', target: searchEl });
+    // Before 35ms debounce fires, grid still holds previous visible render
+    assert.equal(albumGridEl.classList.contains('hidden'), false);
+    assert.equal(emptyStateEl.classList.contains('hidden'), true);
+    assert.equal(albumGridEl.innerHTML, beforeGrid);
+
+    searchEl.value = 'no_match_final';
+    searchEl.dispatchEvent({ type: 'input', target: searchEl });
+    searchEl.dispatchEvent({ type: 'keydown', key: 'Enter', target: searchEl });
+    assert.equal(albumGridEl.classList.contains('hidden'), true);
+    assert.equal(emptyStateEl.classList.contains('hidden'), false);
+
+    await app.clickElement('clearSearchBtn');
+    assert.equal(albumGridEl.classList.contains('hidden'), false);
+    assert.equal(emptyStateEl.classList.contains('hidden'), true);
+
+    // Normal debounced search fires after timeout
+    searchEl.value = 'xyznomatch_timer';
+    searchEl.dispatchEvent({ type: 'input', target: searchEl });
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(albumGridEl.classList.contains('hidden'), true);
+    assert.equal(emptyStateEl.classList.contains('hidden'), false);
   });
 });

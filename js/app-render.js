@@ -1085,6 +1085,35 @@
     bar.classList.remove('hidden');
   }
 
+  function downloadTextFile(filename, mimeType, textContent) {
+    try {
+      if (typeof Blob === 'function' && typeof window !== 'undefined' && window.URL && typeof window.URL.createObjectURL === 'function') {
+        const blob = new Blob([textContent], { type: mimeType });
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        if (typeof window.URL.revokeObjectURL === 'function') window.URL.revokeObjectURL(url);
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function readUploadedTextFile(file) {
+    if (!file) return Promise.reject(new Error('No file selected'));
+    if (typeof file.text === 'function') return file.text();
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || '')); };
+      reader.onerror = function () { reject(new Error('Failed to read file')); };
+      reader.readAsText(file);
+    });
+  }
+
   const exported = {
     DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
     PAGE_SIZE_OPTIONS: PAGE_SIZE_OPTIONS,
@@ -1117,7 +1146,9 @@
     renderCategoryPills: renderCategoryPills,
     buildCardHTML: buildCardHTML,
     renderLightbox: renderLightbox,
-    renderCollectionStats: renderCollectionStats
+    renderCollectionStats: renderCollectionStats,
+    downloadTextFile: downloadTextFile,
+    readUploadedTextFile: readUploadedTextFile
   };
 
   if (root) {

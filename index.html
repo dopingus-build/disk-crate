@@ -468,8 +468,13 @@
         Copy this JSON to transfer your acquired checkmarks and custom cover variants between devices or browsers.
       </p>
       <textarea id="backupTextarea" class="backup-textarea" spellcheck="false" aria-label="Checklist and covers backup JSON"></textarea>
-      <div class="badges-wrap modal-actions--end">
-        <button id="copyBackupBtn" type="button" class="btn">Copy JSON</button>
+      <input id="huntBackupFileInput" type="file" accept=".json,application/json" class="hidden" />
+      <div class="badges-wrap modal-actions--between">
+        <div class="badges-wrap">
+          <button id="copyBackupBtn" type="button" class="btn">Copy JSON</button>
+          <button id="downloadBackupBtn" type="button" class="btn">Download JSON</button>
+          <button id="uploadBackupBtn" type="button" class="btn">Load File</button>
+        </div>
         <button id="importBackupBtn" type="button" class="btn btn-primary">Import &amp; Restore</button>
       </div>
     </div>
@@ -642,6 +647,7 @@
   <script src="./js/app-media.js" defer></script>
   <script src="./js/app-collection-modals.js" defer></script>
   <script src="./js/app-catalog-loader.js" defer></script>
+  <script src="./js/app-lightbox.js" defer></script>
   <script src="./js/app.js" defer></script>
 </body>
 </html>

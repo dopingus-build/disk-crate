@@ -267,7 +267,7 @@ function buildCorsHeaders(request, env) {
 function jsonResponse(body, status, extraHeaders) {
   const headers = Object.assign(
     { 'Content-Type': 'application/json; charset=utf-8' },
-    SECURITY_HEADERS,
+    NO_STORE_HEADERS,
     extraHeaders || {}
   );
   return new Response(JSON.stringify(body), { status: status, headers: headers });

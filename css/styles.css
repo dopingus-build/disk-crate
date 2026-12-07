@@ -1081,3 +1081,67 @@ textarea:focus-visible {
   color: var(--text-primary);
   font-weight: 700;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  body {
+    background: var(--print-bg);
+    color: var(--print-ink);
+  }
+
+  .skip-link,
+  .header-actions,
+  .controls-bar,
+  .mode-switcher,
+  .digital-note-banner,
+  .compact-count-bar,
+  .batch-action-bar,
+  .pager-bar,
+  .modal-backdrop,
+  .toast,
+  #catalogLoaderScreen,
+  .check-btn,
+  .refresh-cover-btn,
+  .var-cycle-btn,
+  .btn {
+    display: none !important;
+  }
+
+  header {
+    position: static;
+    background: var(--print-bg);
+    color: var(--print-ink);
+    border-bottom: 1px solid var(--print-border);
+  }
+
+  .brand-sub,
+  .collection-stats-bar,
+  .cd-card,
+  .single-card {
+    background: var(--print-bg);
+    color: var(--print-ink);
+    border-color: var(--print-border);
+    box-shadow: none;
+  }
+
+  .collection-stat-chip {
+    background: var(--print-bg);
+    border-color: var(--print-border);
+    color: var(--print-muted);
+  }
+
+  .cd-card,
+  .single-card {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

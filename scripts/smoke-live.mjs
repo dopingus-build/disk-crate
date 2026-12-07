@@ -21,7 +21,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(html.includes('manifest.webmanifest'), 'Expected PWA manifest link in live HTML');
     assert.ok(html.includes('name="theme-color"'), 'Expected theme-color meta tag in live HTML');
 
-    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-worker-client.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerPath), false, `index.html must not statically load ${eagerPath} on startup`);
     }
 
@@ -49,6 +49,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       '<script src="./js/app-media.js" defer></script>',
       '<script src="./js/app-collection-modals.js" defer></script>',
       '<script src="./js/app-catalog-loader.js" defer></script>',
+      '<script src="./js/app-lightbox.js" defer></script>',
       '<script src="./js/app.js" defer></script>'
     ];
     let lastIdx = -1;
@@ -76,6 +77,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/app-media.js',
       'js/app-collection-modals.js',
       'js/app-catalog-loader.js',
+      'js/app-lightbox.js',
       'js/app.js',
       'js/validate.js',
       'js/storage.js',
@@ -88,6 +90,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/scanner-hud.js',
       'js/scanner-cover-flow.js',
       'js/scanner-camera.js',
+      'js/scanner-worker-client.js',
       'js/scanner-ui.js',
       'js/scanner-bridge.js',
       'js/scanner-worker.js',

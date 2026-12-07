@@ -216,12 +216,33 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC.waitForSelector('#lightboxModal', { state: 'hidden' });
       await pageC.setViewportSize({ width: 1280, height: 800 });
 
-      // Backup & Restore modal export + import + SQLite sync
+      // Backup & Restore modal download, import, Undo toast, re-import + SQLite sync
       await clickHeaderTool(pageC, '#backupBtn');
       await pageC.waitForSelector('#backupModal.open');
+      const [huntDownload] = await Promise.all([
+        pageC.waitForEvent('download'),
+        pageC.click('#downloadBackupBtn')
+      ]);
+      assert.equal(huntDownload.suggestedFilename(), 'hunt-backup.json');
+      const huntDlStream = await huntDownload.createReadStream();
+      const huntDlChunks = [];
+      for await (const chunk of huntDlStream) huntDlChunks.push(chunk);
+      const huntDlJson = JSON.parse(Buffer.concat(huntDlChunks).toString('utf8'));
+      assert.equal(huntDlJson.checklist['sheet-cpca-1004'], true);
+
       const backupPayload = JSON.parse(await pageC.inputValue('#backupTextarea'));
       assert.equal(backupPayload.checklist['sheet-cpca-1004'], true);
       backupPayload.checklist['sheet-kscl-737'] = true;
+      await pageC.fill('#backupTextarea', JSON.stringify(backupPayload));
+      await pageC.click('#importBackupBtn');
+      await pageC.waitForSelector('#backupModal', { state: 'hidden' });
+      await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '2 / 3');
+      await pageC.waitForSelector('#toastActionBtn:not(.hidden)');
+      await pageC.click('#toastActionBtn');
+      await pageC.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '1 / 3');
+
+      await clickHeaderTool(pageC, '#backupBtn');
+      await pageC.waitForSelector('#backupModal.open');
       await pageC.fill('#backupTextarea', JSON.stringify(backupPayload));
       await pageC.click('#importBackupBtn');
       await pageC.waitForSelector('#backupModal', { state: 'hidden' });

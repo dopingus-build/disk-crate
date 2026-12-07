@@ -103,8 +103,8 @@ async function handleFetch(request, env) {
   }
 
   if (url.pathname === '/api/status') {
-    if (method !== 'GET') return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, corsHeaders);
-    return handleStatus(env, corsHeaders, nowMs);
+    if (method !== 'GET') return jsonResponse({ ok: false, error: 'Method not allowed' }, 405, privateCorsHeaders);
+    return handleStatus(env, privateCorsHeaders, nowMs);
   }
 
   if (url.pathname === '/api/state') {

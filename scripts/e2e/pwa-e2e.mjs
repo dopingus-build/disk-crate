@@ -47,11 +47,11 @@ export async function runPwaE2e(env) {
     }, { timeout: 15000 });
 
     const swCacheState = await page.evaluate(async () => {
-      const hasShell = await caches.has('disk-crate-app-shell-v4');
+      const hasShell = await caches.has('disk-crate-app-shell-v5');
       const hasScanner = await caches.has('disk-crate-scanner-assets-v1');
       let cachedCount = 0;
       if (hasShell) {
-        const bucket = await caches.open('disk-crate-app-shell-v4');
+        const bucket = await caches.open('disk-crate-app-shell-v5');
         cachedCount = (await bucket.keys()).length;
       }
       return { hasShell, hasScanner, cachedCount };

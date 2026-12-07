@@ -637,3 +637,14 @@
   border: 1px solid var(--status-info-border);
   color: var(--status-info-ink);
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .cd-card,
+  .cd-card:hover,
+  .cd-card:hover .art-slot img,
+  .spinner {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
+}

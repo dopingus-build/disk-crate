@@ -161,6 +161,7 @@ describe('CORS origin checks and preflight handling', () => {
     assert.equal(secondOriginStatus.headers.get('Vary'), 'Origin');
     assert.equal(secondOriginStatus.headers.get('X-Content-Type-Options'), 'nosniff');
     assert.equal(secondOriginStatus.headers.get('Referrer-Policy'), 'no-referrer');
+    assert.equal(secondOriginStatus.headers.get('Cache-Control'), 'no-store');
 
     const preflightEvil = await workerFetch(
       new Request('https://sync.example/api/state', {
@@ -371,15 +372,19 @@ describe('State API (/api/state GET/PUT), validation, and size guards', () => {
     const oauthStateJwt = await signToken({ purpose: 'oauth_state', nonce: 'xyz' }, TEST_JWT_SECRET, 600);
 
     // 404 & 405
-    assert.equal((await workerFetch(new Request('https://sync.example/unknown'), env)).status, 404);
-    assert.equal(
-      (await workerFetch(new Request('https://sync.example/api/state', { method: 'DELETE', headers: { Origin: DEFAULT_ORIGIN } }), env)).status,
-      405
-    );
-    assert.equal(
-      (await workerFetch(new Request('https://sync.example/api/status', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN } }), env)).status,
-      405
-    );
+    const notFoundRes = await workerFetch(new Request('https://sync.example/unknown'), env);
+    assert.equal(notFoundRes.status, 404);
+    assert.equal(notFoundRes.headers.get('Cache-Control'), 'no-store');
+    assert.equal(notFoundRes.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(notFoundRes.headers.get('Referrer-Policy'), 'no-referrer');
+
+    const badStateMethod = await workerFetch(new Request('https://sync.example/api/state', { method: 'DELETE', headers: { Origin: DEFAULT_ORIGIN } }), env);
+    assert.equal(badStateMethod.status, 405);
+    assert.equal(badStateMethod.headers.get('Cache-Control'), 'no-store');
+
+    const badStatusMethod = await workerFetch(new Request('https://sync.example/api/status', { method: 'POST', headers: { Origin: DEFAULT_ORIGIN } }), env);
+    assert.equal(badStatusMethod.status, 405);
+    assert.equal(badStatusMethod.headers.get('Cache-Control'), 'no-store');
 
     // 401 checks
     assert.equal(

@@ -19,6 +19,7 @@ const DOM_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-dom.js');
 const HUD_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-hud.js');
 const COVER_FLOW_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-cover-flow.js');
 const CAMERA_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-camera.js');
+const WORKER_CLIENT_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-worker-client.js');
 const UI_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-ui.js');
 const BRIDGE_PATH = path.join(__dirname, '..', '..', 'js', 'scanner-bridge.js');
 
@@ -26,7 +27,7 @@ function runScannerUiInSandbox(sandbox, opts) {
   const ctx = vm.isContext(sandbox) ? sandbox : vm.createContext(sandbox);
   const paths = opts && opts.skipDeps
     ? [UI_PATH]
-    : [DOM_PATH, HUD_PATH, COVER_FLOW_PATH, CAMERA_PATH, UI_PATH];
+    : [DOM_PATH, HUD_PATH, COVER_FLOW_PATH, CAMERA_PATH, WORKER_CLIENT_PATH, UI_PATH];
   for (const filePath of paths) {
     vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: filePath });
   }
@@ -96,6 +97,6 @@ function makeMemoryStorage() {
 
 module.exports = {
   dbMod, scannerManagerMod, scannerDecodersMod, scannerWorkerMod,
-  DECODERS_PATH, MANAGER_PATH, DOM_PATH, HUD_PATH, COVER_FLOW_PATH, CAMERA_PATH, UI_PATH, BRIDGE_PATH,
+  DECODERS_PATH, MANAGER_PATH, DOM_PATH, HUD_PATH, COVER_FLOW_PATH, CAMERA_PATH, WORKER_CLIENT_PATH, UI_PATH, BRIDGE_PATH,
   makeMockCacheStorage, makeMemoryStorage, runScannerUiInSandbox
 };

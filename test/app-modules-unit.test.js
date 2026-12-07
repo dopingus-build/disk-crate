@@ -11,9 +11,11 @@ const appRenderMod = require('../js/app-render.js');
 const appSyncMod = require('../js/app-sync.js');
 const appCollectionModalsMod = require('../js/app-collection-modals.js');
 const appCatalogLoaderMod = require('../js/app-catalog-loader.js');
+const appLightboxMod = require('../js/app-lightbox.js');
 const scannerBridgeMod = require('../js/scanner-bridge.js');
 const scannerCoverFlowMod = require('../js/scanner-cover-flow.js');
 const scannerCameraMod = require('../js/scanner-camera.js');
+const scannerWorkerClientMod = require('../js/scanner-worker-client.js');
 
 function createEventTargetStub(extra = {}) {
   const listeners = new Map();
@@ -1661,5 +1663,295 @@ describe('Extracted frontend module unit tests', () => {
     vmBox.window = vmBox;
     vm.runInNewContext(fs.readFileSync(camPath, 'utf8'), vmBox, { filename: camPath });
     assert.equal(typeof vmBox.DiskCrate.scannerCamera.createScannerCameraController, 'function');
+  });
+
+  it('covers appRender file I/O helpers and js/app-lightbox.js edge branches and VM alias', async () => {
+    await assert.rejects(() => appRenderMod.readUploadedTextFile(null), /No file selected/);
+    assert.equal(await appRenderMod.readUploadedTextFile({ async text() { return 'direct'; } }), 'direct');
+
+    await withPatchedGlobals(
+      {
+        FileReader: class MockFR {
+          readAsText(f) {
+            queueMicrotask(() => {
+              if (f.fail) this.onerror();
+              else {
+                this.result = 'via-fr';
+                this.onload();
+              }
+            });
+          }
+        },
+        window: {},
+        Blob: function BrokenBlob() { throw new Error('no blob'); }
+      },
+      async () => {
+        assert.equal(await appRenderMod.readUploadedTextFile({}), 'via-fr');
+        await assert.rejects(() => appRenderMod.readUploadedTextFile({ fail: true }), /Failed to read file/);
+        assert.equal(appRenderMod.downloadTextFile('a.json', 'application/json', '{}'), false);
+      }
+    );
+
+    const els = new Map();
+    const getEl = (id) => els.get(id) || null;
+    const bodyChildren = [];
+    const mockDoc = {
+      getElementById: getEl,
+      createElement: () => ({ href: '', download: '', click() {} }),
+      body: {
+        appendChild: (c) => bodyChildren.push(c),
+        removeChild: () => {}
+      }
+    };
+    let filtered = [];
+    let activeCache = {};
+    let state = { lightboxIndex: 0, acquiredMap: {} };
+    let colMode = false;
+    let renderCalls = [];
+    let toasts = [];
+    let syncPushCount = 0;
+    let persistCount = 0;
+
+    await withPatchedGlobals({ document: mockDoc }, async () => {
+      const ctrl = appLightboxMod.createAppLightboxController({
+        getModules: () => ({
+          coverResolver: {
+            escapeHTML: (s) => s,
+            escapeAttr: (s) => s,
+            buildJewelCaseDataURI: () => 'data:svg,'
+          },
+          appRender: {
+            sharedModalFocus: { openModal() {}, closeModal() {} },
+            renderLightbox: (opts) => renderCalls.push(opts.direction)
+          },
+          mediaCtrl: {
+            enqueueCoverLookup() {},
+            syncTrackUiForLightboxItem() {},
+            attachImageErrorHandlers() {},
+            triggerCarouselAnimation() {},
+            getActiveVariant: () => null,
+            handlePerEntryRefresh: () => {},
+            refreshCardDOM() {}
+          }
+        }),
+        getState: () => ({
+          state,
+          isCollectionMode: () => colMode,
+          getFilteredAlbums: () => filtered,
+          getActiveCoverCache: () => activeCache,
+          syncPageToLightboxItem() {}
+        }),
+        setLightboxIndex: (n) => { state.lightboxIndex = n; },
+        toggleAcquired: (id) => { toasts.push('acq:' + id); },
+        persistOwnedCoverChange: () => { persistCount++; },
+        saveCoverCache: () => {},
+        scheduleCloudPush: () => { syncPushCount++; },
+        copyText: (t) => toasts.push('copy:' + t),
+        showToast: (m) => toasts.push(m),
+        buildCoverInnerHTML: () => '',
+        getHuntCrossRef: () => null,
+        renderLightboxTracksPanel: () => {}
+      });
+
+      // Missing DOM & empty filter safe no-ops
+      ctrl.openLightbox(0);
+      ctrl.stepLightbox(1);
+      ctrl.closeLightbox();
+      ctrl.saveCustomCover();
+      ctrl.bindEvents();
+
+      for (const id of [
+        'lightboxModal', 'closeLightboxBtn', 'lbPrevBtn', 'lbNextBtn',
+        'lbCatalogBtn', 'lbAcquireBtn', 'lbRefreshCoverBtn', 'lbToggleCustomBtn',
+        'saveCustomCoverBtn', 'customCoverInput', 'customCoverLabel', 'customCoverDrawer',
+        'lbCoverFrame'
+      ]) {
+        els.set(id, createEventTargetStub());
+      }
+      ctrl.bindEvents();
+
+      filtered = [{ id: 'it1', regCatNo: 'CAT-1' }, { id: 'it2', catalog: 'CAT-2' }];
+      ctrl.openLightbox(0);
+      assert.equal(renderCalls.at(-1), 'flip');
+      // Already open -> step direction
+      ctrl.openLightbox(1);
+      assert.equal(renderCalls.at(-1), 'next');
+      ctrl.openLightbox(0);
+      assert.equal(renderCalls.at(-1), 'prev');
+
+      // Custom cover save in Hunt & Collection modes
+      els.get('customCoverInput').value = 'https://img.test/a.jpg';
+      els.get('customCoverLabel').value = '通常盤 Regular';
+      await els.get('saveCustomCoverBtn').dispatch('click');
+      assert.equal(syncPushCount, 1);
+
+      colMode = true;
+      els.get('customCoverInput').value = 'https://img.test/b.jpg';
+      await els.get('saveCustomCoverBtn').dispatch('click');
+      assert.equal(persistCount, 1);
+
+      // Button actions & touch swipes (horizontal vs vertical ignore)
+      await els.get('lbCatalogBtn').dispatch('click');
+      await els.get('lbAcquireBtn').dispatch('click');
+      await els.get('lbRefreshCoverBtn').dispatch('click');
+      await els.get('lbToggleCustomBtn').dispatch('click');
+      assert.equal(els.get('customCoverDrawer').classList.contains('open'), true);
+
+      await els.get('lbCoverFrame').dispatch('touchstart', { changedTouches: [] });
+      await els.get('lbCoverFrame').dispatch('touchstart', { changedTouches: [{ screenX: 200, screenY: 100 }] });
+      await els.get('lbCoverFrame').dispatch('touchend', { changedTouches: [{ screenX: 180, screenY: 220 }] });
+      assert.equal(state.lightboxIndex, 0);
+      await els.get('lbCoverFrame').dispatch('touchend', { changedTouches: [{ screenX: 100, screenY: 102 }] });
+      assert.equal(state.lightboxIndex, 1);
+      await els.get('closeLightboxBtn').dispatch('click');
+      assert.equal(els.get('lightboxModal').classList.contains('open'), false);
+    });
+
+    const lbPath = path.join(__dirname, '..', 'js', 'app-lightbox.js');
+    const lbBox = { CDHunt: {} };
+    lbBox.window = lbBox;
+    vm.runInNewContext(fs.readFileSync(lbPath, 'utf8'), lbBox, { filename: lbPath });
+    assert.equal(typeof lbBox.DiskCrate.appLightbox.createAppLightboxController, 'function');
+  });
+
+  it('covers js/scanner-worker-client.js init, ORT errors, embed promises, worker errors, and VM alias', async () => {
+    let manager = null;
+    let manifest = null;
+    let activeCaps = { nativeEan13: true };
+    let scanMode = 'spine';
+    let hudStatuses = [];
+    let spineStatuses = [];
+    let coverStatuses = [];
+    let frameErrors = 0;
+    let summaryUpdates = 0;
+    let detectorShouldThrow = false;
+    let workerShouldThrowTerminate = false;
+    let lastWorker = null;
+
+    class MockWorker {
+      constructor() {
+        lastWorker = this;
+        this.posted = [];
+      }
+      postMessage(msg, transfer) {
+        this.posted.push({ msg, transfer });
+        if (workerShouldThrowTerminate && msg && msg.type === 'shutdown') {
+          throw new Error('shutdown err');
+        }
+      }
+      terminate() {
+        if (workerShouldThrowTerminate) throw new Error('terminate err');
+      }
+    }
+
+    const client = scannerWorkerClientMod.createScannerWorkerClient({
+      root: {},
+      getContext: () => ({
+        WorkerCtor: MockWorker,
+        globalObj: {
+          BarcodeDetector: class MockDetector {
+            constructor() {
+              if (detectorShouldThrow) throw new Error('detector boom');
+            }
+          }
+        }
+      }),
+      getManagerMod: () => ({ detectCapabilities: async () => activeCaps }),
+      getManager: () => manager,
+      getManifest: () => manifest,
+      getActiveCaps: () => activeCaps,
+      setActiveCaps: (c) => { activeCaps = c; },
+      getScanMode: () => scanMode,
+      isNavigatorOnline: () => true,
+      setHudStatus: (m) => hudStatuses.push(m),
+      setLivePill: () => {},
+      setSpineLiveStatus: (m, err) => spineStatuses.push({ m, err: Boolean(err) }),
+      setCoverStatus: (m, err) => coverStatuses.push({ m, err: Boolean(err) }),
+      updateCoverIndexSummaryText: () => { summaryUpdates++; },
+      onFrameResult: () => {},
+      onFrameError: () => { frameErrors++; }
+    });
+
+    // Missing manager/manifest -> returns false safely
+    assert.equal(await client.initScannerWorkerFromCache(), false);
+    assert.equal(await client.initOcrInWorkerFromCache(), false);
+    assert.equal(await client.initCoverInWorkerFromCache(), false);
+    assert.equal(client.postMessage({ type: 'noop' }), false);
+    assert.equal(await client.requestCoverEmbed(null, 1, 1), null);
+
+    // Missing ORT pack or files
+    manager = {
+      readCachedFileBytes: async (p) => (p.includes('shell') ? new Uint8Array([1, 2]) : null)
+    };
+    manifest = {
+      packs: [{ id: 'engine-shell', required: true, available: true, files: [{ path: 'shell.wasm', sha256: 'a' }] }]
+    };
+
+    // BarcodeDetector throws -> falls back gracefully
+    detectorShouldThrow = true;
+    const initP = client.initScannerWorkerFromCache();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(lastWorker);
+    lastWorker.onmessage({ data: { type: 'ready', engineVersion: 1, ping: 301 } });
+    assert.equal(await initP, true);
+    assert.equal(client.getNativeDetector(), null);
+    assert.equal(client.getBarcodeEngine(), 'manual-only');
+
+    // Missing ORT runtime bytes -> initOcr / initCover return false
+    assert.equal(await client.readOrtRuntimeBytes([]), null);
+    manifest.packs.push({ id: 'onnx-runtime', available: true, files: [] });
+    assert.equal(await client.readOrtRuntimeBytes(manifest.packs), null);
+    manifest.packs.push({
+      id: 'catno-ocr',
+      available: true,
+      files: [{ path: 'm_det.onnx', sha256: 'd' }, { path: 'm_rec.onnx', sha256: 'r' }, { path: 'd.txt', sha256: 't' }]
+    });
+    assert.equal(await client.initOcrInWorkerFromCache(), false);
+
+    // Cover init missing .onnx or missing cached bytes
+    manifest.packs.push({ id: 'cover-embed', available: true, files: [] });
+    assert.equal(await client.initCoverInWorkerFromCache(), false);
+    manifest.packs[manifest.packs.length - 1] = {
+      id: 'cover-embed',
+      available: true,
+      files: [{ path: 'clip.onnx', sha256: 'c' }]
+    };
+    assert.equal(await client.initCoverInWorkerFromCache(), false);
+
+    // Worker error & onerror settle pending promises and embed requests in both spine and cover modes
+    manager.readCachedFileBytes = async (p) => new Uint8Array(p.endsWith('.txt') ? [65] : [1, 2, 3]);
+    manifest.packs[1] = {
+      id: 'onnx-runtime',
+      available: true,
+      files: [{ path: 'ort.js', sha256: 'j' }, { path: 'ort.wasm', sha256: 'w' }]
+    };
+
+    const coverReadyP = client.initCoverInWorkerFromCache();
+    await new Promise((r) => setTimeout(r, 10));
+    lastWorker.onmessage({ data: { type: 'cover-ready', provider: 'wasm' } });
+    assert.equal(await coverReadyP, true);
+    assert.equal(summaryUpdates, 1);
+
+    const embP = client.requestCoverEmbed(new Uint8ClampedArray([1, 2, 3, 4]), 1, 1);
+    scanMode = 'cover';
+    lastWorker.onmessage({ data: { type: 'error', error: 'bad frame' } });
+    assert.equal(frameErrors, 1);
+    assert.equal(await embP, null);
+    assert.ok(coverStatuses.at(-1).err);
+
+    // Terminate with throwing shutdown & terminate
+    workerShouldThrowTerminate = true;
+    const ocrFailP = client.initOcrInWorkerFromCache();
+    await new Promise((r) => setTimeout(r, 10));
+    client.terminateWorker();
+    assert.equal(await ocrFailP, false);
+    assert.equal(client.getActiveWorker(), null);
+
+    // VM CDHunt alias check
+    const wcPath = path.join(__dirname, '..', 'js', 'scanner-worker-client.js');
+    const wcBox = { CDHunt: {} };
+    wcBox.window = wcBox;
+    vm.runInNewContext(fs.readFileSync(wcPath, 'utf8'), wcBox, { filename: wcPath });
+    assert.equal(typeof wcBox.DiskCrate.scannerWorkerClient.createScannerWorkerClient, 'function');
   });
 });

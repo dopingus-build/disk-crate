@@ -15,7 +15,6 @@
     let currentContext = Object.assign({}, baseOpts);
     let activeManager = null;
     let activeManifest = null;
-    let activeWorker = null;
     let sampleTimer = null;
     let frameInFlight = false;
     let squareReticle = false;
@@ -23,27 +22,16 @@
     let lifecycleBound = false;
 
     let activeCaps = { getUserMedia: false, Worker: false, WebAssembly: false, caches: false, nativeEan13: false };
-    let nativeDetector = null;
-    let workerBarcodeEngine = 'manual-only';
     let scanMode = 'barcode';
     let spineOrientation = 'auto';
     let spineAutoAngleIdx = 0;
     let spineEmptyVerticalCount = 0;
     let spineVerticalFlip = false;
-    let workerOcrReady = false;
-    let workerOcrPromise = null;
     let spineOptInPending = false;
     let spineDebugOpen = false;
     let lastSpineCropMeta = null;
     let lastSpineDebugImg = null;
-    let workerCoverReady = false;
-    let workerCoverPromise = null;
     let coverOptInPending = false;
-    let pendingInitResolve = null;
-    let pendingOcrResolve = null;
-    let pendingCoverResolve = null;
-    const pendingEmbedResolvers = new Map();
-    let embedRequestSeq = 0;
     let spineConsensus = null;
     let soundEnabled = false;
     let scanCooldown = null;
@@ -140,13 +128,6 @@
       } catch (e) {}
     }
 
-    function rejectPendingEmbeds() {
-      pendingEmbedResolvers.forEach(function (resFn) {
-        resFn(null);
-      });
-      pendingEmbedResolvers.clear();
-    }
-
     function teardownWorkerAndCamera() {
       cameraCtrl.stopCameraOnly();
       cameraPausedReason = '';
@@ -156,13 +137,7 @@
       lastPillCode = '';
       setPauseOverlayVisible(false);
       updateResumeScanBtn();
-      nativeDetector = null;
-      workerBarcodeEngine = 'manual-only';
-      workerOcrReady = false;
-      workerOcrPromise = null;
       spineOptInPending = false;
-      workerCoverReady = false;
-      workerCoverPromise = null;
       coverOptInPending = false;
       spineAutoAngleIdx = 0;
       spineEmptyVerticalCount = 0;
@@ -170,35 +145,7 @@
       lastSpineCropMeta = null;
       lastSpineDebugImg = null;
       if (spineConsensus && typeof spineConsensus.clear === 'function') spineConsensus.clear();
-      if (pendingInitResolve) {
-        const resFn = pendingInitResolve;
-        pendingInitResolve = null;
-        resFn(false);
-      }
-      if (pendingOcrResolve) {
-        const resOcr = pendingOcrResolve;
-        pendingOcrResolve = null;
-        resOcr(false);
-      }
-      if (pendingCoverResolve) {
-        const resCov = pendingCoverResolve;
-        pendingCoverResolve = null;
-        resCov(false);
-      }
-      rejectPendingEmbeds();
-      if (activeWorker) {
-        try {
-          if (typeof activeWorker.postMessage === 'function') {
-            activeWorker.postMessage({ type: 'shutdown' });
-          }
-        } catch (e) {}
-        try {
-          if (typeof activeWorker.terminate === 'function') {
-            activeWorker.terminate();
-          }
-        } catch (e) {}
-        activeWorker = null;
-      }
+      workerClient.terminateWorker();
     }
 
     let wipeArmed = false;
@@ -250,7 +197,7 @@
           debugImg: lastSpineDebugImg,
           cropMeta: lastSpineCropMeta,
           currentZoom: cameraCtrl.getZoomInfo().currentZoom,
-          workerOcrReady: workerOcrReady,
+          workerOcrReady: workerClient.isOcrReady(),
           spineOrientation: spineOrientation
         },
         ocrBoxes, cands, cons, dbg, luma
@@ -390,11 +337,11 @@
         updateScanModeUi();
       }
       if (!isOpen || activePanel !== 'viewfinder') return false;
-      if (!activeWorker) {
-        await initScannerWorkerFromCache();
+      if (!workerClient.getActiveWorker()) {
+        await workerClient.initScannerWorkerFromCache();
       }
       const started = await cameraCtrl.startCamera();
-      if (wasCollapsed && scanMode === 'cover' && !workerCoverReady) {
+      if (wasCollapsed && scanMode === 'cover' && !workerClient.isCoverReady()) {
         await switchScanMode('cover');
       }
       return started;
@@ -596,340 +543,87 @@
       }
     }
 
-    async function initScannerWorkerFromCache() {
-      if (!activeManager || !activeManifest) return false;
-      if (activeWorker) return true;
-
-      const reqPack = (activeManifest.packs || []).find(function (p) { return p && p.required && p.available !== false; });
-      const wasmFile = reqPack && Array.isArray(reqPack.files) ? reqPack.files[0] : null;
-      if (!wasmFile) return false;
-
-      const wasmBytes = await activeManager.readCachedFileBytes(wasmFile.path, wasmFile.sha256);
-      if (!wasmBytes) return false;
-
-      const WorkerCtor = currentContext.WorkerCtor || (root && root.Worker);
-      if (typeof WorkerCtor !== 'function') {
-        setHudStatus('Worker API unavailable — manual code lookup active');
-        return false;
+    function handleWorkerFrameResult(msg) {
+      frameInFlight = false;
+      if (scanPaused || cameraPausedReason) return;
+      const cntEl = getEl('scannerFrameCounter');
+      if (cntEl) cntEl.textContent = String(msg.framesProcessed || 0) + ' frames';
+      const hasNativeDetector = Boolean(workerClient.getNativeDetector());
+      if (msg.mode === 'spine') {
+        setHudStatus('Spine OCR Live (' + spineOrientation + ') · ' + (msg.hint || 'ready') + ' (luma ' + (msg.luma !== undefined ? msg.luma : 0) + ')');
+      } else {
+        const decoderTag = msg.barcodeEngine === 'zxing-wasm'
+          ? 'ZXing'
+          : hasNativeDetector
+            ? 'Native'
+            : 'Shell';
+        setHudStatus(
+          'WASM Live (' + decoderTag + ') · ' + (msg.hint || 'ready') + ' (luma ' + (msg.luma !== undefined ? msg.luma : 0) + ')'
+        );
       }
+      setLightHint(msg.hint);
+      setLivePill(isNavigatorOnline() ? 'live' : 'offline');
 
-      const managerMod = getManagerMod();
-      const caps = managerMod && typeof managerMod.detectCapabilities === 'function'
-        ? await managerMod.detectCapabilities(currentContext.globalObj || root)
-        : activeCaps;
-      activeCaps = caps;
-
-      nativeDetector = null;
-      if (caps.nativeEan13) {
-        const gObj = currentContext.globalObj || root;
-        const DetectorCtor = (gObj && gObj.BarcodeDetector) || (typeof BarcodeDetector === 'function' ? BarcodeDetector : null);
-        if (typeof DetectorCtor === 'function') {
-          try {
-            nativeDetector = new DetectorCtor({ formats: ['ean_13', 'ean_8', 'upc_a'] });
-          } catch (e) {
-            nativeDetector = null;
-          }
-        }
-      }
-
-      let barcodeJsBytes = null;
-      let barcodeWasmBytes = null;
-      const bcPack = (activeManifest.packs || []).find(function (p) {
-        return p && p.id === 'barcode-wasm' && p.available !== false && Array.isArray(p.files) && p.files.length >= 2;
-      });
-      if (!nativeDetector && bcPack) {
-        const jsFile = bcPack.files.find(function (f) { return String(f.path).endsWith('.js'); });
-        const bcWasmFile = bcPack.files.find(function (f) { return String(f.path).endsWith('.wasm'); });
-        if (jsFile && bcWasmFile) {
-          barcodeJsBytes = await activeManager.readCachedFileBytes(jsFile.path, jsFile.sha256);
-          barcodeWasmBytes = await activeManager.readCachedFileBytes(bcWasmFile.path, bcWasmFile.sha256);
-        }
-      }
-
-      const workerUrl = currentContext.workerUrl || './js/scanner-worker.js';
-      const worker = new WorkerCtor(workerUrl);
-      activeWorker = worker;
-
-      return new Promise(function (resolve) {
-        pendingInitResolve = resolve;
-
-        worker.onmessage = function (ev) {
-          const msg = ev && ev.data ? ev.data : {};
-          if (msg.type === 'ready') {
-            workerBarcodeEngine = msg.barcodeEngine || (nativeDetector ? 'native-barcode-detector' : 'manual-only');
-            const engineNote = workerBarcodeEngine === 'zxing-wasm'
-              ? ' · ZXing Barcode Ready'
-              : workerBarcodeEngine === 'native-barcode-detector'
-                ? ' · Native Barcode Ready'
-                : '';
-            setHudStatus('WASM Shell v' + (msg.engineVersion || 1) + ' Ready (ping ' + (msg.ping || 301) + ')' + engineNote);
-            setLivePill(isNavigatorOnline() ? 'live' : 'offline');
-            if (pendingInitResolve) {
-              const fn = pendingInitResolve;
-              pendingInitResolve = null;
-              fn(true);
-            }
-          } else if (msg.type === 'ocr-ready') {
-            workerOcrReady = true;
-            setHudStatus('PP-OCRv4 Spine OCR Ready (' + (msg.provider || 'wasm') + ')');
-            setSpineLiveStatus('PP-OCRv4 Ready — aim spine inside strip');
-            if (pendingOcrResolve) {
-              const fnOcr = pendingOcrResolve;
-              pendingOcrResolve = null;
-              fnOcr(true);
-            }
-          } else if (msg.type === 'cover-ready') {
-            workerCoverReady = true;
-            setHudStatus('MobileCLIP-S0 Cover Matcher Ready (' + (msg.provider || 'wasm') + ')');
-            coverFlow.updateCoverIndexSummaryText();
-            if (pendingCoverResolve) {
-              const fnCov = pendingCoverResolve;
-              pendingCoverResolve = null;
-              fnCov(true);
-            }
-          } else if (msg.type === 'cover-embedded') {
-            const embResolve = pendingEmbedResolvers.get(msg.requestId);
-            if (embResolve) {
-              pendingEmbedResolvers.delete(msg.requestId);
-              embResolve({
-                vectors: msg.vectors || {},
-                dims: msg.dims || 0,
-                ms: msg.ms || 0
-              });
-            }
-          } else if (msg.type === 'frame-result') {
-            frameInFlight = false;
-            if (scanPaused || cameraPausedReason) return;
-            const cntEl = getEl('scannerFrameCounter');
-            if (cntEl) cntEl.textContent = String(msg.framesProcessed || 0) + ' frames';
-            if (msg.mode === 'spine') {
-              setHudStatus('Spine OCR Live (' + spineOrientation + ') · ' + (msg.hint || 'ready') + ' (luma ' + (msg.luma !== undefined ? msg.luma : 0) + ')');
-            } else {
-              const decoderTag = msg.barcodeEngine === 'zxing-wasm'
-                ? 'ZXing'
-                : nativeDetector
-                  ? 'Native'
-                  : 'Shell';
-              setHudStatus(
-                'WASM Live (' + decoderTag + ') · ' + (msg.hint || 'ready') + ' (luma ' + (msg.luma !== undefined ? msg.luma : 0) + ')'
-              );
-            }
-            setLightHint(msg.hint);
-            setLivePill(isNavigatorOnline() ? 'live' : 'offline');
-
-            if (msg.mode === 'spine') {
-              const ocrBoxes = Array.isArray(msg.ocrBoxes) ? msg.ocrBoxes : [];
-              const decMod = getDecodersMod();
-              const cands = decMod && typeof decMod.extractSpineCatalogCandidates === 'function'
-                ? decMod.extractSpineCatalogCandidates(ocrBoxes)
-                : [];
-              const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
-              const angleNow = getActiveSpineAngle();
-              const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
-              let spineAutoPaused = false;
-              if (cons && cons.confirmed) {
-                hud.handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
-                  fromLiveCamera: true,
-                  forceCodeType: 'catno',
-                  skipBatchEnqueue: true
-                });
-                setCodePill(cons.confirmed.code, cons.confirmed.code);
-                spineAutoPaused = true;
-              } else if (cons && cons.tentative) {
-                setCodePill('Reading: ' + cons.tentative.code + '…', cons.tentative.code);
-              } else {
-                const pillEl = getEl('scannerCodePill');
-                if (pillEl && pillEl.textContent.indexOf('Reading:') === 0) {
-                  setCodePill(hud.getLastHudCode());
-                }
-              }
-              const unconfirmableRead = cands.length === 0 || (
-                !(cons && cons.confirmed) &&
-                (cands[0].score < 0.55 || (cons && cons.tentative && cons.tentative.hits >= 2))
-              );
-              if (unconfirmableRead && (spineOrientation === 'auto' || spineOrientation === 'vertical')) {
-                spineEmptyVerticalCount++;
-                const flipThresh = spineOrientation === 'auto' && cands.length === 0 ? 1 : 2;
-                if (spineEmptyVerticalCount >= flipThresh) {
-                  spineEmptyVerticalCount = 0;
-                  if (spineOrientation === 'auto') spineAutoAngleIdx = (spineAutoAngleIdx + 1) % 3;
-                  else spineVerticalFlip = !spineVerticalFlip;
-                  if (spineConsensus) spineConsensus.clear();
-                }
-              } else {
-                spineEmptyVerticalCount = 0;
-              }
-              const boxPreview = ocrBoxes.slice(0, 3).map(function (b) { return '"' + b.text + '"'; }).join(' ');
-              const unit = ocrBoxes.length === 1 ? ' box' : ' boxes';
-              const summaryText = ocrBoxes.length
-                ? dbg.ms + 'ms · ' + ocrBoxes.length + unit + ' · ' + boxPreview + (cands.length ? ' → ' + cands[0].code : ' (no catno)')
-                : dbg.ms + 'ms · 0 boxes (det ' + dbg.detMaxProb + ', ' + angleNow + '°)';
-              setSpineLiveStatus(spineAutoPaused ? summaryText + ' · Paused' : summaryText);
-              renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, Math.round(msg.luma || 0));
-              if (spineAutoPaused) {
-                setScanPaused(true);
-              }
-            } else {
-              const matches = Array.isArray(msg.matches) ? msg.matches : [];
-              matches.forEach(function (m) {
-                if (m && m.code) {
-                  hud.handleDetectedCode(m.code, m.source || 'zxing-wasm', { fromLiveCamera: true });
-                }
-              });
-            }
-          } else if (msg.type === 'error') {
-            frameInFlight = false;
-            const errTxt = msg.error || 'Unknown error';
-            setHudStatus('Worker Error: ' + errTxt);
-            rejectPendingWorkerOps(errTxt, 'Worker error: ');
-          }
-        };
-
-        function rejectPendingWorkerOps(errTxt, prefix) {
-          if (scanMode === 'spine') setSpineLiveStatus(prefix + errTxt, true);
-          else if (scanMode === 'cover') setCoverStatus(prefix + errTxt, true);
-          if (pendingInitResolve) {
-            const fnErr = pendingInitResolve;
-            pendingInitResolve = null;
-            fnErr(false);
-          }
-          if (pendingOcrResolve) {
-            const fnOcrErr = pendingOcrResolve;
-            pendingOcrResolve = null;
-            fnOcrErr(false);
-          }
-          if (pendingCoverResolve) {
-            const fnCovErr = pendingCoverResolve;
-            pendingCoverResolve = null;
-            fnCovErr(false);
-          }
-          rejectPendingEmbeds();
-        }
-
-        worker.onerror = function (err) {
-          frameInFlight = false;
-          const failTxt = err && err.message ? err.message : 'Load error';
-          setHudStatus('Worker Failed: ' + failTxt);
-          rejectPendingWorkerOps(failTxt, 'Worker failed: ');
-        };
-
-        const initMsg = {
-          type: 'init',
-          wasmBytes: new Uint8Array(wasmBytes.slice(0)),
-          nativeEan13: !!caps.nativeEan13
-        };
-        if (barcodeJsBytes && barcodeWasmBytes) {
-          initMsg.barcodeJsBytes = new Uint8Array(barcodeJsBytes.slice(0));
-          initMsg.barcodeWasmBytes = new Uint8Array(barcodeWasmBytes.slice(0));
-        }
-        worker.postMessage(initMsg);
-      });
-    }
-
-    async function readOrtRuntimeBytes(packs) {
-      const ortPack = packs.find(function (p) { return p && p.id === 'onnx-runtime' && p.available !== false; });
-      if (!ortPack) return null;
-      const ortFiles = ortPack.files;
-      const ortJsFile = ortFiles.find(function (f) { return String(f.path).endsWith('.js'); });
-      const ortWasmFile = ortFiles.find(function (f) { return String(f.path).endsWith('.wasm'); });
-      if (!ortJsFile || !ortWasmFile) return null;
-      const pair = await Promise.all([
-        activeManager.readCachedFileBytes(ortJsFile.path, ortJsFile.sha256),
-        activeManager.readCachedFileBytes(ortWasmFile.path, ortWasmFile.sha256)
-      ]);
-      if (!pair[0] || !pair[1]) return null;
-      return { ortJsBytes: pair[0], ortWasmBytes: pair[1] };
-    }
-
-    async function initOcrInWorkerFromCache() {
-      if (workerOcrReady) return true;
-      if (workerOcrPromise) return workerOcrPromise;
-      if (!activeManager || !activeManifest || !activeWorker) return false;
-
-      const packs = activeManifest.packs;
-      const ocrPack = packs.find(function (p) { return p && p.id === 'catno-ocr' && p.available !== false; });
-      if (!ocrPack) return false;
-
-      workerOcrPromise = (async function () {
-        const ort = await readOrtRuntimeBytes(packs);
-        const ocrFiles = ocrPack.files;
-        const detFile = ocrFiles.find(function (f) { return String(f.path).indexOf('_det') !== -1; });
-        const recFile = ocrFiles.find(function (f) { return String(f.path).indexOf('_rec') !== -1; });
-        const dictFile = ocrFiles.find(function (f) { return String(f.path).endsWith('.txt'); });
-        if (!ort || !detFile || !recFile || !dictFile) return false;
-
-        const loaded = await Promise.all([
-          activeManager.readCachedFileBytes(detFile.path, detFile.sha256),
-          activeManager.readCachedFileBytes(recFile.path, recFile.sha256),
-          activeManager.readCachedFileBytes(dictFile.path, dictFile.sha256)
-        ]);
-        if (loaded.some(function (b) { return !b; })) return false;
-
-        const dictText = new TextDecoder().decode(new Uint8Array(loaded[2]));
-        return new Promise(function (resolve) {
-          pendingOcrResolve = resolve;
-          activeWorker.postMessage({
-            type: 'init-ocr',
-            ortJsBytes: new Uint8Array(ort.ortJsBytes.slice(0)),
-            ortWasmBytes: new Uint8Array(ort.ortWasmBytes.slice(0)),
-            detModelBytes: new Uint8Array(loaded[0].slice(0)),
-            recModelBytes: new Uint8Array(loaded[1].slice(0)),
-            dictText: dictText
+      if (msg.mode === 'spine') {
+        const ocrBoxes = Array.isArray(msg.ocrBoxes) ? msg.ocrBoxes : [];
+        const decMod = getDecodersMod();
+        const cands = decMod && typeof decMod.extractSpineCatalogCandidates === 'function'
+          ? decMod.extractSpineCatalogCandidates(ocrBoxes)
+          : [];
+        const dbg = msg.ocrDebug || { detW: 0, detH: 0, detMaxProb: 0, rawBoxCount: 0, recBoxCount: ocrBoxes.length, ms: 0 };
+        const angleNow = getActiveSpineAngle();
+        const cons = spineConsensus ? spineConsensus.pushFrame(cands, Date.now(), currentContext.lookupCodeLocally) : null;
+        let spineAutoPaused = false;
+        if (cons && cons.confirmed) {
+          hud.handleDetectedCode(cons.confirmed.code, 'spine-ocr', {
+            fromLiveCamera: true,
+            forceCodeType: 'catno',
+            skipBatchEnqueue: true
           });
-        });
-      })().finally(function () {
-        workerOcrPromise = null;
-      });
-      return workerOcrPromise;
-    }
+          setCodePill(cons.confirmed.code, cons.confirmed.code);
+          spineAutoPaused = true;
+        } else if (cons && cons.tentative) {
+          setCodePill('Reading: ' + cons.tentative.code + '…', cons.tentative.code);
+        } else {
+          const pillEl = getEl('scannerCodePill');
+          if (pillEl && pillEl.textContent.indexOf('Reading:') === 0) {
+            setCodePill(hud.getLastHudCode());
+          }
+        }
+        const unconfirmableRead = cands.length === 0 || (
+          !(cons && cons.confirmed) &&
+          (cands[0].score < 0.55 || (cons && cons.tentative && cons.tentative.hits >= 2))
+        );
+        if (unconfirmableRead && (spineOrientation === 'auto' || spineOrientation === 'vertical')) {
+          spineEmptyVerticalCount++;
+          const flipThresh = spineOrientation === 'auto' && cands.length === 0 ? 1 : 2;
+          if (spineEmptyVerticalCount >= flipThresh) {
+            spineEmptyVerticalCount = 0;
+            if (spineOrientation === 'auto') spineAutoAngleIdx = (spineAutoAngleIdx + 1) % 3;
+            else spineVerticalFlip = !spineVerticalFlip;
+            if (spineConsensus) spineConsensus.clear();
+          }
+        } else {
+          spineEmptyVerticalCount = 0;
+        }
+        const boxPreview = ocrBoxes.slice(0, 3).map(function (b) { return '"' + b.text + '"'; }).join(' ');
+        const unit = ocrBoxes.length === 1 ? ' box' : ' boxes';
+        const summaryText = ocrBoxes.length
+          ? dbg.ms + 'ms · ' + ocrBoxes.length + unit + ' · ' + boxPreview + (cands.length ? ' → ' + cands[0].code : ' (no catno)')
+          : dbg.ms + 'ms · 0 boxes (det ' + dbg.detMaxProb + ', ' + angleNow + '°)';
+        setSpineLiveStatus(spineAutoPaused ? summaryText + ' · Paused' : summaryText);
+        renderSpineDebugPanel(ocrBoxes, cands, cons, dbg, Math.round(msg.luma || 0));
+        if (spineAutoPaused) {
+          setScanPaused(true);
+        }
+        return;
+      }
 
-    async function initCoverInWorkerFromCache() {
-      if (workerCoverReady) return true;
-      if (workerCoverPromise) return workerCoverPromise;
-      if (!activeManager || !activeManifest || !activeWorker) return false;
-
-      const packs = activeManifest.packs;
-      const coverPack = packs.find(function (p) { return p && p.id === 'cover-embed' && p.available !== false; });
-      if (!coverPack) return false;
-
-      workerCoverPromise = (async function () {
-        const ort = await readOrtRuntimeBytes(packs);
-        const coverModelFile = (coverPack.files || []).find(function (f) { return String(f.path).endsWith('.onnx'); });
-        if (!ort || !coverModelFile) return false;
-
-        const modelBytes = await activeManager.readCachedFileBytes(coverModelFile.path, coverModelFile.sha256);
-        if (!modelBytes) return false;
-
-        return new Promise(function (resolve) {
-          pendingCoverResolve = resolve;
-          activeWorker.postMessage({
-            type: 'init-cover',
-            ortJsBytes: new Uint8Array(ort.ortJsBytes.slice(0)),
-            ortWasmBytes: new Uint8Array(ort.ortWasmBytes.slice(0)),
-            coverModelBytes: new Uint8Array(modelBytes.slice(0))
-          });
-        });
-      })().finally(function () {
-        workerCoverPromise = null;
-      });
-      return workerCoverPromise;
-    }
-
-    function requestCoverEmbed(pixels, width, height, crops) {
-      if (!activeWorker || !workerCoverReady || !pixels) return Promise.resolve(null);
-      const reqId = ++embedRequestSeq;
-      const copy = new Uint8ClampedArray(pixels);
-      return new Promise(function (resolve) {
-        pendingEmbedResolvers.set(reqId, resolve);
-        const msg = {
-          type: 'embed-cover',
-          requestId: reqId,
-          pixels: copy,
-          width: width,
-          height: height,
-          crops: crops || ['full']
-        };
-        activeWorker.postMessage(msg, [copy.buffer]);
+      const matches = Array.isArray(msg.matches) ? msg.matches : [];
+      matches.forEach(function (m) {
+        if (m && m.code) {
+          hud.handleDetectedCode(m.code, m.source || 'zxing-wasm', { fromLiveCamera: true });
+        }
       });
     }
 
@@ -1040,18 +734,18 @@
       setHudStatus('Loading ' + modeLabel + '...');
       setStatus('Loading ' + modeLabel + '...');
       if (isCover) {
-        await initCoverInWorkerFromCache();
-        if (!workerCoverReady) {
+        const coverOk = await workerClient.initCoverInWorkerFromCache();
+        if (!coverOk) {
           setCoverStatus('Front-Cover Matcher failed to initialize — open Engine Manager or retry', true);
         }
-        return { ok: workerCoverReady, mode: 'cover' };
+        return { ok: coverOk, mode: 'cover' };
       }
-      await initOcrInWorkerFromCache();
-      if (!workerOcrReady) {
+      const ocrOk = await workerClient.initOcrInWorkerFromCache();
+      if (!ocrOk) {
         setSpineLiveStatus('Spine OCR failed to initialize — open Engine Manager or retry', true);
       }
       if (sampleTimer !== null || cameraCtrl.hasActiveStream()) startFrameSamplingLoop();
-      return { ok: workerOcrReady, mode: 'spine' };
+      return { ok: ocrOk, mode: 'spine' };
     }
 
     async function enablePackMode(cfg) {
@@ -1090,8 +784,8 @@
         setStatus: setSpineLiveStatus,
         setOverlay: setSpineOptInOverlay,
         clearPending: function () { spineOptInPending = false; },
-        initFn: initOcrInWorkerFromCache,
-        isReady: function () { return workerOcrReady; },
+        initFn: function () { return workerClient.initOcrInWorkerFromCache(); },
+        isReady: function () { return workerClient.isOcrReady(); },
         afterInit: function () {
           if (sampleTimer !== null || cameraCtrl.hasActiveStream()) startFrameSamplingLoop();
         }
@@ -1108,8 +802,8 @@
         setStatus: setCoverStatus,
         setOverlay: setCoverOptInOverlay,
         clearPending: function () { coverOptInPending = false; },
-        initFn: initCoverInWorkerFromCache,
-        isReady: function () { return workerCoverReady; }
+        initFn: function () { return workerClient.initCoverInWorkerFromCache(); },
+        isReady: function () { return workerClient.isCoverReady(); }
       });
     }
 
@@ -1117,7 +811,7 @@
       showPanel('viewfinder');
       hud.renderBatchTray();
       try {
-        await initScannerWorkerFromCache();
+        await workerClient.initScannerWorkerFromCache();
         await cameraCtrl.startCamera();
         if (scanMode === 'spine' || scanMode === 'cover') {
           await switchScanMode(scanMode);
@@ -1164,9 +858,9 @@
     }
 
     async function processFrameTick() {
-      if (!isOpen || activePanel !== 'viewfinder' || !activeWorker || frameInFlight || scanPaused || cameraPausedReason) return;
+      if (!isOpen || activePanel !== 'viewfinder' || !workerClient.getActiveWorker() || frameInFlight || scanPaused || cameraPausedReason) return;
       if (scanMode === 'cover') return;
-      if (scanMode === 'spine' && (spineOptInPending || !workerOcrReady)) return;
+      if (scanMode === 'spine' && (spineOptInPending || !workerClient.isOcrReady())) return;
       const videoEl = getEl('scannerVideo');
       if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
 
@@ -1261,7 +955,8 @@
                   n++;
                 }
                 if (n > 0) sampleLuma = sum / n;
-                const needsPixels = scanMode === 'spine' || (workerBarcodeEngine === 'zxing-wasm' && !nativeDetector);
+                const nd = workerClient.getNativeDetector();
+                const needsPixels = scanMode === 'spine' || (workerClient.getBarcodeEngine() === 'zxing-wasm' && !nd);
                 if (needsPixels && data.length >= frameW * frameH * 4) {
                   pixelBuf = data;
                 }
@@ -1272,6 +967,7 @@
           }
         }
 
+        const nativeDetector = workerClient.getNativeDetector();
         if (scanMode === 'barcode' && nativeDetector && canvasEl && typeof nativeDetector.detect === 'function') {
           try {
             const detected = await nativeDetector.detect(canvasEl);
@@ -1289,7 +985,7 @@
           }
         }
 
-        if (!isOpen || !activeWorker) {
+        if (!isOpen || !workerClient.getActiveWorker()) {
           frameInFlight = false;
           return;
         }
@@ -1311,10 +1007,9 @@
           const transfer = typeof ArrayBuffer !== 'undefined' && pixelBuf.buffer instanceof ArrayBuffer
             ? [pixelBuf.buffer]
             : null;
-          if (transfer) activeWorker.postMessage(msg, transfer);
-          else activeWorker.postMessage(msg);
+          workerClient.postMessage(msg, transfer);
         } else {
-          activeWorker.postMessage(msg);
+          workerClient.postMessage(msg);
         }
       } catch (outerErr) {
         frameInFlight = false;
@@ -1863,13 +1558,36 @@
     const hudMod = resolveSiblingMod('scannerHud', 'scannerHud', './scanner-hud.js');
     const coverFlowMod = resolveSiblingMod('scannerCoverFlow', 'scannerCoverFlow', './scanner-cover-flow.js');
     const cameraMod = resolveSiblingMod('scannerCamera', 'scannerCamera', './scanner-camera.js');
+    const workerClientMod = resolveSiblingMod('scannerWorkerClient', 'scannerWorkerClient', './scanner-worker-client.js');
     if (
       !hudMod || typeof hudMod.createScannerHud !== 'function' ||
       !coverFlowMod || typeof coverFlowMod.createScannerCoverFlow !== 'function' ||
-      !cameraMod || typeof cameraMod.createScannerCameraController !== 'function'
+      !cameraMod || typeof cameraMod.createScannerCameraController !== 'function' ||
+      !workerClientMod || typeof workerClientMod.createScannerWorkerClient !== 'function'
     ) {
-      throw new Error('scanner-hud.js, scanner-cover-flow.js, scanner-camera.js, and scanner-dom.js must load before scanner-ui.js');
+      throw new Error('scanner-hud.js, scanner-cover-flow.js, scanner-camera.js, scanner-worker-client.js, and scanner-dom.js must load before scanner-ui.js');
     }
+
+    const workerClient = workerClientMod.createScannerWorkerClient({
+      root: root,
+      getContext: function () { return currentContext; },
+      getManagerMod: getManagerMod,
+      getManager: function () { return activeManager; },
+      getManifest: function () { return activeManifest; },
+      getActiveCaps: function () { return activeCaps; },
+      setActiveCaps: function (caps) { activeCaps = caps; },
+      getScanMode: function () { return scanMode; },
+      isNavigatorOnline: isNavigatorOnline,
+      setHudStatus: setHudStatus,
+      setLivePill: setLivePill,
+      setSpineLiveStatus: setSpineLiveStatus,
+      setCoverStatus: setCoverStatus,
+      updateCoverIndexSummaryText: function () {
+        if (coverFlow) coverFlow.updateCoverIndexSummaryText();
+      },
+      onFrameResult: handleWorkerFrameResult,
+      onFrameError: function () { frameInFlight = false; }
+    });
 
     const cameraCtrl = cameraMod.createScannerCameraController({
       root: root,
@@ -1940,9 +1658,9 @@
       setCoverViewfinderCollapsed: setCoverViewfinderCollapsed,
       computeViewfinderVisibleBox: computeViewfinderVisibleBox,
       getScanMode: function () { return scanMode; },
-      isWorkerCoverReady: function () { return workerCoverReady; },
-      initCoverInWorkerFromCache: initCoverInWorkerFromCache,
-      requestCoverEmbed: requestCoverEmbed,
+      isWorkerCoverReady: function () { return workerClient.isCoverReady(); },
+      initCoverInWorkerFromCache: function () { return workerClient.initCoverInWorkerFromCache(); },
+      requestCoverEmbed: function (pixels, w, h, crops) { return workerClient.requestCoverEmbed(pixels, w, h, crops); },
       hud: hud
     });
 
@@ -1950,7 +1668,7 @@
       open: open,
       close: close,
       isOpen: function () { return isOpen; },
-      getActiveWorker: function () { return activeWorker; },
+      getActiveWorker: function () { return workerClient.getActiveWorker(); },
       getManager: function () { return activeManager; },
       getBatchQueue: function () { return hud.getBatchQueue(); },
       handleDetectedCode: hud.handleDetectedCode,

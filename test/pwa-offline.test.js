@@ -40,11 +40,11 @@ function makeMockCaches() {
         },
         async match(reqOrUrl, matchOpts) {
           const key = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl.url;
-          if (store.has(key)) return store.get(key);
+          if (store.has(key)) return store.get(key).clone();
           if (matchOpts && matchOpts.ignoreSearch) {
             const targetNoQuery = key.split('?')[0];
             for (const [k, v] of store.entries()) {
-              if (k.split('?')[0] === targetNoQuery) return v;
+              if (k.split('?')[0] === targetNoQuery) return v.clone();
             }
           }
           return undefined;
@@ -104,7 +104,7 @@ describe('PWA manifest, icons, HTML meta tags, and Pages staging', () => {
       const cssSrc = fs.readFileSync(path.join(ROOT_DIR, 'css', cssFile), 'utf8');
       assert.ok(cssSrc.includes('env(safe-area-inset-'), `Expected safe-area-inset support in css/${cssFile}`);
     }
-    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-worker-client.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerScanner), false);
     }
 
@@ -136,8 +136,8 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.deepEqual(await sw.activateCleanup(null), []);
 
     const caches = makeMockCaches();
-    await caches.open('disk-crate-app-shell-v2');
     await caches.open('disk-crate-app-shell-v3');
+    await caches.open('disk-crate-app-shell-v4');
     await caches.open('disk-crate-scanner-assets-v1');
     await caches.open('unrelated-bucket');
 
@@ -148,12 +148,13 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     assert.ok(await shellBucket.match('https://example.com/disk-crate/index.html'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/theme-init.js'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app-catalog-loader.js'));
+    assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app-lightbox.js'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app.js'));
 
     const deleted = await sw.activateCleanup(caches);
-    assert.deepEqual(deleted.sort(), ['disk-crate-app-shell-v2', 'disk-crate-app-shell-v3']);
+    assert.deepEqual(deleted.sort(), ['disk-crate-app-shell-v3', 'disk-crate-app-shell-v4']);
     assert.deepEqual((await caches.keys()).sort(), [
-      'disk-crate-app-shell-v4',
+      'disk-crate-app-shell-v5',
       'disk-crate-scanner-assets-v1',
       'unrelated-bucket'
     ]);
@@ -230,6 +231,45 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
       ),
       /missing/
     );
+
+    // Lie-fi timeout fallback: slow network returns cached response quickly and refreshes cache in background
+    assert.equal(sw.NETWORK_TIMEOUT_MS, 3000);
+    await bucket.put(
+      origin + '/disk-crate/index.html',
+      new Response('<html>cached-shell</html>', { status: 200 })
+    );
+    const slowSuccess = await sw.handleFetch(
+      navReq,
+      () => new Promise((resolve) => setTimeout(() => resolve(new Response('<html>refreshed-shell</html>', { status: 200 })), 55)),
+      caches,
+      scopeUrl,
+      { networkTimeoutMs: 15 }
+    );
+    assert.equal(await slowSuccess.text(), '<html>cached-shell</html>');
+    await new Promise((r) => setTimeout(r, 75));
+    const bgUpdated = await bucket.match(origin + '/disk-crate/index.html');
+    assert.equal(await bgUpdated.text(), '<html>refreshed-shell</html>');
+
+    // Slow failing fetch after timeout returns cached response with zero unhandled rejection
+    const slowFail = await sw.handleFetch(
+      navReq,
+      () => new Promise((_resolve, reject) => setTimeout(() => reject(new Error('late timeout fail')), 40)),
+      caches,
+      scopeUrl,
+      { networkTimeoutMs: 10 }
+    );
+    assert.equal(await slowFail.text(), '<html>refreshed-shell</html>');
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Cache miss waits for slow network response normally instead of failing on timeout
+    const uncachedSlow = await sw.handleFetch(
+      { method: 'GET', mode: 'cors', url: origin + '/disk-crate/new-slow.js' },
+      () => new Promise((resolve) => setTimeout(() => resolve(new Response('slow-ok', { status: 200 })), 35)),
+      caches,
+      scopeUrl,
+      { networkTimeoutMs: 10 }
+    );
+    assert.equal(await uncachedSlow.text(), 'slow-ok');
   });
 
   it('wires ServiceWorkerGlobalScope install, activate, and fetch listeners', async () => {
@@ -243,6 +283,8 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
       URL,
       Response,
       Promise,
+      setTimeout,
+      clearTimeout,
       caches,
       registration: { scope: 'https://dopingus-build.github.io/disk-crate/' },
       skipWaiting: async () => { skippedWaiting = true; },

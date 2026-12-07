@@ -839,9 +839,11 @@ describe('Cloudflare Worker HTTP + SQLite end-to-end integration tests', () => {
     const env = await startIntegrationServers();
     t.after(() => env.close());
 
-    const statusInitial = await (
-      await fetch(`${env.workerBaseUrl}/api/status`, { headers: { Origin: ALLOWED_ORIGIN } })
-    ).json();
+    const statusHttpRes = await fetch(`${env.workerBaseUrl}/api/status`, { headers: { Origin: ALLOWED_ORIGIN } });
+    assert.equal(statusHttpRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(statusHttpRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(statusHttpRes.headers.get('cache-control'), 'no-store');
+    const statusInitial = await statusHttpRes.json();
     assert.equal(statusInitial.ok, true);
     assert.equal(statusInitial.paused, false);
     assert.deepEqual(statusInitial.sheetSync, {

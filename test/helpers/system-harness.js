@@ -24,6 +24,7 @@ const APP_SYNC_PATH = path.join(ROOT_DIR, 'js', 'app-sync.js');
 const APP_MEDIA_PATH = path.join(ROOT_DIR, 'js', 'app-media.js');
 const APP_COLLECTION_MODALS_PATH = path.join(ROOT_DIR, 'js', 'app-collection-modals.js');
 const APP_CATALOG_LOADER_PATH = path.join(ROOT_DIR, 'js', 'app-catalog-loader.js');
+const APP_LIGHTBOX_PATH = path.join(ROOT_DIR, 'js', 'app-lightbox.js');
 const APP_PATH = path.join(ROOT_DIR, 'js', 'app.js');
 const SCHEMA_PATH = path.join(ROOT_DIR, 'worker', 'schema.sql');
 const SAMPLE_CATALOG_PATH = path.join(ROOT_DIR, 'docs', 'sample-catalog.json');
@@ -602,6 +603,7 @@ async function bootSystemClient(sys, {
   const ns = context.DiskCrate || context.CDHunt;
   ns.config.syncApiUrl = sys.workerBaseUrl;
   ns.config.syncDebounceMs = syncDebounceMs;
+  ns.config.searchDebounceMs = 0;
   ns.config.mbTrackMinIntervalMs = 0;
   for (const filePath of [
     SYNC_PATH,
@@ -612,6 +614,7 @@ async function bootSystemClient(sys, {
     APP_MEDIA_PATH,
     APP_COLLECTION_MODALS_PATH,
     APP_CATALOG_LOADER_PATH,
+    APP_LIGHTBOX_PATH,
     APP_PATH
   ]) {
     vm.runInContext(fs.readFileSync(filePath, 'utf8'), context, { filename: filePath });

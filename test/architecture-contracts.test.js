@@ -95,13 +95,19 @@ describe('Architecture & Hygiene Contracts', () => {
       );
     }
 
+    const stylesCss = fs.readFileSync(path.join(cssDir, 'styles.css'), 'utf8');
+    const cardsCss = fs.readFileSync(path.join(cssDir, 'cards.css'), 'utf8');
+    assert.ok(stylesCss.includes('@media print'), 'Expected @media print stylesheet rules in css/styles.css');
+    assert.ok(stylesCss.includes('prefers-reduced-motion: reduce'), 'Expected prefers-reduced-motion in css/styles.css');
+    assert.ok(cardsCss.includes('prefers-reduced-motion: reduce'), 'Expected prefers-reduced-motion in css/cards.css');
+
     const html = fs.readFileSync(path.join(ROOT_DIR, 'index.html'), 'utf8');
     assert.equal(/\bstyle\s*=/i.test(html), false, 'index.html must not contain inline style= attributes');
 
     const jsDir = path.join(ROOT_DIR, 'js');
     const allJsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
     const scannerJsFiles = allJsFiles.filter((f) => /^scanner-.*\.js$/.test(f));
-    assert.ok(scannerJsFiles.length >= 8, 'Expected modular scanner-*.js files in js/');
+    assert.ok(scannerJsFiles.length >= 9, 'Expected modular scanner-*.js files in js/');
     for (const file of allJsFiles) {
       const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
       assert.equal(/\bstyle\s*=/i.test(src), false, `js/${file} must not contain inline style= attributes`);
@@ -120,7 +126,7 @@ describe('Architecture & Hygiene Contracts', () => {
         `scripts/smoke-live.mjs must verify core asset ${plainPath}`
       );
     }
-    for (const requiredCheck of ['scanner-camera.js', 'x-content-type-options', 'style-src']) {
+    for (const requiredCheck of ['scanner-camera.js', 'scanner-worker-client.js', 'x-content-type-options', 'style-src']) {
       assert.ok(smokeSrc.includes(requiredCheck), `scripts/smoke-live.mjs must check ${requiredCheck}`);
     }
   });
@@ -161,7 +167,7 @@ describe('Architecture & Hygiene Contracts', () => {
 
     // Zero inline <script> blocks in index.html
     const scriptTags = html.match(/<script\b[^>]*>/gi) || [];
-    assert.equal(scriptTags.length, 16, 'Expected 1 sync theme-init script + 15 deferred core scripts');
+    assert.equal(scriptTags.length, 17, 'Expected 1 sync theme-init script + 16 deferred core scripts');
     for (const tag of scriptTags) {
       assert.match(tag, /\bsrc\s*=/i, `Inline script prohibited in index.html: ${tag}`);
       if (tag.includes('./js/theme-init.js')) {

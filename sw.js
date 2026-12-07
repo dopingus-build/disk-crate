@@ -1,14 +1,15 @@
 /**
  * @fileoverview Zero-dependency offline app-shell Service Worker for Disk Crate.
  * Precaches ONLY core non-scanner shell assets (0 KB of scanner JS/CSS/WASM on startup).
- * Uses network-first with Cache Storage fallback (`disk-crate-app-shell-v3`) and leaves
+ * Uses network-first with Cache Storage fallback (`disk-crate-app-shell-v5`) and leaves
  * `/scanner-assets/` exclusively under `scanner-manager.js` (`disk-crate-scanner-assets-v1`).
  */
 (function (root) {
   'use strict';
 
-  const APP_SHELL_CACHE = 'disk-crate-app-shell-v4';
+  const APP_SHELL_CACHE = 'disk-crate-app-shell-v5';
   const APP_SHELL_PREFIX = 'disk-crate-app-shell-';
+  const NETWORK_TIMEOUT_MS = 3000;
   const CORE_PRECACHE_PATHS = [
     './',
     './index.html',
@@ -36,6 +37,7 @@
     './js/app-media.js',
     './js/app-collection-modals.js',
     './js/app-catalog-loader.js',
+    './js/app-lightbox.js',
     './js/app.js'
   ];
 
@@ -92,30 +94,71 @@
     return true;
   }
 
-  async function handleFetch(request, fetchFn, cachesApi, scopeUrl) {
+  async function matchCachedEntry(cachesApi, request, isNavigate, base) {
+    if (!cachesApi || typeof cachesApi.open !== 'function') return null;
+    try {
+      const cache = await cachesApi.open(APP_SHELL_CACHE);
+      if (isNavigate) {
+        return (
+          (await cache.match(new URL('./index.html', base).href)) ||
+          (await cache.match(new URL('./', base).href)) ||
+          null
+        );
+      }
+      return (await cache.match(request, { ignoreSearch: true })) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function handleFetch(request, fetchFn, cachesApi, scopeUrl, opts) {
     const base = resolveScopeUrl(scopeUrl);
     const isNavigate = request.mode === 'navigate';
-    try {
-      const response = await fetchFn(request);
-      if (response && response.ok && cachesApi && typeof cachesApi.open === 'function') {
-        const cache = await cachesApi.open(APP_SHELL_CACHE);
-        const cacheKey = isNavigate ? new URL('./index.html', base).href : request;
-        await cache.put(cacheKey, response.clone());
-      }
-      return response;
-    } catch (err) {
-      if (cachesApi && typeof cachesApi.open === 'function') {
-        const cache = await cachesApi.open(APP_SHELL_CACHE);
-        if (isNavigate) {
-          const cachedNav =
-            (await cache.match(new URL('./index.html', base).href)) ||
-            (await cache.match(new URL('./', base).href));
-          if (cachedNav) return cachedNav;
-        } else {
-          const cachedAsset = await cache.match(request, { ignoreSearch: true });
-          if (cachedAsset) return cachedAsset;
+    const timeoutMs = opts && typeof opts.networkTimeoutMs === 'number'
+      ? opts.networkTimeoutMs
+      : NETWORK_TIMEOUT_MS;
+    const cached = await matchCachedEntry(cachesApi, request, isNavigate, base);
+
+    const livePromise = Promise.resolve()
+      .then(function () { return fetchFn(request); })
+      .then(async function (response) {
+        if (response && response.ok && cachesApi && typeof cachesApi.open === 'function') {
+          try {
+            const cache = await cachesApi.open(APP_SHELL_CACHE);
+            const cacheKey = isNavigate ? new URL('./index.html', base).href : request;
+            await cache.put(cacheKey, response.clone());
+          } catch (e) {}
         }
+        return response;
+      });
+
+    if (cached && timeoutMs > 0) {
+      let timer = null;
+      let timedOut = false;
+      const timeoutPromise = new Promise(function (resolve) {
+        timer = setTimeout(function () {
+          timedOut = true;
+          resolve(null);
+        }, timeoutMs);
+      });
+      try {
+        const winner = await Promise.race([livePromise, timeoutPromise]);
+        if (timer !== null) clearTimeout(timer);
+        if (timedOut || !winner) {
+          livePromise.catch(function () {});
+          return cached;
+        }
+        return winner;
+      } catch (err) {
+        if (timer !== null) clearTimeout(timer);
+        return cached;
       }
+    }
+
+    try {
+      return await livePromise;
+    } catch (err) {
+      if (cached) return cached;
       throw err;
     }
   }
@@ -169,6 +212,7 @@
   const exported = {
     APP_SHELL_CACHE: APP_SHELL_CACHE,
     APP_SHELL_PREFIX: APP_SHELL_PREFIX,
+    NETWORK_TIMEOUT_MS: NETWORK_TIMEOUT_MS,
     CORE_PRECACHE_PATHS: CORE_PRECACHE_PATHS,
     resolveScopeUrl: resolveScopeUrl,
     installPrecache: installPrecache,

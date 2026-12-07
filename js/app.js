@@ -18,13 +18,14 @@
   const appMediaMod = DiskCrate.appMedia || null;
   const appCollectionModalsMod = DiskCrate.appCollectionModals || null;
   const appCatalogLoaderMod = DiskCrate.appCatalogLoader || null;
+  const appLightboxMod = DiskCrate.appLightbox || null;
   const validateCatalog = window.validateCatalog || DiskCrate.validateCatalog;
   const normalizeCatalogUrl = window.normalizeCatalogUrl || DiskCrate.normalizeCatalogUrl || function (u) {
     return String(u || '').trim();
   };
 
-  if (!storage || !coverResolver || !appRender || !appSyncMod || !appMediaMod || !appCollectionModalsMod || !appCatalogLoaderMod) {
-    throw new Error('Required DiskCrate modules (storage, coverResolver, appRender, appSync, appMedia, appCollectionModals, appCatalogLoader) are not loaded.');
+  if (!storage || !coverResolver || !appRender || !appSyncMod || !appMediaMod || !appCollectionModalsMod || !appCatalogLoaderMod || !appLightboxMod) {
+    throw new Error('Required DiskCrate modules (storage, coverResolver, appRender, appSync, appMedia, appCollectionModals, appCatalogLoader, appLightbox) are not loaded.');
   }
 
   const modalFocus = appRender.sharedModalFocus || appRender.createModalFocusManager();
@@ -421,6 +422,7 @@
   }
 
   function resetAppStateForCatalog(preserveSearch) {
+    cancelSearchDebounce();
     if (!preserveSearch) {
       state.search = '';
       mediaCtrl.clearTrackMatches();
@@ -665,6 +667,22 @@
   let toastTimer = null;
   let toastActionHandler = null;
   let toastSeq = 0;
+  let searchDebounceTimer = null;
+
+  function getSearchDebounceMs() {
+    const ns = window.DiskCrate || window.CDHunt;
+    const cfg = ns && ns.config;
+    return cfg && typeof cfg.searchDebounceMs === 'number' && cfg.searchDebounceMs >= 0
+      ? cfg.searchDebounceMs
+      : 100;
+  }
+
+  function cancelSearchDebounce() {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  }
 
   function hideToast() {
     const el = document.getElementById('toast');
@@ -1318,66 +1336,49 @@
     mediaCtrl.observeCards();
   }
 
-  // Lightbox Functions
+  const lightboxCtrl = appLightboxMod.createAppLightboxController({
+    getModules: function () {
+      return {
+        coverResolver: coverResolver,
+        appRender: appRender,
+        mediaCtrl: mediaCtrl
+      };
+    },
+    getState: function () {
+      return {
+        state: state,
+        isCollectionMode: isCollectionMode,
+        getFilteredAlbums: getFilteredAlbums,
+        getActiveCoverCache: getActiveCoverCache,
+        syncPageToLightboxItem: syncPageToLightboxItem
+      };
+    },
+    setLightboxIndex: function (nextIdx) { state.lightboxIndex = nextIdx; },
+    toggleAcquired: toggleAcquired,
+    persistOwnedCoverChange: persistOwnedCoverChange,
+    saveCoverCache: saveCoverCache,
+    scheduleCloudPush: scheduleCloudPush,
+    copyText: copyText,
+    showToast: showToast,
+    buildCoverInnerHTML: buildCoverInnerHTML,
+    getHuntCrossRef: getHuntCrossRef,
+    renderLightboxTracksPanel: renderLightboxTracksPanel
+  });
+
   function openLightbox(idx) {
-    const filtered = getFilteredAlbums();
-    if (filtered.length === 0) return;
-    const modal = document.getElementById('lightboxModal');
-    const isAlreadyOpen = modal.classList.contains('open');
-    const prevIdx = state.lightboxIndex;
-    const nextIdx = Math.max(0, Math.min(idx, filtered.length - 1));
-    state.lightboxIndex = nextIdx;
-    syncPageToLightboxItem(filtered, nextIdx);
-    modal.classList.add('open');
-    const direction = isAlreadyOpen && nextIdx !== prevIdx
-      ? (nextIdx > prevIdx ? 'next' : 'prev')
-      : 'flip';
-    renderLightbox(direction);
-    if (!isAlreadyOpen) {
-      modalFocus.openModal(modal, {
-        initialFocusEl: document.getElementById('closeLightboxBtn'),
-        onEscape: closeLightbox,
-        ignoreEscapeInInputs: true
-      });
-    }
+    lightboxCtrl.openLightbox(idx);
   }
 
   function closeLightbox() {
-    const modal = document.getElementById('lightboxModal');
-    if (modal) {
-      modal.classList.remove('open');
-      modalFocus.closeModal(modal);
-    }
+    lightboxCtrl.closeLightbox();
   }
 
   function stepLightbox(delta) {
-    const filtered = getFilteredAlbums();
-    if (filtered.length === 0) return;
-    state.lightboxIndex = (state.lightboxIndex + delta + filtered.length) % filtered.length;
-    syncPageToLightboxItem(filtered, state.lightboxIndex);
-    renderLightbox(delta >= 0 ? 'next' : 'prev');
+    lightboxCtrl.stepLightbox(delta);
   }
 
   function renderLightbox(direction) {
-    appRender.renderLightbox({
-      direction: direction,
-      filtered: getFilteredAlbums(),
-      state: state,
-      colMode: isCollectionMode(),
-      closeLightbox: closeLightbox,
-      enqueueCoverLookup: mediaCtrl.enqueueCoverLookup,
-      syncTrackUiForLightboxItem: mediaCtrl.syncTrackUiForLightboxItem,
-      getHuntCrossRef: getHuntCrossRef,
-      buildCoverInnerHTML: buildCoverInnerHTML,
-      attachImageErrorHandlers: mediaCtrl.attachImageErrorHandlers,
-      triggerCarouselAnimation: mediaCtrl.triggerCarouselAnimation,
-      coverResolver: coverResolver,
-      getActiveVariant: mediaCtrl.getActiveVariant,
-      buildJewelCaseDataURI: buildJewelCaseDataURI,
-      escapeHTML: escapeHTML,
-      escapeAttr: escapeAttr,
-      renderLightboxTracksPanel: renderLightboxTracksPanel
-    });
+    lightboxCtrl.renderLightbox(direction);
   }
 
   function copyText(text, customToast) {
@@ -1749,10 +1750,26 @@
       clearBtn.classList.toggle('visible', !!state.search);
       pageByMode.hunt = 1;
       pageByMode.collection = 1;
-      renderAll();
+      cancelSearchDebounce();
+      const delay = getSearchDebounceMs();
+      if (delay <= 0) {
+        renderAll();
+      } else {
+        searchDebounceTimer = setTimeout(function () {
+          searchDebounceTimer = null;
+          renderAll();
+        }, delay);
+      }
+    });
+    searchInput.addEventListener('keydown', function (e) {
+      if (e && e.key === 'Enter' && searchDebounceTimer !== null) {
+        cancelSearchDebounce();
+        renderAll();
+      }
     });
 
     clearBtn.addEventListener('click', function () {
+      cancelSearchDebounce();
       searchInput.value = '';
       state.search = '';
       clearBtn.classList.remove('visible');
@@ -1762,6 +1779,7 @@
     });
 
     document.getElementById('resetFiltersBtn').addEventListener('click', function () {
+      cancelSearchDebounce();
       searchInput.value = '';
       state.search = '';
       clearBtn.classList.remove('visible');
@@ -1793,67 +1811,7 @@
       scheduleCloudPush();
     });
 
-    document.getElementById('closeLightboxBtn').addEventListener('click', closeLightbox);
-    document.getElementById('lightboxModal').addEventListener('click', function (e) {
-      if (e && e.target === this) closeLightbox();
-    });
-    document.getElementById('lbPrevBtn').addEventListener('click', function () { stepLightbox(-1); });
-    document.getElementById('lbNextBtn').addEventListener('click', function () { stepLightbox(1); });
-
-    document.getElementById('lbCatalogBtn').addEventListener('click', function () {
-      const filtered = getFilteredAlbums();
-      const item = filtered[state.lightboxIndex];
-      if (item) copyText(item.regCatNo || item.catalog);
-    });
-
-    document.getElementById('lbAcquireBtn').addEventListener('click', function () {
-      const filtered = getFilteredAlbums();
-      const item = filtered[state.lightboxIndex];
-      if (item) toggleAcquired(item.id);
-    });
-
-    document.getElementById('lbRefreshCoverBtn').addEventListener('click', function () {
-      const filtered = getFilteredAlbums();
-      const item = filtered[state.lightboxIndex];
-      if (item) mediaCtrl.handlePerEntryRefresh(item.id, true);
-    });
-
-    document.getElementById('lbToggleCustomBtn').addEventListener('click', function () {
-      document.getElementById('customCoverDrawer').classList.toggle('open');
-    });
-
-    document.getElementById('saveCustomCoverBtn').addEventListener('click', function () {
-      const filtered = getFilteredAlbums();
-      const item = filtered[state.lightboxIndex];
-      const url = document.getElementById('customCoverInput').value.trim();
-      const label = document.getElementById('customCoverLabel').value || 'Custom Jacket';
-      if (!item || !url) return;
-
-      const cache = getActiveCoverCache();
-      if (!cache[item.id] || !Array.isArray(cache[item.id].variants)) {
-        cache[item.id] = { variants: [], selectedIndex: 0 };
-      }
-      const variants = cache[item.id].variants;
-      const refCat = item.catNo || item.regCatNo || '';
-      variants.push({
-        url: url,
-        label: label,
-        catNo: label.indexOf('通常') !== -1 ? refCat : '',
-        source: 'custom',
-        isRegular: label.indexOf('通常') !== -1
-      });
-      cache[item.id].selectedIndex = variants.length - 1;
-      mediaCtrl.refreshCardDOM(item.id);
-      if (isCollectionMode()) {
-        persistOwnedCoverChange(item.id);
-      } else {
-        saveCoverCache();
-        scheduleCloudPush();
-      }
-      document.getElementById('customCoverInput').value = '';
-      showToast('Added cover variant: ' + label);
-    });
-
+    lightboxCtrl.bindEvents();
     mediaCtrl.bindTrackEditorEvents();
 
     const toastActionBtn = document.getElementById('toastActionBtn');
@@ -1907,9 +1865,53 @@
       copyText(backupTextarea.value);
     });
 
+    const downloadBackupBtn = document.getElementById('downloadBackupBtn');
+    if (downloadBackupBtn) {
+      downloadBackupBtn.addEventListener('click', function () {
+        if (!backupTextarea) return;
+        const ok = typeof appRender.downloadTextFile === 'function' &&
+          appRender.downloadTextFile('hunt-backup.json', 'application/json', backupTextarea.value);
+        if (ok) {
+          showToast('Downloaded hunt-backup.json');
+        } else {
+          copyText(backupTextarea.value, 'Copied Hunt backup JSON');
+        }
+      });
+    }
+
+    const uploadBackupBtn = document.getElementById('uploadBackupBtn');
+    const huntBackupFileInput = document.getElementById('huntBackupFileInput');
+    if (uploadBackupBtn && huntBackupFileInput) {
+      uploadBackupBtn.addEventListener('click', function () {
+        huntBackupFileInput.click();
+      });
+      huntBackupFileInput.addEventListener('change', async function (e) {
+        const files = (e && e.target && e.target.files) || huntBackupFileInput.files;
+        const file = files && files[0];
+        if (!file || !backupTextarea) return;
+        try {
+          const text = await appRender.readUploadedTextFile(file);
+          backupTextarea.value = text;
+          showToast('Loaded ' + (file.name || 'file') + ' — click Import & Restore');
+        } catch (err) {
+          showToast('Failed to read JSON file');
+        } finally {
+          huntBackupFileInput.value = '';
+        }
+      });
+    }
+
     document.getElementById('importBackupBtn').addEventListener('click', function () {
       try {
         const parsed = JSON.parse(backupTextarea.value);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Invalid backup object');
+        }
+        const prevSnapshot = {
+          acquiredMap: JSON.parse(JSON.stringify(state.acquiredMap || {})),
+          coverCache: JSON.parse(JSON.stringify(state.coverCache || {})),
+          viewMode: state.viewMode
+        };
         if (parsed.checklist && typeof parsed.checklist === 'object') {
           state.acquiredMap = parsed.checklist;
           saveChecklistSync();
@@ -1926,7 +1928,23 @@
         renderAll();
         closeBackupModal();
         scheduleCloudPush();
-        showToast('Backup restored successfully');
+        showToast('Backup restored successfully', {
+          actionLabel: 'Undo',
+          durationMs: 8000,
+          onAction: function () {
+            state.acquiredMap = prevSnapshot.acquiredMap;
+            saveChecklistSync();
+            state.coverCache = prevSnapshot.coverCache;
+            saveCoverCache();
+            state.viewMode = prevSnapshot.viewMode;
+            safeSetItem(VIEW_MODE_KEY, state.viewMode);
+            const lbl = document.getElementById('viewModeLabel');
+            if (lbl) lbl.textContent = state.viewMode === 'single' ? 'Grid View' : '1-Col View';
+            renderAll();
+            scheduleCloudPush();
+            showToast('Restored previous backup');
+          }
+        });
       } catch (err) {
         showToast('Invalid JSON format');
       }
@@ -1993,27 +2011,6 @@
       }
     });
 
-    let touchStartX = 0;
-    let touchStartY = 0;
-    const coverFrame = document.getElementById('lbCoverFrame');
-    if (coverFrame) {
-      coverFrame.addEventListener('touchstart', function (e) {
-        const touch = e.changedTouches && e.changedTouches[0];
-        if (!touch) return;
-        touchStartX = touch.screenX;
-        touchStartY = typeof touch.screenY === 'number' ? touch.screenY : 0;
-      }, { passive: true });
-      coverFrame.addEventListener('touchend', function (e) {
-        const touch = e.changedTouches && e.changedTouches[0];
-        if (!touch) return;
-        const dx = touch.screenX - touchStartX;
-        const dy = typeof touch.screenY === 'number' ? touch.screenY - touchStartY : 0;
-        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) {
-          stepLightbox(dx < 0 ? 1 : -1);
-        }
-      }, { passive: true });
-    }
-
     catalogLoaderCtrl.bindEvents();
     syncCtrl.bindAuthAndLifecycleEvents();
     collectionModalsCtrl.bindEvents();
@@ -2046,6 +2043,7 @@
         ['scannerHud', './js/scanner-hud.js'],
         ['scannerCoverFlow', './js/scanner-cover-flow.js'],
         ['scannerCamera', './js/scanner-camera.js'],
+        ['scannerWorkerClient', './js/scanner-worker-client.js'],
         ['scannerUI', './js/scanner-ui.js'],
         ['scannerBridge', './js/scanner-bridge.js']
       ];
@@ -2059,6 +2057,7 @@
           scannerHud: initialNs.scannerHud,
           scannerCoverFlow: initialNs.scannerCoverFlow,
           scannerCamera: initialNs.scannerCamera,
+          scannerWorkerClient: initialNs.scannerWorkerClient,
           scannerUI: initialNs.scannerUI,
           scannerBridge: initialNs.scannerBridge
         };
@@ -2093,6 +2092,7 @@
             scannerHud: finalNs.scannerHud || null,
             scannerCoverFlow: finalNs.scannerCoverFlow || null,
             scannerCamera: finalNs.scannerCamera || null,
+            scannerWorkerClient: finalNs.scannerWorkerClient || null,
             scannerUI: finalNs.scannerUI,
             scannerBridge: finalNs.scannerBridge
           };

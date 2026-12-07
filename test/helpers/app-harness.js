@@ -58,13 +58,14 @@ const APP_SYNC_PATH = path.join(ROOT_DIR, 'js', 'app-sync.js');
 const APP_MEDIA_PATH = path.join(ROOT_DIR, 'js', 'app-media.js');
 const APP_COLLECTION_MODALS_PATH = path.join(ROOT_DIR, 'js', 'app-collection-modals.js');
 const APP_CATALOG_LOADER_PATH = path.join(ROOT_DIR, 'js', 'app-catalog-loader.js');
+const APP_LIGHTBOX_PATH = path.join(ROOT_DIR, 'js', 'app-lightbox.js');
 const APP_PATH = path.join(ROOT_DIR, 'js', 'app.js');
 
 function runAppInContext(context, opts) {
   const ctx = vm.isContext(context) ? context : vm.createContext(context);
   const paths = opts && opts.skipCoreSubmodules
     ? [APP_PATH]
-    : [APP_RENDER_PATH, APP_SYNC_PATH, APP_MEDIA_PATH, APP_COLLECTION_MODALS_PATH, APP_CATALOG_LOADER_PATH, APP_PATH];
+    : [APP_RENDER_PATH, APP_SYNC_PATH, APP_MEDIA_PATH, APP_COLLECTION_MODALS_PATH, APP_CATALOG_LOADER_PATH, APP_LIGHTBOX_PATH, APP_PATH];
   for (const filePath of paths) {
     vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: filePath });
   }
@@ -251,6 +252,7 @@ async function bootApp({
   pathname = '/disk-crate/',
   syncApiUrl = '',
   syncDebounceMs = 10,
+  searchDebounceMs = 0,
   fetchImpl,
   imageImpl,
   indexedDBImpl = null,
@@ -565,6 +567,7 @@ async function bootApp({
   vm.runInContext(configSource, context, { filename: CONFIG_PATH });
   (context.DiskCrate || context.CDHunt).config.syncApiUrl = syncApiUrl;
   (context.DiskCrate || context.CDHunt).config.syncDebounceMs = syncDebounceMs;
+  (context.DiskCrate || context.CDHunt).config.searchDebounceMs = searchDebounceMs;
   (context.DiskCrate || context.CDHunt).config.mbTrackMinIntervalMs = mbTrackMinIntervalMs;
   vm.runInContext(syncSource, context, { filename: SYNC_PATH });
   vm.runInContext(sheetAdapterSource, context, { filename: SHEET_ADAPTER_PATH });
