@@ -167,6 +167,19 @@ export async function runPaginationE2e(env) {
       await pageE.waitForSelector('#lightboxModal', { state: 'hidden' });
       assert.equal(await pageE.evaluate(() => document.activeElement?.id), 'openCrateFlipBtn');
 
+      // Card keyboard Enter activation + modal backdrop dismissal + aria-pressed sync
+      assert.equal(await pageE.getAttribute('#huntingOnlyBtn', 'aria-pressed'), 'false');
+      await pageE.click('#huntingOnlyBtn');
+      assert.equal(await pageE.getAttribute('#huntingOnlyBtn', 'aria-pressed'), 'true');
+      await pageE.click('#huntingOnlyBtn');
+      assert.equal(await pageE.getAttribute('#huntingOnlyBtn', 'aria-pressed'), 'false');
+
+      await pageE.focus('#albumGrid .cd-card');
+      await pageE.keyboard.press('Enter');
+      await pageE.waitForSelector('#lightboxModal.open');
+      await pageE.mouse.click(8, 8);
+      await pageE.waitForSelector('#lightboxModal', { state: 'hidden' });
+
       // Mobile 375px layout checks (Collection & Hunt)
       await pageE.setViewportSize({ width: 375, height: 812 });
       await pageE.click('#modeCollectionBtn');

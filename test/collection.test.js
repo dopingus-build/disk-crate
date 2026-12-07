@@ -1838,4 +1838,48 @@ describe('Frontend Collection Sync Client (js/sync.js)', () => {
     vm.runInNewContext(fs.readFileSync(colPath, 'utf8'), colBox, { filename: colPath });
     assert.ok(colBox.DiskCrate.collection.buildOwnedIndex);
   });
+
+  it('computes collection stats summary (track coverage, top category/shop ties, multi-currency spend)', () => {
+    const emptyStats = collectionMod.computeCollectionStats([]);
+    assert.deepEqual(emptyStats, {
+      totalReleases: 0,
+      totalTracks: 0,
+      withTracksCount: 0,
+      trackCoveragePct: 0,
+      topCategory: null,
+      topShop: null,
+      spendByCurrency: []
+    });
+    assert.equal(collectionMod.computeCollectionStats(null).totalReleases, 0);
+
+    const stats = collectionMod.computeCollectionStats([
+      null,
+      { id: 'del', deletedAt: 123, category: 'Game', purchaseShop: 'ShopA', purchasePrice: '¥999', tracks: [{ title: 'X' }] },
+      { id: 'r1', category: 'Game', purchaseShop: 'Disk Union', purchasePrice: '¥1,500', tracks: [{ title: 'T1' }, { title: 'T2' }] },
+      { id: 'r2', category: 'Anime', purchaseShop: 'Mandarake', purchasePrice: 'JPY 2500', tracks: [{ title: 'T3' }] },
+      { id: 'r3', category: 'Anime', purchaseShop: 'Disk Union', purchasePrice: '$12.50' },
+      { id: 'r4', category: 'Game', purchaseShop: 'Tower', purchasePrice: '€15.00' },
+      { id: 'r5', category: 'Indie', purchaseShop: 'Bandcamp', purchasePrice: '£8.25' },
+      { id: 'r6', category: '', purchaseShop: '', purchasePrice: 'Free / Gift' },
+      { id: 'r7', category: 'Vocal', purchasePrice: '500' }
+    ]);
+
+    assert.equal(stats.totalReleases, 7);
+    assert.equal(stats.withTracksCount, 2);
+    assert.equal(stats.totalTracks, 3);
+    assert.equal(stats.trackCoveragePct, 29);
+    // Game (2) vs Anime (2) -> alphabetical tie-break picks Anime
+    assert.deepEqual(stats.topCategory, { name: 'Anime', count: 2 });
+    assert.deepEqual(stats.topShop, { name: 'Disk Union', count: 2 });
+    assert.deepEqual(
+      stats.spendByCurrency.map((s) => ({ symbol: s.symbol, formatted: s.formatted })),
+      [
+        { symbol: '¥', formatted: '¥4,000' },
+        { symbol: '', formatted: '500' },
+        { symbol: '$', formatted: '$12.50' },
+        { symbol: '£', formatted: '£8.25' },
+        { symbol: '€', formatted: '€15' }
+      ]
+    );
+  });
 });

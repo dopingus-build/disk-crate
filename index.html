@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' https: data: blob: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; media-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' https: data: blob: http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; media-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>Disk Crate — Cover Album &amp; Checklist</title>
   <meta id="themeColorMeta" name="theme-color" content="#11100f" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -21,6 +21,7 @@
   <link rel="stylesheet" href="./css/modals.css" />
 </head>
 <body>
+  <a href="#albumGrid" class="skip-link">Skip to releases</a>
   <!-- Diagnostic Error Fallback Banner -->
   <div id="errorBanner" role="alert"></div>
 
@@ -187,17 +188,17 @@
       <!-- Tier 3: Filters Only -->
       <div class="header-shelves">
         <div class="filter-rail">
-          <button id="huntingOnlyBtn" type="button" class="pill filter-toggle-pill">
+          <button id="huntingOnlyBtn" type="button" class="pill filter-toggle-pill" aria-pressed="false">
             <span class="status-dot"></span>
             <span>Hunting Only</span>
           </button>
           <span class="filter-divider" aria-hidden="true"></span>
           <div id="categoryPills" class="pills-row"></div>
           <div id="collectionQuickFilters" class="col-quick-filters hidden" role="group" aria-label="Collection Quick Filters">
-            <button type="button" class="pill active" data-action="set-col-filter" data-filter="all">All</button>
-            <button type="button" class="pill" data-action="set-col-filter" data-filter="has-tracks">Has Tracks</button>
-            <button type="button" class="pill" data-action="set-col-filter" data-filter="missing-tracks">Missing Tracks</button>
-            <button type="button" class="pill" data-action="set-col-filter" data-filter="has-notes">Has Notes</button>
+            <button type="button" class="pill active" data-action="set-col-filter" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="pill" data-action="set-col-filter" data-filter="has-tracks" aria-pressed="false">Has Tracks</button>
+            <button type="button" class="pill" data-action="set-col-filter" data-filter="missing-tracks" aria-pressed="false">Missing Tracks</button>
+            <button type="button" class="pill" data-action="set-col-filter" data-filter="has-notes" aria-pressed="false">Has Notes</button>
           </div>
         </div>
       </div>
@@ -271,6 +272,9 @@
         <span>Move Found to Collection</span>
       </button>
     </div>
+
+    <!-- Collection Stats Summary Strip -->
+    <div id="collectionStatsBar" class="collection-stats-bar hidden" role="region" aria-label="Collection Summary"></div>
 
     <!-- Top Compact Pagination Bar -->
     <nav id="pagerTopBar" class="pager-bar pager-bar-top hidden" aria-label="Pagination top">
@@ -591,6 +595,7 @@
         <div class="badges-wrap">
           <button id="copyCollectionBackupBtn" type="button" class="btn">Copy JSON</button>
           <button id="downloadCollectionJsonBtn" type="button" class="btn">Download JSON</button>
+          <button id="downloadCollectionCsvBtn" type="button" class="btn">Download CSV</button>
           <button id="uploadCollectionJsonBtn" type="button" class="btn">Load File</button>
           <button id="copyCollectionAgentLinkBtn" type="button" class="btn hidden">Agent Collection Link</button>
         </div>
@@ -636,6 +641,7 @@
   <script src="./js/app-sync.js" defer></script>
   <script src="./js/app-media.js" defer></script>
   <script src="./js/app-collection-modals.js" defer></script>
+  <script src="./js/app-catalog-loader.js" defer></script>
   <script src="./js/app.js" defer></script>
 </body>
 </html>

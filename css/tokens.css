@@ -60,6 +60,15 @@
   --accent-primary-dot: #ef6a60;
   --accent-artist: #ea6c62;
 
+  /* Category Filter Dot Palette */
+  --pill-dot-all: #a1a1aa;
+  --pill-dot-0: #f59e0b;
+  --pill-dot-1: #f43f5e;
+  --pill-dot-2: #10b981;
+  --pill-dot-3: #38bdf8;
+  --pill-dot-4: #a855f7;
+  --pill-dot-5: #22d3ee;
+
   /* Semantic Statuses */
   --status-owned: #2ea87e;
   --status-owned-soft: rgba(46, 168, 126, 0.14);

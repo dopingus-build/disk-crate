@@ -104,7 +104,7 @@ describe('PWA manifest, icons, HTML meta tags, and Pages staging', () => {
       const cssSrc = fs.readFileSync(path.join(ROOT_DIR, 'css', cssFile), 'utf8');
       assert.ok(cssSrc.includes('env(safe-area-inset-'), `Expected safe-area-inset support in css/${cssFile}`);
     }
-    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerScanner of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerScanner), false);
     }
 
@@ -137,6 +137,7 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
 
     const caches = makeMockCaches();
     await caches.open('disk-crate-app-shell-v2');
+    await caches.open('disk-crate-app-shell-v3');
     await caches.open('disk-crate-scanner-assets-v1');
     await caches.open('unrelated-bucket');
 
@@ -146,12 +147,13 @@ describe('Offline app-shell Service Worker (sw.js)', () => {
     const shellBucket = await caches.open(sw.APP_SHELL_CACHE);
     assert.ok(await shellBucket.match('https://example.com/disk-crate/index.html'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/theme-init.js'));
+    assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app-catalog-loader.js'));
     assert.ok(await shellBucket.match('https://example.com/disk-crate/js/app.js'));
 
     const deleted = await sw.activateCleanup(caches);
-    assert.deepEqual(deleted, ['disk-crate-app-shell-v2']);
+    assert.deepEqual(deleted.sort(), ['disk-crate-app-shell-v2', 'disk-crate-app-shell-v3']);
     assert.deepEqual((await caches.keys()).sort(), [
-      'disk-crate-app-shell-v3',
+      'disk-crate-app-shell-v4',
       'disk-crate-scanner-assets-v1',
       'unrelated-bucket'
     ]);

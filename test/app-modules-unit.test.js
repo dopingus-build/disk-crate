@@ -10,8 +10,10 @@ const appMediaMod = require('../js/app-media.js');
 const appRenderMod = require('../js/app-render.js');
 const appSyncMod = require('../js/app-sync.js');
 const appCollectionModalsMod = require('../js/app-collection-modals.js');
+const appCatalogLoaderMod = require('../js/app-catalog-loader.js');
 const scannerBridgeMod = require('../js/scanner-bridge.js');
 const scannerCoverFlowMod = require('../js/scanner-cover-flow.js');
+const scannerCameraMod = require('../js/scanner-camera.js');
 
 function createEventTargetStub(extra = {}) {
   const listeners = new Map();
@@ -1230,5 +1232,434 @@ describe('Extracted frontend module unit tests', () => {
         assert.equal(focusedEl, triggerEl);
       }
     );
+  });
+
+  it('covers appRender.renderCollectionStats & getCategoryColorIndex edge branches', async () => {
+    const idxA = appRenderMod.getCategoryColorIndex('', 2);
+    const idxB = appRenderMod.getCategoryColorIndex('Game', 0);
+    assert.ok(idxA >= 0 && idxA < 6);
+    assert.ok(idxB >= 0 && idxB < 6);
+
+    const bar = createEventTargetStub();
+    const mockDocMissing = { getElementById: () => null };
+    withPatchedGlobals({ document: mockDocMissing }, () => {
+      appRenderMod.renderCollectionStats({ colMode: true, ownedReleases: [] });
+    });
+
+    const mockDoc = { getElementById: (id) => (id === 'collectionStatsBar' ? bar : null) };
+    withPatchedGlobals({ document: mockDoc }, () => {
+      appRenderMod.renderCollectionStats(null);
+      assert.equal(bar.classList.contains('hidden'), true);
+
+      const colStub = {
+        computeCollectionStats: () => ({
+          totalReleases: 1,
+          totalTracks: 0,
+          withTracksCount: 0,
+          trackCoveragePct: 0,
+          topCategory: null,
+          topShop: null,
+          spendByCurrency: []
+        })
+      };
+      appRenderMod.renderCollectionStats({
+        colMode: true,
+        ownedReleases: [{ id: 'x1' }],
+        collectionMod: colStub
+      });
+      assert.equal(bar.classList.contains('hidden'), false);
+      assert.ok(bar.innerHTML.includes('0/1 (0%)'));
+      assert.equal(bar.innerHTML.includes('Top Category:'), false);
+
+      appRenderMod.renderCollectionStats({
+        colMode: true,
+        ownedReleases: [{ id: 'x1' }],
+        collectionMod: {
+          computeCollectionStats: () => ({
+            totalReleases: 2,
+            totalTracks: 5,
+            withTracksCount: 1,
+            trackCoveragePct: 50,
+            topCategory: { name: 'Rock & <Indie>', count: 2 },
+            topShop: { name: 'Tower', count: 2 },
+            spendByCurrency: [{ symbol: '¥', total: 1000, formatted: '¥1,000' }]
+          })
+        }
+      });
+      assert.ok(bar.innerHTML.includes('Rock &amp; &lt;Indie&gt; (2)'));
+      assert.ok(bar.innerHTML.includes('Tower (2)'));
+      assert.ok(bar.innerHTML.includes('¥1,000'));
+    });
+  });
+
+  it('covers js/app-catalog-loader.js fallbacks, offline/corrupted caches, FileReader path, and VM alias parity', async () => {
+    const els = new Map();
+    const getEl = (id) => els.get(id) || null;
+    const memStore = new Map();
+    let toastLog = [];
+    let errLog = [];
+    let appliedCalls = [];
+    let renderCalls = 0;
+
+    const storageStub = {
+      deriveStoragePrefix: (ctx) => 'pfx_' + String(ctx.sourceUrl || 'local').replace(/[^a-z0-9]/gi, '_'),
+      safeGetItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+      safeSetItem: (k, v) => { memStore.set(k, String(v)); },
+      setActiveCatalogUrl() {},
+      clearActiveCatalogUrl() {}
+    };
+
+    const mockDoc = { getElementById: getEl };
+    let hostState = {
+      catalogMeta: {},
+      hasLoadedCatalog: false,
+      isCollectionMode: false,
+      albums: [],
+      noteDismissedKey: 'note_key'
+    };
+
+    let fetchImpl = async () => ({ ok: false, status: 500 });
+    await withPatchedGlobals(
+      {
+        document: mockDoc,
+        window: {
+          location: { origin: 'null', pathname: '/disk-crate/', search: '' },
+          history: { replaceState() { throw new Error('sandboxed'); } }
+        },
+        fetch: (...a) => fetchImpl(...a),
+        FileReader: class MockFileReader {
+          readAsText() {
+            queueMicrotask(() => {
+              if (this._fail) this.onerror();
+              else {
+                this.result = '{"schemaVersion":1,"meta":{"title":"FR"},"items":[{"id":"fr1","category":"OST","artist":"A","title":"T"}]}';
+                this.onload();
+              }
+            });
+          }
+        }
+      },
+      async () => {
+        const ctrl = appCatalogLoaderMod.createAppCatalogLoaderController({
+          getModules: () => ({
+            storage: storageStub,
+            coverResolver: null,
+            sheetAdapter: null,
+            syncCtrl: null
+          }),
+          getState: () => hostState,
+          clearErrorBanner: () => {},
+          showErrorBanner: (m) => errLog.push(m),
+          showToast: (m) => toastLog.push(m),
+          copyText: (txt, msg) => toastLog.push((msg || 'copied') + ':' + txt),
+          applyValidatedCatalog: (cat, opts) => appliedCalls.push({ cat, opts }),
+          renderAll: () => { renderCalls++; }
+        });
+
+        // Missing DOM guards & fallback escaper/normalizer
+        ctrl.showCatalogLoader(true);
+        ctrl.renderCatalogPresets([]);
+        ctrl.renderSheetSyncBotBanner();
+        ctrl.syncQueryParamUrl('https://ex.test/c.json');
+        assert.equal(ctrl.buildShareUrl('https://ex.test/a b.json'), '/disk-crate/?catalog=https%3A%2F%2Fex.test%2Fa%20b.json');
+
+        // bindEvents with missing DOM doesn't crash
+        ctrl.bindEvents();
+        await assert.rejects(() => ctrl.loadAndApplyCatalogFromUrl('   '), /Please enter a valid/);
+
+        // Wire catalog presets + loader DOM elements + duplicate warnings
+        for (const id of [
+          'catalogLoaderScreen', 'pagerTopBar', 'pagerBottomBar', 'catalogPresetsList',
+          'sheetSyncBotBanner', 'sheetSyncBotText', 'ownedSheetBotBanner',
+          'openCatalogLoaderBtn', 'closeCatalogLoaderBtn', 'loadCatalogUrlBtn', 'catalogUrlInput',
+          'loadCatalogFileBtn', 'catalogFileInput', 'copySheetBotEmailBtn', 'copyShareLinkBtn'
+        ]) {
+          els.set(id, createEventTargetStub());
+        }
+        ctrl.renderCatalogPresets([{ file: '/pack/main.json', title: '<Main>' }]);
+        assert.ok(els.get('catalogPresetsList').innerHTML.includes('<span><Main></span>'));
+        ctrl.renderCatalogPresets([]);
+        assert.ok(els.get('catalogPresetsList').innerHTML.includes('No presets found'));
+
+        // Presets deduplicate in-flight promise
+        fetchImpl = async () => ({ ok: true, status: 200, async json() { return { catalogs: [{ id: 'p1', url: 'https://ex.test/p1.json' }] }; } });
+        await Promise.all([ctrl.loadCatalogPresets(), ctrl.loadCatalogPresets()]);
+        assert.ok(els.get('catalogPresetsList').innerHTML.includes('p1'));
+
+        // Corrupted JSON cache entry falls back to original network error
+        const corruptUrl = 'https://ex.test/corrupt.json';
+        memStore.set(ctrl.getJsonCacheKey(corruptUrl), '{broken json');
+        fetchImpl = async () => ({ ok: false, status: 503 });
+        await assert.rejects(() => ctrl.loadAndApplyCatalogFromUrl(corruptUrl), /HTTP 503/);
+
+        // Missing files on file input & closeBtn while hasLoadedCatalog=false
+        ctrl.bindEvents();
+        await els.get('closeCatalogLoaderBtn').dispatch('click');
+        assert.equal(renderCalls, 0);
+        await els.get('copySheetBotEmailBtn').dispatch('click');
+        await els.get('copyShareLinkBtn').dispatch('click');
+        await els.get('loadCatalogFileBtn').dispatch('click');
+        els.get('catalogFileInput').files = [];
+        await els.get('catalogFileInput').dispatch('change', { target: { files: [] } });
+
+        // FileReader fallback path (no file.text) succeeds cleanly, and error triggers showErrorBanner
+        const frFile = { name: 'via-filereader.json' };
+        els.get('catalogFileInput').files = [frFile];
+        await els.get('catalogFileInput').dispatch('change', { target: els.get('catalogFileInput') });
+        assert.equal(appliedCalls.length, 1);
+
+        // formatDuplicateWarningToast & submitCatalogUrl branches
+        assert.ok(ctrl.formatDuplicateWarningToast([{ key: 'K-1' }, { key: 'K-1' }], true).includes('duplicate catalog entries (K-1)'));
+        assert.ok(ctrl.formatDuplicateWarningToast([{ title: 'T-1' }], false).includes('1 duplicate row (T-1)'));
+        await ctrl.submitCatalogUrl('bad');
+        assert.ok(errLog.length >= 1);
+
+        // Bot banner & syncCtrl.getSyncApiUrl integration
+        let hintCalls = 0;
+        const syncStub = {
+          getSyncApiUrl: () => 'https://worker.test/',
+          renderOwnedSheetAutoSyncHint: () => { hintCalls++; }
+        };
+        const ctrlWithBot = appCatalogLoaderMod.createAppCatalogLoaderController({
+          getModules: () => ({
+            storage: storageStub,
+            coverResolver: {
+              escapeHTML: (s) => String(s || '').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+              escapeAttr: (s) => String(s || '')
+            },
+            sheetAdapter: null,
+            syncCtrl: syncStub
+          }),
+          getState: () => hostState,
+          clearErrorBanner: () => {},
+          showErrorBanner: (m) => errLog.push(m),
+          showToast: (m) => toastLog.push(m),
+          copyText: (txt, msg) => toastLog.push((msg || 'copied') + ':' + txt),
+          applyValidatedCatalog: (cat, opts) => appliedCalls.push({ cat, opts }),
+          renderAll: () => { renderCalls++; }
+        });
+        ctrlWithBot.renderCatalogPresets([{ file: 'a.json', title: '<Escaped>' }]);
+        assert.ok(els.get('catalogPresetsList').innerHTML.includes('&lt;Escaped&gt;'));
+        fetchImpl = async (u) => {
+          if (String(u).endsWith('/api/status')) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return { sheetSync: { configured: true, ownedSecondTab: true, serviceAccountEmail: 'bot@ex.iam.gserviceaccount.com' } };
+              }
+            };
+          }
+          return { ok: false, status: 404 };
+        };
+        await ctrlWithBot.loadSheetSyncBotInfo();
+        assert.equal(ctrlWithBot.getSheetSyncBotInfo().sheetSyncBotEmail, 'bot@ex.iam.gserviceaccount.com');
+        assert.equal(ctrlWithBot.getSheetSyncSecondTabSupported(), true);
+        assert.equal(hintCalls, 1);
+        assert.ok(ctrlWithBot.getActiveWritableGoogleSheetUrl() === '');
+        hostState.catalogMeta = { googleSheetUrl: 'https://docs.google.com/spreadsheets/d/abc/edit' };
+        assert.equal(ctrlWithBot.getActiveWritableGoogleSheetUrl(), 'https://docs.google.com/spreadsheets/d/abc/edit');
+
+        // Digital banner visibility in showCatalogLoader(false) across all branches
+        hostState.albums = [{ id: 'd1', digitalOnly: true }];
+        els.set('digitalNoteBanner', createEventTargetStub());
+        els.set('compactCountBar', createEventTargetStub());
+        ctrl.showCatalogLoader(false);
+        assert.equal(els.get('digitalNoteBanner').classList.contains('hidden'), false);
+        memStore.set('note_key', '1');
+        ctrl.showCatalogLoader(false);
+        assert.equal(els.get('compactCountBar').classList.contains('hidden'), false);
+        hostState.isCollectionMode = true;
+        ctrl.showCatalogLoader(false);
+      }
+    );
+
+    // Dual CDHunt/DiskCrate VM test
+    const loaderPath = path.join(__dirname, '..', 'js', 'app-catalog-loader.js');
+    const vmBox = { CDHunt: {} };
+    vmBox.window = vmBox;
+    vm.runInNewContext(fs.readFileSync(loaderPath, 'utf8'), vmBox, { filename: loaderPath });
+    assert.equal(typeof vmBox.DiskCrate.appCatalogLoader.createAppCatalogLoaderController, 'function');
+  });
+
+  it('covers js/scanner-camera.js stream errors, hardware zoom, torch, pinch gestures, and storage fallbacks', async () => {
+    assert.equal(scannerCameraMod.getZoomStorageKey('barcode'), 'disk_crate_scanner_zoom_barcode');
+    assert.equal(scannerCameraMod.getZoomStorageKey('spine'), 'disk_crate_scanner_zoom_spine');
+    assert.equal(scannerCameraMod.getZoomStorageKey('cover'), 'disk_crate_scanner_zoom_cover');
+    assert.equal(scannerCameraMod.formatZoomLabel(2), '2×');
+
+    const els = new Map();
+    for (const id of [
+      'scannerVideo', 'scannerTorchBtn', 'scannerZoomBtn', 'scannerZoomValue',
+      'scannerZoomSlider', 'scannerZoomOutBtn', 'scannerZoomInBtn',
+      'scannerStartCamBtn', 'scannerSwitchCamBtn', 'scannerViewfinderWrap'
+    ]) {
+      const stub = createEventTargetStub();
+      stub.style = {};
+      els.set(id, stub);
+    }
+
+    let camErrors = [];
+    let livePills = [];
+    let toasts = [];
+    let beforeStopCount = 0;
+    let camLiveCount = 0;
+    let abortStart = false;
+    let scanMode = 'barcode';
+    const localMap = new Map();
+    let customStorage = {
+      getItem: (k) => localMap.get(k) || null,
+      setItem: (k, v) => localMap.set(k, v)
+    };
+    let trackCapsImpl = () => ({
+      torch: true,
+      focusMode: ['continuous'],
+      zoom: { min: 1, max: 4, step: 0.2 }
+    });
+    let applyConstraintsImpl = async () => {};
+    let playShouldThrow = false;
+    let getUserMediaImpl = async () => ({
+      getTracks: () => [{ stop() { throw new Error('stop ignored'); } }],
+      getVideoTracks: () => [{
+        getCapabilities: trackCapsImpl,
+        applyConstraints: (...a) => applyConstraintsImpl(...a)
+      }]
+    });
+    let navigatorImpl = { mediaDevices: { getUserMedia: (...a) => getUserMediaImpl(...a) } };
+
+    const camCtrl = scannerCameraMod.createScannerCameraController({
+      root: {
+        localStorage: {
+          getItem: (k) => localMap.get(k) || null,
+          setItem: (k, v) => localMap.set(k, v)
+        }
+      },
+      getEl: (id) => els.get(id) || null,
+      getContext: () => ({
+        storage: customStorage,
+        navigatorImpl: navigatorImpl,
+        showToast: (m) => toasts.push(m)
+      }),
+      getScanMode: () => scanMode,
+      isNavigatorOnline: () => true,
+      shouldAbortStreamStart: () => abortStart,
+      onBeforeStop: () => { beforeStopCount++; },
+      onCameraLive: () => { camLiveCount++; },
+      setCamError: (m) => camErrors.push(m),
+      setLightHint: () => {},
+      setLivePill: (s, l) => livePills.push({ s, l })
+    });
+
+    // Storage fallback chain: storage.getItem -> root.localStorage -> throwing storage
+    assert.equal(camCtrl.readSavedZoom('spine'), 1);
+    camCtrl.writeSavedZoom('spine', 2.4);
+    assert.equal(camCtrl.readSavedZoom('spine'), 2.4);
+    customStorage = null;
+    assert.equal(camCtrl.readSavedZoom('spine'), 2.4);
+    camCtrl.writeSavedZoom('cover', 1.8);
+    customStorage = {
+      safeGetItem() { throw new Error('bad storage'); },
+      safeSetItem() { throw new Error('bad storage'); }
+    };
+    assert.equal(camCtrl.readSavedZoom('cover'), 1);
+    camCtrl.writeSavedZoom('cover', 2.0);
+    customStorage = {
+      safeGetItem: (k) => localMap.get(k) || null,
+      safeSetItem: (k, v) => localMap.set(k, v)
+    };
+
+    // Missing mediaDevices -> returns false
+    navigatorImpl = null;
+    assert.equal(await camCtrl.startCamera(), false);
+    assert.ok(camErrors.at(-1).includes('Camera API unavailable'));
+
+    // NotAllowedError & generic getUserMedia error
+    navigatorImpl = { mediaDevices: { getUserMedia: (...a) => getUserMediaImpl(...a) } };
+    getUserMediaImpl = async () => {
+      const e = new Error('denied');
+      e.name = 'NotAllowedError';
+      throw e;
+    };
+    assert.equal(await camCtrl.startCamera(), false);
+    assert.ok(camErrors.at(-1).includes('permission denied'));
+
+    getUserMediaImpl = async () => { throw new Error('device busy'); };
+    assert.equal(await camCtrl.startCamera(), false);
+    assert.ok(camErrors.at(-1).includes('device busy'));
+
+    // Abort when panel closed mid-getUserMedia
+    let stoppedOnAbort = false;
+    getUserMediaImpl = async () => ({
+      getTracks: () => [{ stop() { stoppedOnAbort = true; } }]
+    });
+    abortStart = true;
+    assert.equal(await camCtrl.startCamera(), false);
+    assert.equal(stoppedOnAbort, true);
+    assert.equal(camCtrl.hasActiveStream(), false);
+    abortStart = false;
+
+    // Hardware zoom + torch + play error tolerance
+    els.get('scannerVideo').play = async () => {
+      if (playShouldThrow) throw new Error('autoplay');
+    };
+    playShouldThrow = true;
+    getUserMediaImpl = async () => ({
+      getTracks: () => [{ stop() {} }],
+      getVideoTracks: () => [{
+        getCapabilities: trackCapsImpl,
+        applyConstraints: (...a) => applyConstraintsImpl(...a)
+      }]
+    });
+    assert.equal(await camCtrl.startCamera(), true);
+    assert.equal(camCtrl.hasActiveStream(), true);
+    assert.ok(camCtrl.getActiveVideoTrack());
+    assert.equal(camCtrl.getZoomInfo().zoomEngine, 'hardware');
+    assert.equal(camLiveCount, 1);
+
+    // Torch toggle on/off + failure toast
+    await camCtrl.toggleTorch();
+    assert.equal(els.get('scannerTorchBtn').textContent, '⚡ On');
+    await camCtrl.toggleTorch();
+    assert.equal(els.get('scannerTorchBtn').textContent, '⚡');
+    applyConstraintsImpl = async () => { throw new Error('torch failed'); };
+    await camCtrl.toggleTorch();
+    assert.ok(toasts.includes('Torch unavailable on this camera'));
+    applyConstraintsImpl = async () => {};
+
+    // cycleZoomPreset, stepZoom, pinch-to-zoom, slider, switchCamera
+    camCtrl.bindControls();
+    await els.get('scannerZoomBtn').dispatch('click');
+    assert.equal(camCtrl.getZoomInfo().currentZoom, 2);
+    await els.get('scannerZoomInBtn').dispatch('click');
+    await els.get('scannerZoomOutBtn').dispatch('click');
+    els.get('scannerZoomSlider').value = '3.4';
+    await els.get('scannerZoomSlider').dispatch('input');
+    assert.equal(camCtrl.getZoomInfo().currentZoom, 3.4);
+
+    // 2-finger pinch start, move, end + single touch no-op
+    await els.get('scannerViewfinderWrap').dispatch('touchstart', { touches: [{ clientX: 0, clientY: 0 }] });
+    await els.get('scannerViewfinderWrap').dispatch('touchstart', {
+      touches: [{ clientX: 0, clientY: 0 }, { clientX: 100, clientY: 0 }]
+    });
+    await els.get('scannerViewfinderWrap').dispatch('touchmove', {
+      touches: [{ clientX: 0, clientY: 0 }, { clientX: 200, clientY: 0 }]
+    });
+    await els.get('scannerViewfinderWrap').dispatch('touchend');
+    await els.get('scannerViewfinderWrap').dispatch('touchcancel');
+
+    // Capabilities error hides torch cleanly + switchCamera flips facingMode
+    trackCapsImpl = () => { throw new Error('caps unsupported'); };
+    assert.equal(await camCtrl.switchCamera(), true);
+    camCtrl.resetZoomForOpen();
+    camCtrl.stopCameraOnly();
+    assert.equal(beforeStopCount >= 2, true);
+    assert.equal(camCtrl.hasActiveStream(), false);
+
+    // VM CDHunt alias check
+    const camPath = path.join(__dirname, '..', 'js', 'scanner-camera.js');
+    const vmBox = { CDHunt: {} };
+    vmBox.window = vmBox;
+    vm.runInNewContext(fs.readFileSync(camPath, 'utf8'), vmBox, { filename: camPath });
+    assert.equal(typeof vmBox.DiskCrate.scannerCamera.createScannerCameraController, 'function');
   });
 });

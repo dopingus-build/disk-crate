@@ -17,19 +17,17 @@
   const appSyncMod = DiskCrate.appSync || null;
   const appMediaMod = DiskCrate.appMedia || null;
   const appCollectionModalsMod = DiskCrate.appCollectionModals || null;
+  const appCatalogLoaderMod = DiskCrate.appCatalogLoader || null;
   const validateCatalog = window.validateCatalog || DiskCrate.validateCatalog;
   const normalizeCatalogUrl = window.normalizeCatalogUrl || DiskCrate.normalizeCatalogUrl || function (u) {
     return String(u || '').trim();
   };
 
-  if (!storage || !coverResolver || !appRender || !appSyncMod || !appMediaMod || !appCollectionModalsMod) {
-    throw new Error('Required DiskCrate modules (storage, coverResolver, appRender, appSync, appMedia, appCollectionModals) are not loaded.');
+  if (!storage || !coverResolver || !appRender || !appSyncMod || !appMediaMod || !appCollectionModalsMod || !appCatalogLoaderMod) {
+    throw new Error('Required DiskCrate modules (storage, coverResolver, appRender, appSync, appMedia, appCollectionModals, appCatalogLoader) are not loaded.');
   }
 
   const modalFocus = appRender.sharedModalFocus || appRender.createModalFocusManager();
-
-  const METADATA_RAW_BASE_URL = 'https://raw.githubusercontent.com/dopingus-build/cd-metadata/main/';
-  const METADATA_INDEX_URL = METADATA_RAW_BASE_URL + 'index.json';
 
   const safeGetItem = storage.safeGetItem;
   const safeSetItem = storage.safeSetItem;
@@ -53,15 +51,6 @@
   let ACTIVE_STORAGE_CONTEXT = {};
   let activeStoragePrefix = null;
   let hasLoadedCatalog = false;
-  let activeCatalogUrl = null;
-  let activeCatalogLabel = null;
-  let presetsPromise = null;
-  let presetsLoaded = false;
-  let activeMetadataBaseUrl = METADATA_RAW_BASE_URL;
-  let customRepoLoaded = false;
-  let sheetSyncBotEmail = null;
-  let sheetSyncOwnedSecondTabSupported = null;
-  let sheetSyncStatusChecked = false;
 
   let appMode = 'hunt';
   let ownedReleases = [];
@@ -230,7 +219,8 @@
     CATEGORIES.push({
       key: clean,
       label: clean,
-      dot: appRender.getCategoryColor(clean, CATEGORIES.length)
+      dot: appRender.getCategoryColor(clean, CATEGORIES.length),
+      dotTone: String(appRender.getCategoryColorIndex(clean, CATEGORIES.length))
     });
   }
 
@@ -268,11 +258,6 @@
     });
   }
 
-  function getActiveWritableGoogleSheetUrl() {
-    const candidate = (CATALOG_META && CATALOG_META.googleSheetUrl) || activeCatalogUrl || '';
-    return typeof candidate === 'string' && candidate.indexOf('/spreadsheets/d/') !== -1 ? candidate.trim() : '';
-  }
-
   function showErrorBanner(msg) {
     const banner = document.getElementById('errorBanner');
     if (!banner) return;
@@ -287,166 +272,39 @@
     banner.textContent = '';
   }
 
-  function renderCatalogPresets(catalogs, baseUrl) {
-    const listEl = document.getElementById('catalogPresetsList');
-    if (!listEl) return;
-    const resolvedBase = baseUrl || activeMetadataBaseUrl || METADATA_RAW_BASE_URL;
+  const catalogLoaderCtrl = appCatalogLoaderMod.createAppCatalogLoaderController({
+    getModules: function () {
+      return {
+        storage: storage,
+        coverResolver: coverResolver,
+        sheetAdapter: sheetAdapter,
+        syncCtrl: syncCtrl,
+        normalizeCatalogUrl: normalizeCatalogUrl
+      };
+    },
+    getState: function () {
+      return {
+        catalogMeta: CATALOG_META,
+        hasLoadedCatalog: hasLoadedCatalog,
+        isCollectionMode: isCollectionMode(),
+        albums: ALBUMS,
+        noteDismissedKey: NOTE_DISMISSED_KEY
+      };
+    },
+    clearErrorBanner: clearErrorBanner,
+    showErrorBanner: showErrorBanner,
+    showToast: showToast,
+    copyText: copyText,
+    applyValidatedCatalog: applyValidatedCatalog,
+    renderAll: renderAll
+  });
 
-    if (!Array.isArray(catalogs) || catalogs.length === 0) {
-      listEl.innerHTML = '<span class="preset-sub">No presets found in index.json — paste a URL or load a local JSON file.</span>';
-      return;
-    }
-
-    listEl.innerHTML = catalogs.map(function (entry) {
-      const presetUrl = entry.url
-        ? normalizeCatalogUrl(entry.url)
-        : resolvedBase + String(entry.file || '').replace(/^\/+/, '');
-      const title = entry.title || entry.id || entry.file || 'Catalog';
-      const subtitle = entry.subtitle || presetUrl;
-      return (
-        '<button type="button" class="btn preset-btn" data-action="load-preset" data-preset-url="' + escapeAttr(presetUrl) + '" data-preset-id="' + escapeAttr(entry.id || '') + '">' +
-          '<span>' + escapeHTML(title) + '</span>' +
-          '<span class="preset-sub">' + escapeHTML(subtitle) + '</span>' +
-        '</button>'
-      );
-    }).join('');
-  }
-
-  function loadCatalogPresets() {
-    if (presetsLoaded || customRepoLoaded) return Promise.resolve();
-    if (presetsPromise) return presetsPromise;
-
-    const listEl = document.getElementById('catalogPresetsList');
-    if (listEl && !listEl.innerHTML) {
-      listEl.innerHTML = '<span class="preset-sub">Loading presets from cd-metadata...</span>';
-    }
-
-    presetsPromise = (async function () {
-      try {
-        const res = await fetch(METADATA_INDEX_URL);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const indexData = await res.json();
-        if (customRepoLoaded) return;
-        const list = indexData && Array.isArray(indexData.catalogs) ? indexData.catalogs : [];
-        presetsLoaded = true;
-        renderCatalogPresets(list, activeMetadataBaseUrl);
-      } catch (err) {
-        if (!customRepoLoaded && listEl) {
-          listEl.innerHTML = '<span class="preset-sub">Presets unavailable offline — paste a URL or load a local JSON file.</span>';
-        }
-      } finally {
-        presetsPromise = null;
-      }
-    })();
-
-    return presetsPromise;
-  }
-
-  function renderSheetSyncBotBanner() {
-    const banner = document.getElementById('sheetSyncBotBanner');
-    const textEl = document.getElementById('sheetSyncBotText');
-    if (banner && textEl) {
-      if (sheetSyncBotEmail) {
-        textEl.textContent = 'Two-way Google Sheet sync: share your Sheet as Editor with ' + sheetSyncBotEmail;
-        banner.classList.remove('hidden');
-      } else {
-        textEl.textContent = '';
-        banner.classList.add('hidden');
-      }
-    }
-    const ownedBanner = document.getElementById('ownedSheetBotBanner');
-    if (ownedBanner) {
-      if (sheetSyncBotEmail) {
-        ownedBanner.textContent = 'Two-way Google Sheet sync: share your Owned Sheet as Editor with ' + sheetSyncBotEmail;
-        ownedBanner.classList.remove('hidden');
-      } else {
-        ownedBanner.textContent = '';
-        ownedBanner.classList.add('hidden');
-      }
-    }
-  }
-
-  async function loadSheetSyncBotInfo() {
-    const apiUrl = syncCtrl.getSyncApiUrl();
-    if (!apiUrl || sheetSyncStatusChecked) return;
-    sheetSyncStatusChecked = true;
-    try {
-      const res = await fetch(apiUrl.replace(/\/+$/, '') + '/api/status');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && data.sheetSync) {
-        sheetSyncOwnedSecondTabSupported = Boolean(data.sheetSync.ownedSecondTab);
-        if (data.sheetSync.configured && data.sheetSync.serviceAccountEmail) {
-          sheetSyncBotEmail = String(data.sheetSync.serviceAccountEmail);
-          renderSheetSyncBotBanner();
-        }
-        syncCtrl.renderOwnedSheetAutoSyncHint();
-      }
-    } catch (err) {
-      // Ignore offline / mock failures silently
-    }
+  function getActiveWritableGoogleSheetUrl() {
+    return catalogLoaderCtrl.getActiveWritableGoogleSheetUrl();
   }
 
   function showCatalogLoader(visible) {
-    const loader = document.getElementById('catalogLoaderScreen');
-    if (!loader) return;
-
-    const noteBanner = document.getElementById('digitalNoteBanner');
-    const compactBar = document.getElementById('compactCountBar');
-    const gridEl = document.getElementById('albumGrid');
-    const digSection = document.getElementById('digitalOnlySection');
-    const emptyBox = document.getElementById('emptyState');
-    const closeBtn = document.getElementById('closeCatalogLoaderBtn');
-    const shareBtn = document.getElementById('copyShareLinkBtn');
-    const urlInput = document.getElementById('catalogUrlInput');
-    const infoEl = document.getElementById('activeCatalogInfo');
-
-    if (visible && !isCollectionMode()) {
-      loader.classList.remove('hidden');
-      if (noteBanner) noteBanner.classList.add('hidden');
-      if (compactBar) compactBar.classList.add('hidden');
-      if (gridEl) gridEl.classList.add('hidden');
-      if (digSection) digSection.classList.add('hidden');
-      if (emptyBox) emptyBox.classList.add('hidden');
-      document.getElementById('pagerTopBar').classList.add('hidden');
-      document.getElementById('pagerBottomBar').classList.add('hidden');
-      if (closeBtn) closeBtn.classList.toggle('hidden', !hasLoadedCatalog);
-      if (shareBtn) shareBtn.classList.toggle('hidden', !activeCatalogUrl);
-      if (urlInput) {
-        urlInput.value = activeCatalogUrl || '';
-      }
-      if (infoEl) {
-        if (activeCatalogLabel) {
-          infoEl.classList.remove('hidden');
-          infoEl.textContent = activeCatalogLabel;
-        } else {
-          infoEl.classList.add('hidden');
-          infoEl.textContent = '';
-        }
-      }
-      renderSheetSyncBotBanner();
-      loadSheetSyncBotInfo();
-      loadCatalogPresets();
-    } else {
-      loader.classList.add('hidden');
-      if (isCollectionMode()) {
-        if (noteBanner) noteBanner.classList.add('hidden');
-        if (compactBar) compactBar.classList.add('hidden');
-        if (digSection) digSection.classList.add('hidden');
-        return;
-      }
-      const hasDigital = ALBUMS.some(function (a) { return !!a.digitalOnly; });
-      if (!hasDigital) {
-        if (noteBanner) noteBanner.classList.add('hidden');
-        if (compactBar) compactBar.classList.add('hidden');
-      } else if (safeGetItem(NOTE_DISMISSED_KEY) === '1') {
-        if (noteBanner) noteBanner.classList.add('hidden');
-        if (compactBar) compactBar.classList.remove('hidden');
-      } else {
-        if (noteBanner) noteBanner.classList.remove('hidden');
-        if (compactBar) compactBar.classList.add('hidden');
-      }
-    }
+    catalogLoaderCtrl.showCatalogLoader(visible);
   }
 
   function applyHeaderTextForMode() {
@@ -582,33 +440,12 @@
     mediaCtrl.resetLightboxTrackUi();
 
     const huntBtn = document.getElementById('huntingOnlyBtn');
-    if (huntBtn) huntBtn.classList.remove('btn-active-filter');
-  }
-
-  function syncQueryParamUrl(catalogUrl) {
-    try {
-      if (window.history && typeof window.history.replaceState === 'function' && window.location) {
-        const params = new URLSearchParams(window.location.search || '');
-        if (catalogUrl) {
-          params.set('catalog', catalogUrl);
-        } else {
-          params.delete('catalog');
-        }
-        const basePath = window.location.pathname || '';
-        const queryStr = params.toString();
-        window.history.replaceState(null, '', queryStr ? basePath + '?' + queryStr : basePath);
+    if (huntBtn) {
+      huntBtn.classList.remove('btn-active-filter');
+      if (typeof huntBtn.setAttribute === 'function') {
+        huntBtn.setAttribute('aria-pressed', 'false');
       }
-    } catch (e) {
-      // Ignore sandboxed history errors
     }
-  }
-
-  function buildShareUrl(catalogUrl) {
-    const origin = window.location && window.location.origin && window.location.origin !== 'null'
-      ? window.location.origin
-      : '';
-    const pathname = (window.location && window.location.pathname) || '';
-    return origin + pathname + '?catalog=' + encodeURIComponent(catalogUrl);
   }
 
   function applyValidatedCatalog(catalog, options) {
@@ -621,25 +458,7 @@
     }
 
     clearErrorBanner();
-
-    if (opts.sourceUrl) {
-      activeCatalogUrl = opts.sourceUrl;
-      activeCatalogLabel = 'Active catalog URL: ' + opts.sourceUrl;
-      if (typeof storage.setActiveCatalogUrl === 'function') {
-        storage.setActiveCatalogUrl(opts.sourceUrl);
-      }
-      syncQueryParamUrl(opts.sourceUrl);
-    } else if (opts.fileName) {
-      activeCatalogUrl = null;
-      activeCatalogLabel = 'Active local file: ' + opts.fileName;
-      if (typeof storage.clearActiveCatalogUrl === 'function') {
-        storage.clearActiveCatalogUrl();
-      }
-      syncQueryParamUrl(null);
-    } else {
-      activeCatalogUrl = null;
-      activeCatalogLabel = null;
-    }
+    catalogLoaderCtrl.recordAppliedCatalogSource(opts);
 
     const preserveCollection = syncCtrl.isSuppressSyncPush() && isCollectionMode();
     resetAppStateForCatalog(preserveCollection);
@@ -676,151 +495,6 @@
     if (!syncCtrl.isSuppressSyncPush() && opts.sourceUrl) {
       scheduleCloudPush();
     }
-  }
-
-  function isCatalogIndex(data) {
-    return Boolean(
-      data &&
-      typeof data === 'object' &&
-      !Array.isArray(data) &&
-      Array.isArray(data.catalogs) &&
-      !Array.isArray(data.items)
-    );
-  }
-
-  function applyCatalogIndex(data, normalizedUrl, labelPrefix) {
-    const baseUrl = normalizedUrl.replace(/\/[^/]*$/, '/');
-    activeMetadataBaseUrl = baseUrl;
-    customRepoLoaded = true;
-    presetsLoaded = true;
-    activeCatalogLabel = (labelPrefix || 'Loaded repository index: ') + normalizedUrl;
-    clearErrorBanner();
-    showCatalogLoader(true);
-    const urlInput = document.getElementById('catalogUrlInput');
-    if (urlInput) urlInput.value = normalizedUrl;
-    renderCatalogPresets(data.catalogs, baseUrl);
-    return { type: 'index', url: normalizedUrl, catalogs: data.catalogs };
-  }
-
-  function getSheetCacheKey(normalizedUrl) {
-    return storage.deriveStoragePrefix({ sourceUrl: normalizedUrl }) + '_sheet_csv_v1';
-  }
-
-  function formatDuplicateWarningToast(duplicates, warningOnly) {
-    const list = Array.isArray(duplicates) ? duplicates : [];
-    const labels = [];
-    const seen = new Set();
-    list.forEach(function (d) {
-      const label = (d && (d.key || d.title)) ? String(d.key || d.title) : '';
-      if (label && !seen.has(label) && labels.length < 3) {
-        seen.add(label);
-        labels.push(label);
-      }
-    });
-    const suffix = labels.length > 0 ? ' (' + labels.join(', ') + ')' : '';
-    if (warningOnly) {
-      return 'Warning: ' + list.length + ' duplicate catalog entr' + (list.length === 1 ? 'y' : 'ies') + suffix;
-    }
-    return 'Merged ' + list.length + ' duplicate row' + (list.length === 1 ? '' : 's') + suffix;
-  }
-
-  async function loadAndApplyCatalogFromUrl(rawUrl) {
-    const normalizedUrl = normalizeCatalogUrl(rawUrl);
-    if (!normalizedUrl) {
-      throw new Error('Please enter a valid metadata JSON, repository, or Google Sheet URL.');
-    }
-
-    if (sheetAdapter && sheetAdapter.isGoogleSheetCsvUrl(normalizedUrl)) {
-      const cacheKey = getSheetCacheKey(normalizedUrl);
-      let csvText = null;
-      let loadedFromOfflineCache = false;
-
-      try {
-        const sheetRes = await fetch(normalizedUrl);
-        if (!sheetRes.ok) {
-          throw new Error('Failed to load catalog from ' + normalizedUrl + ' (HTTP ' + sheetRes.status + ')');
-        }
-        csvText = await sheetRes.text();
-        safeSetItem(cacheKey, csvText);
-      } catch (err) {
-        const cachedCsv = safeGetItem(cacheKey);
-        if (!cachedCsv) throw err;
-        csvText = cachedCsv;
-        loadedFromOfflineCache = true;
-      }
-
-      const sheetParsed = sheetAdapter.parseGoogleSheetCsv(csvText, {
-        sourceUrl: normalizedUrl
-      });
-      applyValidatedCatalog(sheetParsed.catalog, {
-        sourceUrl: normalizedUrl,
-        sheetChecklist: sheetParsed.sheetChecklist
-      });
-
-      const hasDups = Array.isArray(sheetParsed.duplicates) && sheetParsed.duplicates.length > 0;
-      const dupMsg = hasDups ? formatDuplicateWarningToast(sheetParsed.duplicates, false) : '';
-      if (loadedFromOfflineCache && hasDups) {
-        showToast('Loaded cached Google Sheet (offline) · ' + dupMsg);
-      } else if (loadedFromOfflineCache) {
-        showToast('Loaded cached Google Sheet (offline)');
-      } else if (hasDups) {
-        showToast(dupMsg);
-      }
-      return {
-        type: 'catalog',
-        url: normalizedUrl,
-        cached: loadedFromOfflineCache,
-        toastShown: Boolean(loadedFromOfflineCache || hasDups)
-      };
-    }
-
-    const res = await fetch(normalizedUrl);
-    if (!res.ok) {
-      throw new Error('Failed to load catalog from ' + normalizedUrl + ' (HTTP ' + res.status + ')');
-    }
-
-    const data = await res.json();
-    if (isCatalogIndex(data)) {
-      return applyCatalogIndex(data, normalizedUrl, 'Loaded repository index: ');
-    }
-
-    if (data && data.meta && data.meta.googleSheetUrl && sheetAdapter) {
-      try {
-        const sheetCsvUrl = normalizeCatalogUrl(data.meta.googleSheetUrl);
-        if (sheetCsvUrl && sheetAdapter.isGoogleSheetCsvUrl(sheetCsvUrl)) {
-          const sheetRes = await fetch(sheetCsvUrl);
-          if (sheetRes.ok) {
-            const sheetCsvText = await sheetRes.text();
-            const sheetParsed = sheetAdapter.parseGoogleSheetCsv(sheetCsvText, {
-              sourceUrl: data.meta.googleSheetUrl
-            });
-            const merged = sheetAdapter.mergeCatalogWithSheet(data, sheetParsed);
-            applyValidatedCatalog(merged.catalog, {
-              sourceUrl: normalizedUrl,
-              sheetChecklist: merged.sheetChecklist
-            });
-            const hasMergeDups = Array.isArray(merged.duplicates) && merged.duplicates.length > 0;
-            if (hasMergeDups) {
-              showToast(formatDuplicateWarningToast(merged.duplicates, false));
-            }
-            return { type: 'catalog', url: normalizedUrl, toastShown: hasMergeDups };
-          }
-        }
-      } catch (err) {
-        // Non-fatal offline fallback: still apply base JSON catalog
-      }
-    }
-
-    const jsonDups =
-      sheetAdapter && typeof sheetAdapter.detectCatalogDuplicates === 'function'
-        ? sheetAdapter.detectCatalogDuplicates(data && data.items)
-        : [];
-    applyValidatedCatalog(data, { sourceUrl: normalizedUrl });
-    const hasJsonDups = jsonDups.length > 0;
-    if (hasJsonDups) {
-      showToast(formatDuplicateWarningToast(jsonDups, true));
-    }
-    return { type: 'catalog', url: normalizedUrl, toastShown: hasJsonDups };
   }
 
   async function hydrateOwnedFromDb() {
@@ -1248,7 +922,7 @@
     getModules: function () { return { storage: storage, db: db, sync: sync, sheetAdapter: sheetAdapter }; },
     getCatalogSyncContext: function () {
       return {
-        activeCatalogUrl: activeCatalogUrl,
+        activeCatalogUrl: catalogLoaderCtrl.getActiveCatalogUrl(),
         activeStoragePrefix: activeStoragePrefix,
         hasLoadedCatalog: hasLoadedCatalog,
         state: state,
@@ -1259,13 +933,13 @@
     isCollectionMode: isCollectionMode,
     getActiveWritableGoogleSheetUrl: getActiveWritableGoogleSheetUrl,
     hydrateOwnedFromDb: hydrateOwnedFromDb,
-    isCatalogIndex: isCatalogIndex,
-    applyCatalogIndex: applyCatalogIndex,
+    isCatalogIndex: catalogLoaderCtrl.isCatalogIndex,
+    applyCatalogIndex: catalogLoaderCtrl.applyCatalogIndex,
     showToast: showToast,
     copyText: copyText,
-    getSheetSyncSecondTabSupported: function () { return sheetSyncOwnedSecondTabSupported; },
-    setSheetSyncSecondTabSupported: function (val) { sheetSyncOwnedSecondTabSupported = Boolean(val); },
-    loadSheetSyncBotInfo: loadSheetSyncBotInfo
+    getSheetSyncSecondTabSupported: catalogLoaderCtrl.getSheetSyncSecondTabSupported,
+    setSheetSyncSecondTabSupported: catalogLoaderCtrl.setSheetSyncSecondTabSupported,
+    loadSheetSyncBotInfo: catalogLoaderCtrl.loadSheetSyncBotInfo
   });
 
   function scheduleCloudPush() {
@@ -1476,15 +1150,10 @@
     copyText: copyText,
     showToast: showToast,
     getActiveWritableGoogleSheetUrl: getActiveWritableGoogleSheetUrl,
-    getSheetSyncBotInfo: function () {
-      return {
-        sheetSyncBotEmail: sheetSyncBotEmail,
-        sheetSyncOwnedSecondTabSupported: sheetSyncOwnedSecondTabSupported
-      };
-    },
-    setSheetSyncSecondTabSupported: function (val) { sheetSyncOwnedSecondTabSupported = Boolean(val); },
-    renderSheetSyncBotBanner: renderSheetSyncBotBanner,
-    loadSheetSyncBotInfo: loadSheetSyncBotInfo,
+    getSheetSyncBotInfo: catalogLoaderCtrl.getSheetSyncBotInfo,
+    setSheetSyncSecondTabSupported: catalogLoaderCtrl.setSheetSyncSecondTabSupported,
+    renderSheetSyncBotBanner: catalogLoaderCtrl.renderSheetSyncBotBanner,
+    loadSheetSyncBotInfo: catalogLoaderCtrl.loadSheetSyncBotInfo,
     syncController: syncCtrl
   });
 
@@ -1542,6 +1211,14 @@
 
   function renderAll() {
     const colMode = isCollectionMode();
+    if (typeof appRender.renderCollectionStats === 'function') {
+      appRender.renderCollectionStats({
+        colMode: colMode,
+        ownedReleases: ownedReleases,
+        collectionMod: collectionMod,
+        escapeHTML: escapeHTML
+      });
+    }
     const gridEl = document.getElementById('albumGrid');
     const digSection = document.getElementById('digitalOnlySection');
     const digGrid = document.getElementById('digitalGrid');
@@ -1820,21 +1497,29 @@
     } catch (e) {}
   }
 
-  function bindEvents() {
-    async function submitCatalogUrl(rawUrl) {
-      try {
-        const res = await loadAndApplyCatalogFromUrl(rawUrl);
-        if (res && res.type === 'index') {
-          showToast('Repository presets loaded (' + res.catalogs.length + ')');
-        } else if (!res || !res.toastShown) {
-          showToast('Catalog loaded successfully');
-        }
-      } catch (err) {
-        showErrorBanner('App Initialization Error: ' + (err && err.message ? err.message : String(err)));
-        showCatalogLoader(true);
-      }
+  function syncHuntingOnlyButton() {
+    const huntBtn = document.getElementById('huntingOnlyBtn');
+    if (!huntBtn) return;
+    huntBtn.classList.toggle('btn-active-filter', state.huntingOnly);
+    if (typeof huntBtn.setAttribute === 'function') {
+      huntBtn.setAttribute('aria-pressed', state.huntingOnly ? 'true' : 'false');
     }
+  }
 
+  function syncCollectionQuickFilterButtons() {
+    const row = document.getElementById('collectionQuickFilters');
+    if (row && typeof row.querySelectorAll === 'function') {
+      row.querySelectorAll('[data-filter]').forEach(function (btn) {
+        const active = btn.getAttribute('data-filter') === collectionQuickFilter;
+        btn.classList.toggle('active', active);
+        if (typeof btn.setAttribute === 'function') {
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+      });
+    }
+  }
+
+  function bindEvents() {
     document.addEventListener('click', function (e) {
       const target = e.target.closest('[data-action]');
       if (!target) return;
@@ -1845,7 +1530,7 @@
         const presetUrl = target.getAttribute('data-preset-url');
         const urlInput = document.getElementById('catalogUrlInput');
         if (urlInput && presetUrl) urlInput.value = presetUrl;
-        submitCatalogUrl(presetUrl);
+        catalogLoaderCtrl.submitCatalogUrl(presetUrl);
       } else if (action === 'set-cat') {
         e.stopPropagation();
         const chosenCat = target.getAttribute('data-cat') || 'All';
@@ -1860,12 +1545,7 @@
       } else if (action === 'set-col-filter') {
         e.stopPropagation();
         collectionQuickFilter = target.getAttribute('data-filter') || 'all';
-        const row = document.getElementById('collectionQuickFilters');
-        if (row && typeof row.querySelectorAll === 'function') {
-          row.querySelectorAll('[data-filter]').forEach(function (btn) {
-            btn.classList.toggle('active', btn.getAttribute('data-filter') === collectionQuickFilter);
-          });
-        }
+        syncCollectionQuickFilterButtons();
         pageByMode.collection = 1;
         renderAll();
       } else if (action === 'page-prev') {
@@ -2042,7 +1722,7 @@
 
     document.getElementById('huntingOnlyBtn').addEventListener('click', function () {
       state.huntingOnly = !state.huntingOnly;
-      this.classList.toggle('btn-active-filter', state.huntingOnly);
+      syncHuntingOnlyButton();
       pageByMode.hunt = 1;
       renderAll();
     });
@@ -2088,16 +1768,11 @@
       if (isCollectionMode()) {
         collectionCategory = 'All';
         collectionQuickFilter = 'all';
-        const row = document.getElementById('collectionQuickFilters');
-        if (row) {
-          row.querySelectorAll('[data-filter]').forEach(function (btn) {
-            btn.classList.toggle('active', btn.getAttribute('data-filter') === 'all');
-          });
-        }
+        syncCollectionQuickFilterButtons();
       } else {
         state.category = 'All';
         state.huntingOnly = false;
-        document.getElementById('huntingOnlyBtn').classList.remove('btn-active-filter');
+        syncHuntingOnlyButton();
       }
       setCurrentPage(1);
       renderCategoryPills();
@@ -2119,6 +1794,9 @@
     });
 
     document.getElementById('closeLightboxBtn').addEventListener('click', closeLightbox);
+    document.getElementById('lightboxModal').addEventListener('click', function (e) {
+      if (e && e.target === this) closeLightbox();
+    });
     document.getElementById('lbPrevBtn').addEventListener('click', function () { stepLightbox(-1); });
     document.getElementById('lbNextBtn').addEventListener('click', function () { stepLightbox(1); });
 
@@ -2221,6 +1899,9 @@
     });
 
     document.getElementById('closeBackupBtn').addEventListener('click', closeBackupModal);
+    backupModal.addEventListener('click', function (e) {
+      if (e && e.target === backupModal) closeBackupModal();
+    });
 
     document.getElementById('copyBackupBtn').addEventListener('click', function () {
       copyText(backupTextarea.value);
@@ -2300,6 +1981,15 @@
         if (typeof e.preventDefault === 'function') e.preventDefault();
         if (typeof searchInput.focus === 'function') searchInput.focus();
         if (typeof searchInput.select === 'function') searchInput.select();
+        return;
+      }
+
+      if ((e.key === 'Enter' || e.key === ' ') && e.target && typeof e.target.getAttribute === 'function') {
+        if (e.target.getAttribute('data-action') === 'open-lb' && !modalFocus.isAnyModalOpen()) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          const idx = parseInt(e.target.getAttribute('data-lb-idx'), 10) || 0;
+          openLightbox(idx);
+        }
       }
     });
 
@@ -2324,121 +2014,7 @@
       }, { passive: true });
     }
 
-    // Catalog Metadata Loader Controls
-    const openLoaderBtn = document.getElementById('openCatalogLoaderBtn');
-    if (openLoaderBtn) {
-      openLoaderBtn.addEventListener('click', function () {
-        showCatalogLoader(true);
-      });
-    }
-
-    const closeLoaderBtn = document.getElementById('closeCatalogLoaderBtn');
-    if (closeLoaderBtn) {
-      closeLoaderBtn.addEventListener('click', function () {
-        if (!hasLoadedCatalog) return;
-        clearErrorBanner();
-        showCatalogLoader(false);
-        renderAll();
-      });
-    }
-
-    const loadUrlBtn = document.getElementById('loadCatalogUrlBtn');
-    const urlInput = document.getElementById('catalogUrlInput');
-    if (loadUrlBtn && urlInput) {
-      loadUrlBtn.addEventListener('click', function () {
-        submitCatalogUrl(urlInput.value);
-      });
-      urlInput.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          submitCatalogUrl(urlInput.value);
-        }
-      });
-    }
-
-    const loadFileBtn = document.getElementById('loadCatalogFileBtn');
-    const fileInput = document.getElementById('catalogFileInput');
-    if (loadFileBtn && fileInput) {
-      loadFileBtn.addEventListener('click', function () {
-        fileInput.click();
-      });
-      fileInput.addEventListener('change', async function (e) {
-        const files = (e && e.target && e.target.files) || fileInput.files;
-        const file = files && files[0];
-        if (!file) return;
-        try {
-          const text = typeof file.text === 'function'
-            ? await file.text()
-            : await new Promise(function (resolve, reject) {
-                const reader = new FileReader();
-                reader.onload = function () { resolve(String(reader.result || '')); };
-                reader.onerror = function () { reject(new Error('Failed to read file')); };
-                reader.readAsText(file);
-              });
-          const fileName = file.name || 'local-catalog.json';
-          const isCsvFile =
-            /\.csv$/i.test(fileName) ||
-            (file.type && String(file.type).toLowerCase().indexOf('csv') !== -1);
-
-          function applyLocalCsv(csvText) {
-            const sheetParsed = sheetAdapter.parseGoogleSheetCsv(csvText, {});
-            applyValidatedCatalog(sheetParsed.catalog, {
-              fileName: fileName,
-              sheetChecklist: sheetParsed.sheetChecklist
-            });
-            const dupSuffix =
-              Array.isArray(sheetParsed.duplicates) && sheetParsed.duplicates.length > 0
-                ? ' · ' + formatDuplicateWarningToast(sheetParsed.duplicates, false)
-                : '';
-            showToast('Loaded local CSV: ' + fileName + dupSuffix);
-          }
-
-          if (isCsvFile && sheetAdapter) {
-            applyLocalCsv(text);
-          } else {
-            let parsed = null;
-            try {
-              parsed = JSON.parse(text);
-            } catch (jsonErr) {
-              if (sheetAdapter && /^\s*(?:Got it\?|Aisle|Category|Disk Crate|CD Hunt)/i.test(text.replace(/^\uFEFF/, ''))) {
-                applyLocalCsv(text);
-                return;
-              }
-              throw jsonErr;
-            }
-            const jsonDups =
-              sheetAdapter && typeof sheetAdapter.detectCatalogDuplicates === 'function'
-                ? sheetAdapter.detectCatalogDuplicates(parsed && parsed.items)
-                : [];
-            applyValidatedCatalog(parsed, { fileName: fileName });
-            const dupSuffix = jsonDups.length > 0 ? ' · ' + formatDuplicateWarningToast(jsonDups, true) : '';
-            showToast('Loaded local file: ' + fileName + dupSuffix);
-          }
-        } catch (err) {
-          showErrorBanner('App Initialization Error: ' + (err && err.message ? err.message : String(err)));
-          showCatalogLoader(true);
-        } finally {
-          fileInput.value = '';
-        }
-      });
-    }
-
-    const copyBotBtn = document.getElementById('copySheetBotEmailBtn');
-    if (copyBotBtn) {
-      copyBotBtn.addEventListener('click', function () {
-        if (!sheetSyncBotEmail) return;
-        copyText(sheetSyncBotEmail, 'Copied Sheet sync bot email');
-      });
-    }
-
-    const shareBtn = document.getElementById('copyShareLinkBtn');
-    if (shareBtn) {
-      shareBtn.addEventListener('click', function () {
-        if (!activeCatalogUrl) return;
-        copyText(buildShareUrl(activeCatalogUrl));
-      });
-    }
-
+    catalogLoaderCtrl.bindEvents();
     syncCtrl.bindAuthAndLifecycleEvents();
     collectionModalsCtrl.bindEvents();
 
@@ -2469,6 +2045,7 @@
         ['scannerDom', './js/scanner-dom.js'],
         ['scannerHud', './js/scanner-hud.js'],
         ['scannerCoverFlow', './js/scanner-cover-flow.js'],
+        ['scannerCamera', './js/scanner-camera.js'],
         ['scannerUI', './js/scanner-ui.js'],
         ['scannerBridge', './js/scanner-bridge.js']
       ];
@@ -2481,6 +2058,7 @@
           scannerDom: initialNs.scannerDom,
           scannerHud: initialNs.scannerHud,
           scannerCoverFlow: initialNs.scannerCoverFlow,
+          scannerCamera: initialNs.scannerCamera,
           scannerUI: initialNs.scannerUI,
           scannerBridge: initialNs.scannerBridge
         };
@@ -2514,6 +2092,7 @@
             scannerDom: finalNs.scannerDom || null,
             scannerHud: finalNs.scannerHud || null,
             scannerCoverFlow: finalNs.scannerCoverFlow || null,
+            scannerCamera: finalNs.scannerCamera || null,
             scannerUI: finalNs.scannerUI,
             scannerBridge: finalNs.scannerBridge
           };
@@ -2571,6 +2150,7 @@
             if (isCollectionMode()) setAppMode('hunt');
             state.category = 'All';
             state.huntingOnly = false;
+            syncHuntingOnlyButton();
           }
           state.search = '';
           const si = document.getElementById('searchInput');
@@ -2657,7 +2237,7 @@
       syncCtrl.setSuppressSyncPush(true);
       try {
         if (initialUrl) {
-          await loadAndApplyCatalogFromUrl(initialUrl);
+          await catalogLoaderCtrl.loadAndApplyCatalogFromUrl(initialUrl);
         } else if (window.CD_HUNT_CATALOG) {
           applyValidatedCatalog(window.CD_HUNT_CATALOG, {});
         } else if (initialMode !== 'collection') {

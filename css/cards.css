@@ -47,6 +47,11 @@
   border-color: var(--border-strong);
 }
 
+.cd-card:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
 .cd-card.acquired {
   border-color: var(--status-owned-border);
   opacity: 0.7;

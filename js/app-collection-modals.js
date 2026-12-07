@@ -355,6 +355,11 @@
       if (cancelReleaseFormBtn) {
         cancelReleaseFormBtn.addEventListener('click', closeReleaseFormModal);
       }
+      if (releaseFormModal) {
+        releaseFormModal.addEventListener('click', function (e) {
+          if (e && e.target === releaseFormModal) closeReleaseFormModal();
+        });
+      }
 
       const rfTracksInput = document.getElementById('rfTracksInput');
       if (rfTracksInput) {
@@ -603,6 +608,11 @@
       if (closeCollectionBackupBtn) {
         closeCollectionBackupBtn.addEventListener('click', closeCollectionBackupModal);
       }
+      if (collectionBackupModal) {
+        collectionBackupModal.addEventListener('click', function (e) {
+          if (e && e.target === collectionBackupModal) closeCollectionBackupModal();
+        });
+      }
       if (collectionBackupTextarea) {
         collectionBackupTextarea.addEventListener('input', resetReplaceArm);
       }
@@ -614,26 +624,55 @@
         });
       }
 
+      function triggerTextDownload(filename, mimeType, textContent, successMsg, fallbackMsg) {
+        try {
+          if (typeof Blob === 'function' && window.URL && typeof window.URL.createObjectURL === 'function') {
+            const blob = new Blob([textContent], { type: mimeType });
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            if (typeof window.URL.revokeObjectURL === 'function') window.URL.revokeObjectURL(url);
+            host.showToast(successMsg);
+            return;
+          }
+        } catch (err) {}
+        host.copyText(textContent, fallbackMsg);
+      }
+
       const downloadCollectionJsonBtn = document.getElementById('downloadCollectionJsonBtn');
       if (downloadCollectionJsonBtn) {
         downloadCollectionJsonBtn.addEventListener('click', function () {
           if (!collectionBackupTextarea) return;
-          try {
-            if (typeof Blob === 'function' && window.URL && typeof window.URL.createObjectURL === 'function') {
-              const blob = new Blob([collectionBackupTextarea.value], { type: 'application/json' });
-              const url = window.URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = 'owned-collection.json';
-              document.body.appendChild(a);
-              a.click();
-              document.body.removeChild(a);
-              if (typeof window.URL.revokeObjectURL === 'function') window.URL.revokeObjectURL(url);
-              host.showToast('Downloaded owned-collection.json');
-              return;
-            }
-          } catch (err) {}
-          host.copyText(collectionBackupTextarea.value, 'Copied Collection JSON');
+          triggerTextDownload(
+            'owned-collection.json',
+            'application/json',
+            collectionBackupTextarea.value,
+            'Downloaded owned-collection.json',
+            'Copied Collection JSON'
+          );
+        });
+      }
+
+      const downloadCollectionCsvBtn = document.getElementById('downloadCollectionCsvBtn');
+      if (downloadCollectionCsvBtn) {
+        downloadCollectionCsvBtn.addEventListener('click', function () {
+          const sheetAdapter = getMods().sheetAdapter;
+          if (!sheetAdapter || typeof sheetAdapter.exportOwnedReleasesCsv !== 'function') {
+            host.showToast('CSV export unavailable');
+            return;
+          }
+          const csvText = sheetAdapter.exportOwnedReleasesCsv(host.getOwnedReleases());
+          triggerTextDownload(
+            'owned-collection.csv',
+            'text/csv;charset=utf-8',
+            csvText,
+            'Downloaded owned-collection.csv',
+            'Copied Collection CSV'
+          );
         });
       }
 

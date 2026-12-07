@@ -2261,4 +2261,51 @@ describe('Google Sheet URL normalization & sheet-adapter CSV parsing/merging (js
     );
     assert.ok(mergedEd.catalog.items[0].mbEditions.some((e) => e && e.catno === 'EX-2000'));
   });
+
+  it('serializes CSV rows with RFC-4180 escaping and exports owned collection CSV round-trip', () => {
+    const emptyCsv = sheetAdapterModule.serializeRowsToCsv(null);
+    assert.equal(emptyCsv, '');
+
+    const serialized = sheetAdapterModule.serializeRowsToCsv([
+      ['Col, 1', 'Quote "A"', 'Line1\nLine2', 'CRLF\r\nEnd', null, undefined],
+      ['Plain', 42]
+    ]);
+    assert.equal(
+      serialized,
+      '"Col, 1","Quote ""A""","Line1\nLine2","CRLF\r\nEnd",,\nPlain,42'
+    );
+
+    const headerOnly = sheetAdapterModule.exportOwnedReleasesCsv([]);
+    assert.match(headerOnly, /^Catalog Number,Edition,Category,Artist,Title,Barcode,Purchase Price,Purchase Shop,Purchase Date,Track Count,Notes$/);
+
+    const exported = sheetAdapterModule.exportOwnedReleasesCsv([
+      {
+        id: 'o-csv-1',
+        catNo: 'CAT-100',
+        editionLabel: 'Limited',
+        category: 'Anime',
+        artist: 'ReoNa',
+        title: 'Alive, "Special"\nEdition',
+        barcode: '4547366000001',
+        purchasePrice: '¥3,200',
+        purchaseShop: 'Tower Records',
+        purchaseDate: '2026-05-01',
+        tracks: [{ title: 'Track 1' }, { title: 'Track 2' }],
+        notes: 'With obi, Mint'
+      },
+      {
+        id: 'o-csv-del',
+        catNo: 'DEL-999',
+        category: 'Anime',
+        artist: 'Deleted',
+        title: 'Gone',
+        deletedAt: 1700000000000
+      }
+    ]);
+    const parsedBack = sheetAdapterModule.parseOwnedSheetCsv(exported);
+    assert.equal(parsedBack.items.length, 1);
+    assert.equal(parsedBack.items[0].catNo, 'CAT-100');
+    assert.equal(parsedBack.items[0].purchasePrice, '¥3,200');
+    assert.equal(parsedBack.items[0].notes, 'With obi, Mint');
+  });
 });

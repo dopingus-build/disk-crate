@@ -21,9 +21,17 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     assert.ok(html.includes('manifest.webmanifest'), 'Expected PWA manifest link in live HTML');
     assert.ok(html.includes('name="theme-color"'), 'Expected theme-color meta tag in live HTML');
 
-    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
+    for (const eagerPath of ['scanner-manager.js', 'scanner-decoders.js', 'scanner-dom.js', 'scanner-hud.js', 'scanner-cover-flow.js', 'scanner-camera.js', 'scanner-ui.js', 'scanner-bridge.js', 'scanner-worker.js', 'scanner.css']) {
       assert.equal(html.includes(eagerPath), false, `index.html must not statically load ${eagerPath} on startup`);
     }
+
+    const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
+    assert.ok(cspMatch, 'Expected <meta http-equiv="Content-Security-Policy"> in live index.html');
+    const scriptSrcMatch = cspMatch[1].match(/script-src\s+([^;]+)/i);
+    const styleSrcMatch = cspMatch[1].match(/style-src\s+([^;]+)/i);
+    assert.ok(scriptSrcMatch && styleSrcMatch, 'Expected script-src and style-src directives in live CSP');
+    assert.equal(scriptSrcMatch[1].includes("'unsafe-inline'"), false, 'Live CSP script-src must forbid unsafe-inline');
+    assert.equal(styleSrcMatch[1].includes("'unsafe-inline'"), false, 'Live CSP style-src must forbid unsafe-inline');
 
     const orderedScripts = [
       '<script src="./js/theme-init.js"></script>',
@@ -40,6 +48,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       '<script src="./js/app-sync.js" defer></script>',
       '<script src="./js/app-media.js" defer></script>',
       '<script src="./js/app-collection-modals.js" defer></script>',
+      '<script src="./js/app-catalog-loader.js" defer></script>',
       '<script src="./js/app.js" defer></script>'
     ];
     let lastIdx = -1;
@@ -66,6 +75,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/app-sync.js',
       'js/app-media.js',
       'js/app-collection-modals.js',
+      'js/app-catalog-loader.js',
       'js/app.js',
       'js/validate.js',
       'js/storage.js',
@@ -77,6 +87,7 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       'js/scanner-dom.js',
       'js/scanner-hud.js',
       'js/scanner-cover-flow.js',
+      'js/scanner-camera.js',
       'js/scanner-ui.js',
       'js/scanner-bridge.js',
       'js/scanner-worker.js',
@@ -143,6 +154,9 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('access-control-allow-origin'), SITE_ORIGIN);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((res.headers.get('cache-control') || '').includes('no-store'));
 
     const body = await res.json();
     assert.equal(body.ok, true);
@@ -211,6 +225,9 @@ describe('Live deployment smoke checks (GitHub Pages + Cloudflare Worker)', () =
       headers: { Origin: SITE_ORIGIN }
     });
     assert.equal(missingAuthRes.status, 401);
+    assert.equal(missingAuthRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(missingAuthRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((missingAuthRes.headers.get('cache-control') || '').includes('no-store'));
 
     const invalidAuthRes = await fetch(`${WORKER_URL}/api/state`, {
       headers: {

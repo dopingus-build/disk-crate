@@ -7,6 +7,7 @@ Cloudflare Worker + Cloudflare D1 backend for optional per-user cloud sync in [*
 - **Zero-Scope GitHub OAuth (`scope=""`):** `/auth/login` omits `scope`, so GitHub only grants public profile identity (`{ id, login, avatar_url }`) with **zero access** to Gists, private repositories, or repository writes.
 - **Modular Worker Layout:** [`worker/index.js`](./index.js) (re-exported via [`worker/index.mjs`](./index.mjs)) routes requests across [`worker/routes/auth-state.js`](./routes/auth-state.js), [`worker/routes/collection-sheets.js`](./routes/collection-sheets.js), and [`worker/routes/share.js`](./routes/share.js), backed by shared helpers in [`worker/lib/core.js`](./lib/core.js), [`worker/lib/validation.js`](./lib/validation.js), and [`worker/lib/google-sheets.js`](./lib/google-sheets.js).
 - **Immediate Token Discard:** `/auth/callback` reads `/user` once, discards GitHub's `access_token` without persisting it, and issues a Disk Crate-only HMAC-SHA256 session JWT (`30d` expiry) back via `#auth_token=<jwt>`.
+- **Security Headers:** Responses attach `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` by default across JSON/API/error paths.
 - **D1 Persistence & Quota Protection:** User state JSON (`<= 128 KB`) is stored in Cloudflare D1 (`user_state` table) alongside per-user hourly write limits (`hour_window` / `hour_writes`) and global UTC daily free-tier counters (`daily_usage` table).
 
 ## 2. Endpoints & Status Codes

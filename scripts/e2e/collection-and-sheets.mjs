@@ -643,6 +643,9 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC2.click('#githubAuthBtn');
       await pageC2.waitForFunction(() => (document.getElementById('syncStatusPill')?.textContent || '').includes('Synced'));
       await pageC2.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '2 releases · 2 tracks');
+      await pageC2.waitForSelector('#collectionStatsBar:not(.hidden)');
+      const statsTextC2 = await pageC2.textContent('#collectionStatsBar');
+      assert.ok(statsTextC2 && statsTextC2.includes('Tracks:'), `Expected Tracks chip in #collectionStatsBar, got: ${statsTextC2}`);
       await pageC2.waitForFunction(() => {
         const html = document.getElementById('albumGrid')?.innerHTML || '';
         return html.includes('E2E-1001') && html.includes('E2E-REPL-2') && !html.includes('E2E-MRG-1');
@@ -654,7 +657,21 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC2.waitForSelector('#collectionBackupModal.open');
       assert.equal(await pageC2.inputValue('#ownedSheetUrlInput'), 'https://docs.google.com/spreadsheets/d/e2eOwnedSheet/edit#gid=77');
       assert.equal(await pageC2.isChecked('#ownedSheetAutoSyncCheckbox'), true);
-      await pageC2.click('#closeCollectionBackupBtn');
+
+      // Export Collection CSV download + backdrop click dismissal
+      const [csvDownload] = await Promise.all([
+        pageC2.waitForEvent('download'),
+        pageC2.click('#downloadCollectionCsvBtn')
+      ]);
+      assert.equal(csvDownload.suggestedFilename(), 'owned-collection.csv');
+      const csvStream = await csvDownload.createReadStream();
+      const csvChunks = [];
+      for await (const chunk of csvStream) csvChunks.push(chunk);
+      const csvDownloadedText = Buffer.concat(csvChunks).toString('utf8');
+      assert.ok(csvDownloadedText.startsWith('Catalog Number,Edition,Category,Artist,Title,'), `Unexpected CSV header: ${csvDownloadedText.slice(0, 80)}`);
+      assert.ok(csvDownloadedText.includes('E2E-1001'), 'Expected E2E-1001 inside owned-collection.csv');
+
+      await pageC2.mouse.click(8, 8);
       await pageC2.waitForSelector('#collectionBackupModal', { state: 'hidden' });
       await assertNoHorizontalOverflow(pageC2, 'Device C2 multi-device Collection mobile 375px');
 
@@ -663,6 +680,8 @@ export async function runCollectionAndSheetsE2e(env) {
       await pageC2.reload({ waitUntil: 'domcontentloaded' });
       await pageC2.waitForFunction(() => document.getElementById('progressBadge')?.textContent === '2 releases · 2 tracks');
       await pageC2.waitForSelector('img[src="https://custom.e2e.example/owned-cover.svg"]');
+      const cspViolationsC2 = await pageC2.evaluate(() => window.__cspViolations || []);
+      assert.deepEqual(cspViolationsC2, [], `Unexpected CSP violations in Device C2: ${JSON.stringify(cspViolationsC2)}`);
       assert.equal(pageC2Errors.length, 0, `Unexpected Device C2 errors: ${pageC2Errors.join('; ')}`);
     } catch (err) {
       console.error('Device C2 debug:', { url: pageC2.url(), errors: pageC2Errors });

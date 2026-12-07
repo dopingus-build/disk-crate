@@ -112,19 +112,23 @@
     sel.value = norm;
   }
 
-  function getCategoryColor(catKey, index) {
-    const palette = ['#f59e0b', '#f43f5e', '#10b981', '#38bdf8', '#a855f7', '#22d3ee'];
+  function getCategoryColorIndex(catKey, index) {
     const s = String(catKey || '');
     let hash = 0;
     for (let i = 0; i < s.length; i++) {
       hash = ((hash << 5) - hash) + s.charCodeAt(i);
       hash |= 0;
     }
-    return palette[Math.abs(hash + (index || 0)) % palette.length];
+    return Math.abs(hash + (index || 0)) % 6;
+  }
+
+  function getCategoryColor(catKey, index) {
+    const palette = ['#f59e0b', '#f43f5e', '#10b981', '#38bdf8', '#a855f7', '#22d3ee'];
+    return palette[getCategoryColorIndex(catKey, index)];
   }
 
   function deriveCategories(items) {
-    const cats = [{ key: 'All', label: 'All Releases', dot: '#a1a1aa' }];
+    const cats = [{ key: 'All', label: 'All Releases', dot: '#a1a1aa', dotTone: 'all' }];
     const seen = new Set(['All']);
     let idx = 0;
     items.forEach(function (item) {
@@ -133,7 +137,8 @@
         cats.push({
           key: item.category,
           label: item.category,
-          dot: item.accent || getCategoryColor(item.category, idx)
+          dot: item.accent || getCategoryColor(item.category, idx),
+          dotTone: String(getCategoryColorIndex(item.category, idx))
         });
         idx++;
       }
@@ -503,9 +508,10 @@
           ? opts.ownedDisplayItems.length
           : opts.ownedDisplayItems.filter(function (a) { return a.category === cat.key; }).length;
         const active = activeColCat === cat.key;
+        const tone = cat.dotTone || (cat.key === 'All' ? 'all' : String(getCategoryColorIndex(cat.key, 0)));
         return (
-          '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '">' +
-          '<span class="pill-dot" style="background:' + cat.dot + ';"></span>' +
+          '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' +
+          '<span class="pill-dot pill-dot--' + escapeAttr(tone) + '"></span>' +
           '<span>' + escapeHTML(cat.label) + '</span>' +
           '<span class="pill-count">' + count + '</span>' +
           '</button>'
@@ -514,14 +520,15 @@
       return;
     }
 
-    container.innerHTML = opts.categories.map(function (cat) {
+    container.innerHTML = opts.categories.map(function (cat, idx) {
       const count = cat.key === 'All'
         ? opts.albums.length
         : opts.albums.filter(function (a) { return a.category === cat.key; }).length;
       const active = opts.activeHuntCategory === cat.key;
+      const tone = cat.dotTone || (cat.key === 'All' ? 'all' : String(getCategoryColorIndex(cat.key, idx)));
       return (
-        '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '">' +
-        '<span class="pill-dot" style="background:' + cat.dot + ';"></span>' +
+        '<button type="button" class="pill ' + (active ? 'active' : '') + '" data-action="set-cat" data-cat="' + escapeAttr(cat.key) + '" aria-pressed="' + (active ? 'true' : 'false') + '">' +
+        '<span class="pill-dot pill-dot--' + escapeAttr(tone) + '"></span>' +
         '<span>' + escapeHTML(cat.label) + '</span>' +
         '<span class="pill-count">' + count + '</span>' +
         '</button>'
@@ -600,7 +607,7 @@
       }
 
       return (
-        '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
+        '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '" tabindex="0">' +
           '<div class="cover-box">' +
             '<div id="art-slot-' + item.id + '" class="art-slot">' + opts.buildCoverInnerHTML(item) + '</div>' +
             '<span class="badge-kana">' + escapeHTML(item.category) + '</span>' +
@@ -628,11 +635,11 @@
         ? '<div class="shops-row"><strong>Recommended Shops:</strong> ' + escapeHTML(item.recommendedShops) + '</div>'
         : '';
       return (
-        '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
+        '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '" tabindex="0">' +
           '<div class="cover-box">' +
             '<div id="art-slot-' + item.id + '" class="art-slot">' + opts.buildCoverInnerHTML(item) + '</div>' +
             '<span class="badge-kana">' + escapeHTML(item.kana) + '</span>' +
-            '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-label="Toggle acquired">' +
+            '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-pressed="' + (isAcquired ? 'true' : 'false') + '" aria-label="Toggle acquired">' +
               '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
             '</button>' +
           '</div>' +
@@ -678,12 +685,12 @@
     }
 
     return (
-      '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '">' +
+      '<article class="' + cardClasses + '" data-album-id="' + item.id + '" data-action="open-lb" data-lb-idx="' + lightboxIdx + '" tabindex="0">' +
         '<div class="cover-box">' +
           '<div id="art-slot-' + item.id + '" class="art-slot">' + opts.buildCoverInnerHTML(item) + '</div>' +
           '<span class="badge-kana">' + escapeHTML(item.kana) + '</span>' +
           '<span class="badge-price-top">' + escapeHTML((item.price || '—').split('(')[0].trim()) + '</span>' +
-          '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-label="Toggle acquired">' +
+          '<button type="button" class="check-btn ' + (isAcquired ? 'checked' : '') + '" data-action="toggle-acq" data-id="' + item.id + '" aria-pressed="' + (isAcquired ? 'true' : 'false') + '" aria-label="Toggle acquired">' +
             '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           '</button>' +
           '<button type="button" class="refresh-cover-btn" data-action="cycle-one" data-id="' + item.id + '" title="Switch edition cover or fetch cover" aria-label="Refresh cover">' +
@@ -1029,6 +1036,55 @@
 
   const sharedModalFocus = createModalFocusManager();
 
+  function renderCollectionStats(opts) {
+    const bar = typeof document !== 'undefined' ? document.getElementById('collectionStatsBar') : null;
+    if (!bar) return;
+    if (
+      !opts ||
+      !opts.colMode ||
+      !Array.isArray(opts.ownedReleases) ||
+      opts.ownedReleases.length === 0 ||
+      !opts.collectionMod ||
+      typeof opts.collectionMod.computeCollectionStats !== 'function'
+    ) {
+      bar.innerHTML = '';
+      bar.classList.add('hidden');
+      return;
+    }
+
+    const esc = typeof opts.escapeHTML === 'function'
+      ? opts.escapeHTML
+      : function (s) {
+          return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        };
+    const stats = opts.collectionMod.computeCollectionStats(opts.ownedReleases);
+    const chips = [
+      '<span class="collection-stat-chip"><strong>Tracks:</strong> ' +
+        stats.withTracksCount + '/' + stats.totalReleases + ' (' + stats.trackCoveragePct + '%)</span>'
+    ];
+    if (stats.spendByCurrency.length > 0) {
+      chips.push(
+        '<span class="collection-stat-chip"><strong>Spend:</strong> ' +
+        stats.spendByCurrency.map(function (s) { return esc(s.formatted); }).join(' · ') +
+        '</span>'
+      );
+    }
+    if (stats.topCategory) {
+      chips.push(
+        '<span class="collection-stat-chip"><strong>Top Category:</strong> ' +
+        esc(stats.topCategory.name) + ' (' + stats.topCategory.count + ')</span>'
+      );
+    }
+    if (stats.topShop) {
+      chips.push(
+        '<span class="collection-stat-chip"><strong>Top Shop:</strong> ' +
+        esc(stats.topShop.name) + ' (' + stats.topShop.count + ')</span>'
+      );
+    }
+    bar.innerHTML = chips.join('');
+    bar.classList.remove('hidden');
+  }
+
   const exported = {
     DEFAULT_PAGE_SIZE: DEFAULT_PAGE_SIZE,
     PAGE_SIZE_OPTIONS: PAGE_SIZE_OPTIONS,
@@ -1043,6 +1099,7 @@
     parseSortablePrice: parseSortablePrice,
     sortItemsForMode: sortItemsForMode,
     renderSortControl: renderSortControl,
+    getCategoryColorIndex: getCategoryColorIndex,
     getCategoryColor: getCategoryColor,
     deriveCategories: deriveCategories,
     parsePageSize: parsePageSize,
@@ -1059,7 +1116,8 @@
     buildSingleVariantPillsHTML: buildSingleVariantPillsHTML,
     renderCategoryPills: renderCategoryPills,
     buildCardHTML: buildCardHTML,
-    renderLightbox: renderLightbox
+    renderLightbox: renderLightbox,
+    renderCollectionStats: renderCollectionStats
   };
 
   if (root) {

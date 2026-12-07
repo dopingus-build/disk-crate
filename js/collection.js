@@ -737,6 +737,98 @@
     };
   }
 
+  function parsePriceWithCurrency(rawPrice) {
+    const text = String(rawPrice || '').trim();
+    if (!text) return null;
+    const cleaned = text.replace(/,/g, '');
+    const m = cleaned.match(/\d+(?:\.\d+)?/);
+    if (!m) return null;
+    const amount = parseFloat(m[0]);
+    if (!Number.isFinite(amount)) return null;
+    let symbol = '';
+    if (/[¥￥]|jpy/i.test(text)) symbol = '¥';
+    else if (/\$|usd/i.test(text)) symbol = '$';
+    else if (/€|eur/i.test(text)) symbol = '€';
+    else if (/£|gbp/i.test(text)) symbol = '£';
+    return { symbol: symbol, amount: amount };
+  }
+
+  function pickTopMapCount(countsMap) {
+    let bestName = null;
+    let bestCount = 0;
+    countsMap.forEach(function (count, name) {
+      if (count > bestCount || (count === bestCount && bestName && name < bestName)) {
+        bestName = name;
+        bestCount = count;
+      }
+    });
+    return bestName ? { name: bestName, count: bestCount } : null;
+  }
+
+  function formatCurrencyAmount(symbol, total) {
+    const isYen = symbol === '¥';
+    const rounded = isYen ? Math.round(total) : Math.round(total * 100) / 100;
+    const numStr = isYen || Number.isInteger(rounded)
+      ? Math.round(rounded).toLocaleString('en-US')
+      : rounded.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return symbol ? symbol + numStr : numStr;
+  }
+
+  function computeCollectionStats(ownedReleases) {
+    const active = (Array.isArray(ownedReleases) ? ownedReleases : []).filter(function (r) {
+      return r && (r.deletedAt === null || r.deletedAt === undefined);
+    });
+    const catCounts = new Map();
+    const shopCounts = new Map();
+    const currencyTotals = new Map();
+    let totalTracks = 0;
+    let withTracksCount = 0;
+
+    active.forEach(function (r) {
+      if (Array.isArray(r.tracks) && r.tracks.length > 0) {
+        withTracksCount++;
+        totalTracks += r.tracks.length;
+      }
+      const cat = String(r.category || '').trim();
+      if (cat) catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
+      const shop = String(r.purchaseShop || '').trim();
+      if (shop) shopCounts.set(shop, (shopCounts.get(shop) || 0) + 1);
+
+      const price = parsePriceWithCurrency(r.purchasePrice);
+      if (price) {
+        const cur = currencyTotals.get(price.symbol) || { symbol: price.symbol, total: 0, count: 0 };
+        cur.total += price.amount;
+        cur.count++;
+        currencyTotals.set(price.symbol, cur);
+      }
+    });
+
+    const totalReleases = active.length;
+    const trackCoveragePct = totalReleases > 0 ? Math.round((withTracksCount / totalReleases) * 100) : 0;
+    const spendByCurrency = Array.from(currencyTotals.values())
+      .sort(function (a, b) {
+        if (b.count !== a.count) return b.count - a.count;
+        return a.symbol.localeCompare(b.symbol);
+      })
+      .map(function (entry) {
+        return {
+          symbol: entry.symbol,
+          total: entry.total,
+          formatted: formatCurrencyAmount(entry.symbol, entry.total)
+        };
+      });
+
+    return {
+      totalReleases: totalReleases,
+      totalTracks: totalTracks,
+      withTracksCount: withTracksCount,
+      trackCoveragePct: trackCoveragePct,
+      topCategory: pickTopMapCount(catCounts),
+      topShop: pickTopMapCount(shopCounts),
+      spendByCurrency: spendByCurrency
+    };
+  }
+
   const collectionApi = {
     normalizeCatNo: normalizeCatNo,
     normalizeBarcode: normalizeBarcode,
@@ -751,7 +843,8 @@
     crossReferenceHuntItem: crossReferenceHuntItem,
     exportCollectionJson: exportCollectionJson,
     planCollectionJsonImport: planCollectionJsonImport,
-    planOwnedSheetMerge: planOwnedSheetMerge
+    planOwnedSheetMerge: planOwnedSheetMerge,
+    computeCollectionStats: computeCollectionStats
   };
 
   if (root) {

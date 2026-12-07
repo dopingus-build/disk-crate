@@ -1168,6 +1168,33 @@
     return rows;
   }
 
+  /**
+   * Serialize a 2D array of cell values into RFC-4180 CSV text.
+   * @param {Array<Array<string>>} rows
+   * @returns {string}
+   */
+  function serializeRowsToCsv(rows) {
+    return (Array.isArray(rows) ? rows : [])
+      .map(function (row) {
+        return (Array.isArray(row) ? row : [])
+          .map(function (cell) {
+            const str = String(cell === undefined || cell === null ? '' : cell);
+            return /[,"\n\r]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+          })
+          .join(',');
+      })
+      .join('\n');
+  }
+
+  /**
+   * Export Owned Releases as an 11-column CSV string matching the Owned Sheet format.
+   * @param {Array<object>} ownedReleases
+   * @returns {string}
+   */
+  function exportOwnedReleasesCsv(ownedReleases) {
+    return serializeRowsToCsv(buildOwnedSheetRows(ownedReleases));
+  }
+
   const sheetAdapterApi = {
     parseCsv: parseCsv,
     isGoogleSheetCsvUrl: isGoogleSheetCsvUrl,
@@ -1176,7 +1203,9 @@
     mergeCatalogWithSheet: mergeCatalogWithSheet,
     buildChecklistByCatNo: buildChecklistByCatNo,
     parseOwnedSheetCsv: parseOwnedSheetCsv,
-    buildOwnedSheetRows: buildOwnedSheetRows
+    buildOwnedSheetRows: buildOwnedSheetRows,
+    serializeRowsToCsv: serializeRowsToCsv,
+    exportOwnedReleasesCsv: exportOwnedReleasesCsv
   };
 
   if (root) {

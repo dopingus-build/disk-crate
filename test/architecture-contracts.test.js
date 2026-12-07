@@ -99,9 +99,10 @@ describe('Architecture & Hygiene Contracts', () => {
     assert.equal(/\bstyle\s*=/i.test(html), false, 'index.html must not contain inline style= attributes');
 
     const jsDir = path.join(ROOT_DIR, 'js');
-    const scannerJsFiles = fs.readdirSync(jsDir).filter((f) => /^scanner-.*\.js$/.test(f));
-    assert.ok(scannerJsFiles.length >= 7, 'Expected modular scanner-*.js files in js/');
-    for (const file of scannerJsFiles) {
+    const allJsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+    const scannerJsFiles = allJsFiles.filter((f) => /^scanner-.*\.js$/.test(f));
+    assert.ok(scannerJsFiles.length >= 8, 'Expected modular scanner-*.js files in js/');
+    for (const file of allJsFiles) {
       const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
       assert.equal(/\bstyle\s*=/i.test(src), false, `js/${file} must not contain inline style= attributes`);
     }
@@ -118,6 +119,9 @@ describe('Architecture & Hygiene Contracts', () => {
         smokeSrc.includes(plainPath),
         `scripts/smoke-live.mjs must verify core asset ${plainPath}`
       );
+    }
+    for (const requiredCheck of ['scanner-camera.js', 'x-content-type-options', 'style-src']) {
+      assert.ok(smokeSrc.includes(requiredCheck), `scripts/smoke-live.mjs must check ${requiredCheck}`);
     }
   });
 
@@ -157,7 +161,7 @@ describe('Architecture & Hygiene Contracts', () => {
 
     // Zero inline <script> blocks in index.html
     const scriptTags = html.match(/<script\b[^>]*>/gi) || [];
-    assert.equal(scriptTags.length, 15, 'Expected 1 sync theme-init script + 14 deferred core scripts');
+    assert.equal(scriptTags.length, 16, 'Expected 1 sync theme-init script + 15 deferred core scripts');
     for (const tag of scriptTags) {
       assert.match(tag, /\bsrc\s*=/i, `Inline script prohibited in index.html: ${tag}`);
       if (tag.includes('./js/theme-init.js')) {
@@ -167,12 +171,15 @@ describe('Architecture & Hygiene Contracts', () => {
       }
     }
 
-    // Strict CSP meta tag without 'unsafe-inline' in script-src
+    // Strict CSP meta tag without 'unsafe-inline' in script-src or style-src
     const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
     assert.ok(cspMatch, 'Expected <meta http-equiv="Content-Security-Policy"> in index.html');
     const scriptSrcMatch = cspMatch[1].match(/script-src\s+([^;]+)/i);
+    const styleSrcMatch = cspMatch[1].match(/style-src\s+([^;]+)/i);
     assert.ok(scriptSrcMatch, 'Expected script-src directive in CSP');
+    assert.ok(styleSrcMatch, 'Expected style-src directive in CSP');
     assert.equal(scriptSrcMatch[1].includes("'unsafe-inline'"), false, 'CSP script-src must forbid unsafe-inline');
+    assert.equal(styleSrcMatch[1].includes("'unsafe-inline'"), false, 'CSP style-src must forbid unsafe-inline');
 
     // Required ARIA live regions, labels, and dialog titles
     assert.match(html, /<div\s+id=["']errorBanner["'][^>]*role=["']alert["']/i);

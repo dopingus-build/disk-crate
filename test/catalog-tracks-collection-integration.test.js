@@ -1475,4 +1475,115 @@ describe('Hunt & Collection Pagination', () => {
     await reloaded.clickElement('modeCollectionBtn');
     assert.equal(reloaded.elements.get('sortSelect').value, 'price-asc');
   });
+
+  it('renders Collection Stats Summary Strip, downloads owned-collection.csv, dismisses Collection modals via backdrop, and syncs quick-filter aria-pressed', async () => {
+    const sampleCatalog = JSON.parse(fs.readFileSync(SAMPLE_CATALOG_PATH, 'utf8'));
+    const downloads = [];
+    class MockBlob {
+      constructor(parts, opts) {
+        this.text = parts.join('');
+        this.type = opts && opts.type ? opts.type : '';
+      }
+    }
+    const app = await bootApp({
+      catalogObject: sampleCatalog,
+      indexedDBImpl: makeLocalIdb({ stores: new Map() })
+    });
+    app.window.Blob = MockBlob;
+    app.window.URL = {
+      createObjectURL(blob) {
+        downloads.push(blob);
+        return 'blob:owned-csv-1';
+      },
+      revokeObjectURL() {}
+    };
+
+    const statsBar = app.elements.get('collectionStatsBar');
+    assert.equal(statsBar.classList.contains('hidden'), true);
+
+    await app.clickElement('modeCollectionBtn');
+    // Empty collection keeps stats bar hidden
+    assert.equal(statsBar.classList.contains('hidden'), true);
+
+    // Import releases via #collectionBackupModal
+    await app.clickElement('collectionBackupBtn');
+    const backupModal = app.elements.get('collectionBackupModal');
+    assert.equal(backupModal.classList.contains('open'), true);
+    // Backdrop inner click keeps open; backdrop click closes it
+    backupModal.dispatchEvent({ type: 'click', target: app.elements.get('collectionBackupTextarea') });
+    assert.equal(backupModal.classList.contains('open'), true);
+    backupModal.dispatchEvent({ type: 'click', target: backupModal });
+    assert.equal(backupModal.classList.contains('open'), false);
+
+    await app.clickElement('collectionBackupBtn');
+    await app.inputText(
+      'collectionBackupTextarea',
+      JSON.stringify({
+        schemaVersion: 1,
+        items: [
+          {
+            id: 'col-st-1',
+            artist: 'Stats Artist A',
+            title: 'Stats Title 1',
+            category: 'Game',
+            catNo: 'ST-001',
+            purchasePrice: '¥2,000',
+            purchaseShop: 'Tower Records',
+            tracks: [{ disc: 1, mediaType: 'CD', number: 1, title: 'Opening' }]
+          },
+          {
+            id: 'col-st-2',
+            artist: 'Stats Artist B',
+            title: 'Stats Title 2',
+            category: 'Game',
+            catNo: 'ST-002',
+            purchasePrice: '$10.00',
+            purchaseShop: 'Disk Union'
+          }
+        ]
+      })
+    );
+    await app.clickElement('importCollectionMergeBtn');
+
+    assert.equal(statsBar.classList.contains('hidden'), false);
+    assert.ok(statsBar.innerHTML.includes('Tracks:'));
+    assert.ok(statsBar.innerHTML.includes('1/2 (50%)'));
+    assert.ok(statsBar.innerHTML.includes('¥2,000'));
+    assert.ok(statsBar.innerHTML.includes('Game (2)'));
+
+    // Download CSV button creates CSV Blob matching Owned Sheet header
+    await app.clickElement('collectionBackupBtn');
+    await app.clickElement('downloadCollectionCsvBtn');
+    assert.equal(downloads.length, 1);
+    assert.ok(downloads[0].type.includes('text/csv'));
+    assert.ok(downloads[0].text.startsWith('Catalog Number,Edition,Category,Artist,Title,Barcode,Purchase Price,Purchase Shop,Purchase Date,Track Count,Notes\n'));
+    assert.ok(downloads[0].text.includes('ST-001'));
+    assert.ok(app.elements.get('toast').textContent.includes('Downloaded owned-collection.csv'));
+
+    // Quick-filter aria-pressed sync via wired filter buttons
+    const qfRow = app.elements.get('collectionQuickFilters');
+    const qfAll = app.elements.get('qfAll');
+    const qfNoTracks = app.elements.get('qfNoTracks');
+    if (qfRow && qfAll && qfNoTracks) {
+      qfAll.setAttribute('data-filter', 'all');
+      qfNoTracks.setAttribute('data-filter', 'no-tracks');
+      qfRow.querySelectorAll = () => [qfAll, qfNoTracks];
+      app.triggerDocumentClick('set-col-filter', { 'data-filter': 'no-tracks' });
+      assert.equal(qfNoTracks.getAttribute('aria-pressed'), 'true');
+      assert.equal(qfAll.getAttribute('aria-pressed'), 'false');
+    }
+
+    // #releaseFormModal backdrop click closes modal without saving
+    await app.clickElement('addReleaseBtn');
+    const rfModal = app.elements.get('releaseFormModal');
+    assert.equal(rfModal.classList.contains('open'), true);
+    rfModal.dispatchEvent({ type: 'click', target: app.elements.get('rfArtist') });
+    assert.equal(rfModal.classList.contains('open'), true);
+    rfModal.dispatchEvent({ type: 'click', target: rfModal });
+    assert.equal(rfModal.classList.contains('open'), false);
+
+    // Switching back to Hunt hides #collectionStatsBar again
+    await app.clickElement('modeHuntBtn');
+    assert.equal(statsBar.classList.contains('hidden'), true);
+  });
 });

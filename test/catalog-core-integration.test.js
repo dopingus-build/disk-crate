@@ -64,6 +64,7 @@ describe('HTML entrypoint generalization & script wiring', () => {
       '<script src="./js/app-sync.js" defer></script>',
       '<script src="./js/app-media.js" defer></script>',
       '<script src="./js/app-collection-modals.js" defer></script>',
+      '<script src="./js/app-catalog-loader.js" defer></script>',
       '<script src="./js/app.js" defer></script>'
     ];
 
@@ -1294,5 +1295,142 @@ describe('Priority and Recommended Shops rendering', () => {
     await app.triggerKeydown('Escape');
     assert.equal(app.elements.get('collectionBackupModal').classList.contains('open'), false);
     assert.equal(app.document.activeElement, toolsBtn);
+  });
+
+  it('caches remote JSON & hybrid catalogs offline, supports modal backdrop dismissal, Enter/Space card activation, and aria-pressed sync', async () => {
+    const sharedStorage = {};
+    const remoteCatalog = {
+      schemaVersion: 1,
+      meta: {
+        title: 'Offline JSON Cache Test',
+        googleSheetUrl: 'https://docs.google.com/spreadsheets/d/jsonHybrid123/edit#gid=0'
+      },
+      items: [
+        {
+          id: 'jc-1',
+          category: 'Anime',
+          artist: 'Artist One',
+          title: 'Cached Title',
+          regCatNo: 'JC-001',
+          catalog: 'JC-001',
+          kana: 'ア',
+          filing: 'A-1',
+          price: '¥1,200',
+          itunesQuery: 'Artist One',
+          requiredGroups: [['artist'], ['cached']]
+        }
+      ]
+    };
+    const hybridCsv = [
+      'Got it?,Category,Artist,Title,Catalog,Price,Filing',
+      'TRUE,Anime,Artist One,Cached Title,JC-001,¥1,200,A-1'
+    ].join('\n');
+
+    const url = 'https://custom.e2e.example/hybrid-cache.json';
+    const onlineApp = await bootApp({
+      search: '?catalog=' + encodeURIComponent(url),
+      fetchImpl: async (reqUrl) => {
+        const u = String(reqUrl);
+        if (u === url) {
+          return { ok: true, status: 200, async json() { return remoteCatalog; } };
+        }
+        if (u.includes('gviz/tq?tqx=out:csv') || u.includes('export?format=csv')) {
+          return { ok: true, status: 200, async text() { return hybridCsv; } };
+        }
+        return { ok: false, status: 404, async json() { return {}; } };
+      }
+    });
+
+    assert.equal(onlineApp.elements.get('progressBadge').textContent, '1 / 1');
+    Object.assign(sharedStorage, Object.fromEntries(onlineApp.localStorage._store.entries()));
+    assert.ok(Object.keys(sharedStorage).some((k) => k.endsWith('_catalog_json_v1')));
+
+    // Offline reload with failing fetch falls back cleanly to cached JSON + Sheet overlay
+    const offlineApp = await bootApp({
+      search: '?catalog=' + encodeURIComponent(url),
+      initialStorage: sharedStorage,
+      fetchImpl: async () => {
+        throw new Error('Network offline');
+      }
+    });
+    assert.equal(offlineApp.elements.get('progressBadge').textContent, '1 / 1');
+    assert.ok(offlineApp.elements.get('toast').textContent.includes('Loaded cached catalog (offline)'));
+
+    // Plain remote JSON catalog (no Sheet overlay) offline cache fallback + aria-pressed + card keyboard + backdrop dismissal
+    const plainUrl = 'https://custom.e2e.example/plain-cache.json';
+    const plainCatalog = {
+      schemaVersion: 1,
+      meta: { title: 'Plain Cached JSON' },
+      items: [
+        Object.assign({}, remoteCatalog.items[0], { id: 'pj-1', regCatNo: 'PJ-001', catalog: 'PJ-001' })
+      ]
+    };
+    const plainOnline = await bootApp({
+      search: '?catalog=' + encodeURIComponent(plainUrl),
+      fetchImpl: async (reqUrl) => {
+        if (String(reqUrl) === plainUrl) {
+          return { ok: true, status: 200, async json() { return plainCatalog; } };
+        }
+        return { ok: false, status: 404, async json() { return {}; } };
+      }
+    });
+    const plainStorage = Object.fromEntries(plainOnline.localStorage._store.entries());
+    const plainOffline = await bootApp({
+      search: '?catalog=' + encodeURIComponent(plainUrl),
+      initialStorage: plainStorage,
+      fetchImpl: async () => {
+        throw new Error('Offline plain');
+      }
+    });
+    assert.ok(plainOffline.elements.get('toast').textContent.includes('Loaded cached catalog (offline)'));
+
+    // aria-pressed on #huntingOnlyBtn, category pills, and check-btn + tabindex="0" on card
+    const huntBtn = plainOffline.elements.get('huntingOnlyBtn');
+    assert.equal(huntBtn.getAttribute('aria-pressed'), 'false');
+    await plainOffline.clickElement('huntingOnlyBtn');
+    assert.equal(huntBtn.getAttribute('aria-pressed'), 'true');
+    await plainOffline.clickElement('huntingOnlyBtn');
+    assert.equal(huntBtn.getAttribute('aria-pressed'), 'false');
+
+    const catHtml = plainOffline.elements.get('categoryPills').innerHTML;
+    assert.ok(catHtml.includes('aria-pressed="true"') && catHtml.includes('pill-dot--all'));
+    const gridHtml = plainOffline.elements.get('albumGrid').innerHTML;
+    assert.ok(gridHtml.includes('tabindex="0"'));
+    assert.ok(gridHtml.includes('aria-pressed="false"'));
+
+    // Keyboard Enter/Space on focused card opens #lightboxModal; backdrop click closes it
+    const cardTarget = {
+      closest(sel) {
+        return sel === '[data-action="open-lb"]' ? cardTarget : null;
+      },
+      getAttribute(name) {
+        if (name === 'data-action') return 'open-lb';
+        if (name === 'data-lb-idx') return '0';
+        return null;
+      }
+    };
+    await plainOffline.triggerKeydown('Enter', { target: cardTarget });
+    assert.equal(plainOffline.elements.get('lightboxModal').classList.contains('open'), true);
+
+    // Click inside modal stage must NOT close it; clicking #lightboxModal backdrop itself MUST close it
+    const lbModal = plainOffline.elements.get('lightboxModal');
+    lbModal.dispatchEvent({ type: 'click', target: plainOffline.elements.get('closeLightboxBtn') });
+    assert.equal(lbModal.classList.contains('open'), true);
+    lbModal.dispatchEvent({ type: 'click', target: lbModal });
+    assert.equal(lbModal.classList.contains('open'), false);
+
+    // Spacebar also activates card
+    await plainOffline.triggerKeydown(' ', { target: cardTarget });
+    assert.equal(lbModal.classList.contains('open'), true);
+    lbModal.dispatchEvent({ type: 'click', target: lbModal });
+
+    // #backupModal backdrop dismissal
+    await plainOffline.clickElement('backupBtn');
+    const backupModal = plainOffline.elements.get('backupModal');
+    assert.equal(backupModal.classList.contains('open'), true);
+    backupModal.dispatchEvent({ type: 'click', target: plainOffline.elements.get('backupTextarea') });
+    assert.equal(backupModal.classList.contains('open'), true);
+    backupModal.dispatchEvent({ type: 'click', target: backupModal });
+    assert.equal(backupModal.classList.contains('open'), false);
   });
 });

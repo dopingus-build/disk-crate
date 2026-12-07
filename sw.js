@@ -7,7 +7,7 @@
 (function (root) {
   'use strict';
 
-  const APP_SHELL_CACHE = 'disk-crate-app-shell-v3';
+  const APP_SHELL_CACHE = 'disk-crate-app-shell-v4';
   const APP_SHELL_PREFIX = 'disk-crate-app-shell-';
   const CORE_PRECACHE_PATHS = [
     './',
@@ -35,6 +35,7 @@
     './js/app-sync.js',
     './js/app-media.js',
     './js/app-collection-modals.js',
+    './js/app-catalog-loader.js',
     './js/app.js'
   ];
 
